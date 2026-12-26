@@ -43,10 +43,16 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
   restore of an 88.8 MB model. Not yet run: `selftest --mb 2000`.
 - Improve `modelvault.py`; do not rewrite it. New features go in small modules beside it.
   `mv_watch` check, history, repair; `mv_search` search and marks; `mv_copies` mirror, export and
-  reading from any copy; `mv_web` + `web/` local page; `mv_schedule` daily check.
+  reading from any copy; `mv_web` + `web/` local page; `mv_schedule` daily check;
+  `mv_connect` the website's Connect button.
+- On 27 December 2026 the owner approved a public website, listed under "Not now" in the PDF. It is `web/`
+  as static files. All work happens on the visitor's own PC through `mv_connect`. Putting it online still
+  needs the owner's go-ahead. Remote workers are still "Not now".
 - All five phases are built. `README.md` lists every command, and a test checks that it does.
 - The web page starts the same commands as separate processes. Don't reimplement them there.
-- `tests/demo_web.py` shows the page on fake data.
+- `web/app.js` serves both pages; `SITE` in it is true on the website. The website may only store, continue,
+  verify and look things up. Keep `ACTIONS` in `mv_connect.py` that short.
+- `tests/demo_web.py` shows the local page on fake data, `tests/demo_site.py` the website.
 - Set up: `python -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements-dev.txt`
 - Test: `.venv\Scripts\python -m pytest`
 - Tests use the fake Telegram and Hugging Face in `tests/fakes.py`, with

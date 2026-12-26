@@ -1,0 +1,365 @@
+"""The website's Connect button: who may use this computer, and for what."""
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import modelvault as mv
+import mv_connect
+import mv_web
+from test_web import ARCHIVE, ROOT, Page
+
+SITE = "https://vault.example"
+CODE = "a" * 43
+URL = f"modelvault://connect?code={CODE}"
+
+
+class Registry:
+    """The few calls that `connect` makes, on a dictionary instead of the real registry."""
+    HKEY_CURRENT_USER, REG_SZ = "HKCU", 1
+
+    def __init__(self):
+        self.keys = {}
+
+    def CreateKey(self, root, path):
+        assert root == "HKCU"
+        self.keys.setdefault(path, {})
+        return Key(path)
+
+    def SetValueEx(self, key, name, _reserved, kind, value):
+        assert kind == self.REG_SZ
+        self.keys[key.path][name] = value
+
+    def DeleteKey(self, root, path):
+        assert root == "HKCU"
+        if path not in self.keys:
+            raise FileNotFoundError(path)
+        assert not any(k.startswith(path + "\\") for k in self.keys), "Windows refuses keys that have subkeys"
+        del self.keys[path]
+
+
+class Key:
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+
+@pytest.fixture
+def pc(vault, monkeypatch):
+    """A computer where `connect` was run for SITE. Records what the owner is shown."""
+    vault.registry, vault.shown, vault.answer, vault.started = Registry(), [], True, []
+    monkeypatch.setattr(mv_connect, "winreg", vault.registry)
+    monkeypatch.setattr(mv_connect, "on_windows", lambda: True)
+    monkeypatch.setattr(mv_connect, "ask_owner", lambda text: vault.shown.append(text) or vault.answer)
+    monkeypatch.setattr(mv_connect, "tell_owner", vault.shown.append)
+    monkeypatch.setattr(mv_connect, "helper_running", lambda: False)
+    monkeypatch.setattr(mv_connect, "start_helper", lambda: vault.started.append(1))
+    assert vault.run("connect", SITE) == 0
+    return vault
+
+
+@pytest.fixture
+def helper(pc, monkeypatch):
+    monkeypatch.setattr(mv_web, "SCRIPT", ROOT / "fake_cli.py")
+    monkeypatch.setenv("MODELVAULT_HOME", str(pc.home))
+    from fake_cli import make_hub
+    pc.hub.repos.update(make_hub().repos)
+    assert pc.run("open", URL) == 0
+    server = mv_connect.SiteServer(0)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    page = SitePage(server)
+    page.vault, page.thread = pc, thread
+    yield page
+    server.jobs.close()
+    server.shutdown()
+    server.server_close()
+
+
+class SitePage(Page):
+    """Asks the way the website does."""
+
+    def raw(self, method, path, body=None, headers=None, token=True):
+        sent = {"Origin": SITE, "Sec-Fetch-Site": "cross-site"}
+        if token:
+            sent["X-ModelVault-Token"] = CODE
+        return super().raw(method, path, body, {**sent, **(headers or {})}, token=False)
+
+
+# ---------------------------------------------------------------- connect, run once per computer
+
+def test_connect_teaches_windows_the_button(pc, capsys):
+    base = r"Software\Classes\modelvault"
+    assert pc.registry.keys[base]["URL Protocol"] == ""
+    command = pc.registry.keys[base + r"\shell\open\command"][""]
+    assert command.endswith('modelvault.py" open "%1"') and command.startswith('"')
+    assert mv_connect.settings() == {"site": SITE, "allowed": []}
+
+
+def test_connect_can_be_undone(pc, capsys):
+    pc.run("open", URL)
+    assert pc.run("connect", "--remove") == 0
+    assert pc.registry.keys == {} and mv_connect.settings()["site"] is None
+    assert pc.run("connect", "--remove") == 0
+    assert "nothing to remove" in capsys.readouterr().out.lower()
+
+
+@pytest.mark.parametrize("typed, site", [
+    ("https://Vault.Example/", SITE), ("https://vault.example/some/page?x#y", SITE), ("vault.example", SITE),
+    ("https://vault.example:443", SITE), ("https://vault.example:8443", SITE + ":8443"),
+    ("http://site.localhost:8380", "http://site.localhost:8380")])
+def test_the_site_address_is_tidied(typed, site):
+    assert mv_connect.site_address(typed) == site
+
+
+@pytest.mark.parametrize("typed", ["", "http://vault.example", "ftp://vault.example", "https://", "https://a@b.example",
+                                   "null", "*", "https://*", "https://*.example", "file:///c:/x", "https://a b.example",
+                                   "http://localhost.evil.example", "https://vault.example:99999", "http://127.0.0.1:1"])
+def test_addresses_that_are_not_safe_sites_are_refused(vault, typed):
+    with pytest.raises(mv.VaultError, match="https://"):
+        mv_connect.site_address(typed)
+
+
+def test_changing_the_site_forgets_earlier_browsers(pc):
+    pc.run("open", URL)
+    assert len(mv_connect.settings()["allowed"]) == 1
+    pc.run("connect", SITE)
+    assert len(mv_connect.settings()["allowed"]) == 1
+    pc.run("connect", "https://other.example")
+    assert mv_connect.settings() == {"site": "https://other.example", "allowed": []}
+
+
+def test_connect_needs_windows_and_an_address(vault, monkeypatch, capsys):
+    monkeypatch.setattr(mv_connect, "on_windows", lambda: False)
+    assert vault.run("connect", SITE) == 1
+    assert "Windows" in capsys.readouterr().err
+    monkeypatch.setattr(mv_connect, "on_windows", lambda: True)
+    assert vault.run("connect") == 1
+    assert "address" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- the button
+
+def test_the_owner_is_asked_once_per_browser(pc):
+    assert pc.run("open", URL) == 0
+    assert len(pc.shown) == 1 and SITE in pc.shown[0] and pc.started == [1]
+    pc.run("open", URL.replace("connect?", "connect/?"))     # some browsers add the slash
+    assert len(pc.shown) == 1 and len(pc.started) == 2
+    pc.run("open", URL.replace("aaa", "bbb"))
+    assert len(pc.shown) == 2
+
+
+def test_saying_no_starts_nothing(pc):
+    pc.answer = False
+    assert pc.run("open", URL) == 1
+    assert pc.started == [] and mv_connect.settings()["allowed"] == []
+
+
+def test_the_code_itself_is_not_stored(pc):
+    pc.run("open", URL)
+    assert CODE not in (pc.home / "site.json").read_text("utf-8")
+
+
+@pytest.mark.parametrize("url", [
+    "", "modelvault://", "modelvault://connect", "modelvault://connect?code=short", f"modelvault://archive?code={CODE}",
+    f"{URL}&x=1", f"{URL} --yes", f"https://connect?code={CODE}", f"{URL}\n"])
+def test_other_links_do_nothing(pc, url):
+    assert pc.run("open", url) == 1
+    assert pc.started == [] and mv_connect.settings()["allowed"] == []
+
+
+def test_a_link_cannot_smuggle_in_options(pc):
+    for extra in (["archive", "a/b"], ["--site", "https://evil.example"], ["--yes"]):
+        with pytest.raises(SystemExit):
+            pc.run("open", URL, *extra)
+    assert pc.started == [] and mv_connect.settings()["site"] == SITE
+
+
+def test_the_button_before_connect_explains_itself(pc):
+    pc.run("connect", "--remove")
+    assert pc.run("open", URL) == 1
+    assert "connect" in pc.shown[-1] and pc.started == []
+
+
+def test_a_running_helper_is_not_started_twice(pc, monkeypatch):
+    monkeypatch.setattr(mv_connect, "helper_running", lambda: True)
+    assert pc.run("open", URL) == 0
+    assert pc.started == []
+
+
+# ---------------------------------------------------------------- who may ask
+
+READS = ["/api/vault", "/api/job", "/api/model?id=1", "/api/search", "/api/inspect?link=a/b"]
+
+
+def test_the_helper_only_listens_on_this_computer(helper):
+    assert helper.server.server_address[0] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("path", READS)
+def test_only_the_site_gets_answers(helper, path):
+    port = helper.port
+    for origin in ("https://evil.example", "null", "http://vault.example", SITE + ":444", SITE + ".evil.example",
+                   f"http://127.0.0.1:{port}", ""):
+        status, headers, _ = helper.raw("GET", path, headers={"Origin": origin})
+        assert status == 403 and "Access-Control-Allow-Origin" not in headers
+    assert Page.raw(helper, "GET", path, headers={"X-ModelVault-Token": CODE}, token=False)[0] == 403     # no origin
+
+
+@pytest.mark.parametrize("path", READS)
+def test_an_unapproved_browser_is_refused(helper, path):
+    assert helper.raw("GET", path, token=False)[0] == 401
+    assert helper.raw("GET", path, headers={"X-ModelVault-Token": "b" * 43})[0] == 401
+    assert helper.raw("GET", path, headers={"X-ModelVault-Token": helper.server.token})[0] == 401
+
+
+def test_other_host_names_are_refused(helper):
+    assert helper.raw("GET", "/api/vault", headers={"Host": "evil.example"})[0] == 403
+
+
+def test_the_browser_check_before_a_request(helper):
+    ask = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Private-Network": "true"}
+    status, headers, _ = helper.raw("OPTIONS", "/api/jobs", headers=ask, token=False)
+    assert status == 204
+    assert headers["Access-Control-Allow-Origin"] == SITE and headers["Vary"] == "Origin"
+    assert headers["Access-Control-Allow-Private-Network"] == "true"
+    assert "x-modelvault-token" in headers["Access-Control-Allow-Headers"].lower()
+    assert "Access-Control-Allow-Credentials" not in headers
+    status, headers, _ = helper.raw("OPTIONS", "/api/jobs", headers={**ask, "Origin": "https://evil.example"})
+    assert status == 403 and "Access-Control-Allow-Origin" not in headers
+
+
+def test_errors_reach_the_site_as_words(helper):
+    status, headers, data = helper.raw("GET", "/api/inspect?link=https%3A%2F%2Fevil.example%2Fa%2Fb")
+    assert status == 400 and headers["Access-Control-Allow-Origin"] == SITE
+    assert "Hugging Face link" in json.loads(data)["error"]
+
+
+def test_removing_the_site_locks_out_a_running_helper(helper):
+    assert helper.get("/api/vault")[0] == 200
+    helper.vault.run("connect", "--remove")
+    assert helper.raw("GET", "/api/vault")[0] == 403
+
+
+# ---------------------------------------------------------------- what the site may do
+
+def test_a_pasted_link_ends_up_in_the_channel(helper):
+    status, info = helper.get("/api/inspect?link=https%3A%2F%2Fhuggingface.co%2Fowner%2Ftiny-abliterated")
+    assert status == 200
+    picks = [c["name"] for c in info["choices"] if c["suggested"]]
+    body = {"action": "archive", "repo": info["repo"], "commit": info["commit"], "picks": picks}
+    assert helper.post("/api/jobs", body)[0] == 200
+    assert helper.wait()["state"] == "done"
+    assert helper.post("/api/jobs", {"action": "verify", "id": 1})[0] == 200
+    assert "Verified" in helper.wait()["message"]
+    assert helper.get("/api/vault")[1]["models"][0]["status"] == "verified"
+
+
+@pytest.mark.parametrize("action", ["restore", "export", "repair", "copies", "check", "mirror", "setup", "", None])
+def test_the_site_cannot_run_anything_else(helper, tmp_path, action):
+    db = mv.open_db()
+    with db:
+        db.execute("INSERT INTO models VALUES(1,'a/b',?,NULL,-1,'2026-12-01','stored',NULL,NULL)", ("c" * 40,))
+    db.close()
+    status, reply = helper.post("/api/jobs", {"action": action, "id": 1, "folder": str(tmp_path), "replace": True})
+    assert status == 403 and "website" in reply["error"]
+    assert helper.get("/api/job")[1]["job"] is None
+
+
+@pytest.mark.parametrize("method, path", [("GET", "/"), ("GET", "/app.js"), ("GET", "/api/nothing"),
+                                          ("POST", "/api/mark"), ("POST", "/api/nothing")])
+def test_nothing_else_is_there(helper, method, path):
+    body = {"repo": "a/b", "important": True} if method == "POST" else None
+    assert helper.raw(method, path, body)[0] == 404
+
+
+def test_disconnecting_stops_the_helper(helper):
+    assert helper.post("/api/disconnect", {})[0] == 200
+    helper.thread.join(5)
+    assert not helper.thread.is_alive()
+
+
+def test_disconnecting_never_cuts_off_a_transfer(helper, monkeypatch):
+    monkeypatch.setenv("FAKE_PAUSE", "2")
+    helper.post("/api/jobs", ARCHIVE)
+    status, reply = helper.post("/api/disconnect", {})
+    assert status == 409 and "transfer" in reply["error"]
+    helper.post("/api/job/stop", {})
+    assert helper.wait()["state"] == "stopped"
+
+
+def test_the_helper_closes_when_nobody_uses_it(helper, monkeypatch):
+    monkeypatch.setattr(mv_connect, "IDLE_SECONDS", 0)
+    helper.thread.join(5)
+    assert not helper.thread.is_alive()
+
+
+def test_the_helper_stays_open_during_a_transfer(helper, monkeypatch):
+    monkeypatch.setenv("FAKE_PAUSE", "0.3")
+    helper.post("/api/jobs", ARCHIVE)
+    monkeypatch.setattr(mv_connect, "IDLE_SECONDS", 0)
+    time.sleep(0.5)
+    assert helper.thread.is_alive()
+    helper.server.jobs.current.process.wait(40)
+    helper.thread.join(5)
+    assert not helper.thread.is_alive()
+
+
+def test_the_page_and_its_host_settings_name_the_same_port():
+    web = ROOT.parent / "web"
+    address = f"http://127.0.0.1:{mv_connect.PORT}"
+    assert address in (web / "app.js").read_text("utf-8")
+    [rule] = json.loads((web / "vercel.json").read_text("utf-8"))["headers"]
+    policy = {h["key"]: h["value"] for h in rule["headers"]}["Content-Security-Policy"]
+    assert f"connect-src {address};" in policy
+    assert "default-src 'none'" in policy and "unsafe" not in policy and "frame-ancestors 'none'" in policy
+
+
+# ---------------------------------------------------------------- the real pieces, without the fakes above
+
+def test_a_taken_port_is_noticed(helper):
+    with pytest.raises(mv.VaultError, match="already in use"):
+        mv_connect.make_site_server(helper.port)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the button only works on Windows")
+def test_a_hidden_helper_starts_and_can_stop_a_transfer(vault, monkeypatch):
+    """The real background process: no window, so stopping has to work without one."""
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    mv_connect.save_settings({"site": SITE, "allowed": [mv_connect.fingerprint(CODE)]})
+    for name, value in {"MODELVAULT_HOME": vault.home, "FAKE_PAUSE": 0.5, "FAKE_SITE_PORT": port}.items():
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setattr(mv_connect, "PORT", port)
+    monkeypatch.setattr(mv_connect, "SCRIPT", Path(__file__).parent / "fake_cli.py")
+    assert not mv_connect.helper_running()
+    process = mv_connect.start_helper()
+    try:
+        end = time.monotonic() + 30
+        while not mv_connect.helper_running():
+            assert time.monotonic() < end, (vault.home / "connect.log").read_text("utf-8")
+            time.sleep(0.1)
+        page = object.__new__(SitePage)
+        page.port = port
+        assert page.post("/api/jobs", ARCHIVE)[0] == 200
+        while not (page.get("/api/vault")[1]["models"] or [{"parts": []}])[0]["parts"]:
+            time.sleep(0.05)
+        began = time.monotonic()
+        page.post("/api/job/stop", {})
+        job = page.wait()
+        assert job["state"] == "stopped" and time.monotonic() - began < 8, job
+        assert any("Finished parts are kept" in line for line in job["log"]), job     # asked, not killed
+        assert page.post("/api/disconnect", {})[0] == 200
+        process.wait(10)
+    finally:
+        process.kill()

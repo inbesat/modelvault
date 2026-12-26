@@ -1,0 +1,257 @@
+"""Lets one website, the owner's, use ModelVault on this computer.
+
+A website can't start programs, so `connect` teaches Windows the modelvault:// link once.
+The site's button opens that link, the owner allows it, and a small server with no window
+answers on 127.0.0.1. It only answers that site, and only to store, verify and look things up.
+"""
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import modelvault as mv
+import mv_web
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
+PORT = 8391                      # web/app.js and web/vercel.json name it too
+IDLE_SECONDS = 15 * 60           # an open page asks more often than this
+SCRIPT = Path(__file__).resolve().parent / "modelvault.py"
+KEY = r"Software\Classes\modelvault"
+ACTIONS = ("archive", "continue", "verify")
+
+
+def on_windows() -> bool:
+    return os.name == "nt"
+
+
+# ---------------------------------------------------------------- the site and the browsers allowed
+
+def settings() -> dict:
+    """{"site": address or None, "allowed": fingerprints of the browsers the owner said yes to}"""
+    try:
+        saved = json.loads((mv.HOME / "site.json").read_text("utf-8"))
+        return {"site": saved["site"], "allowed": list(saved["allowed"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"site": None, "allowed": []}
+
+
+def save_settings(new: dict) -> None:
+    mv.HOME.mkdir(parents=True, exist_ok=True)
+    fresh = mv.HOME / "site.new"
+    fresh.write_text(json.dumps(new), "utf-8")
+    os.replace(fresh, mv.HOME / "site.json")
+
+
+def fingerprint(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8", "replace")).hexdigest()
+
+
+def site_address(typed: str) -> str:
+    """The address the way browsers send it, like https://name.vercel.app"""
+    problem = mv.VaultError("Use the address of your website, like https://name.vercel.app")
+    typed = typed.strip()
+    try:
+        url = urlsplit(typed if "://" in typed else f"https://{typed}")
+        host, port = url.hostname or "", url.port
+    except ValueError:
+        raise problem
+    named = re.fullmatch(r"([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*", host)
+    local = url.scheme == "http" and host.endswith(".localhost")     # for trying the site before it is online
+    if not named or "@" in url.netloc or not (url.scheme == "https" or local):
+        raise problem
+    usual = 443 if url.scheme == "https" else 80
+    return f"{url.scheme}://{host}" + (f":{port}" if port not in (None, usual) else "")
+
+
+def cmd_connect(args) -> None:
+    if not on_windows():
+        raise mv.VaultError("The Connect button only works on Windows. Use `python modelvault.py web` here.")
+    if args.remove:
+        found = False
+        for path in (rf"{KEY}\shell\open\command", rf"{KEY}\shell\open", rf"{KEY}\shell", KEY):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+                found = True
+            except FileNotFoundError:
+                pass
+        found = found or settings()["site"] is not None
+        (mv.HOME / "site.json").unlink(missing_ok=True)
+        print("Removed. The website can't use this computer any more." if found else "There was nothing to remove.")
+        return
+    if not args.site:
+        raise mv.VaultError("Add the address of your website: python modelvault.py connect https://name.vercel.app")
+    site, before = site_address(args.site), settings()
+    save_settings({"site": site, "allowed": before["allowed"] if before["site"] == site else []})
+    quiet = Path(sys.executable).with_name("pythonw.exe")      # doesn't open a window
+    command = f'"{quiet if quiet.exists() else sys.executable}" "{SCRIPT}" open "%1"'
+    for path, values in ((KEY, {"": "URL:ModelVault", "URL Protocol": ""}),
+                         (rf"{KEY}\shell\open\command", {"": command})):
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as key:
+            for name, value in values.items():
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+    print(f"Ready. Open {site} on this computer and click Connect to PC.\n"
+          "Only that website can use ModelVault here, and it can't delete, replace or restore anything.\n"
+          "To undo this: python modelvault.py connect --remove")
+    if not mv.CONFIG.exists():
+        print("Telegram isn't connected on this computer yet. Run: python modelvault.py setup")
+
+
+# ---------------------------------------------------------------- the button
+
+def message_box(text: str, kind: int) -> int:
+    import ctypes
+    in_front = 0x10000 | 0x40000      # MB_SETFOREGROUND | MB_TOPMOST
+    return ctypes.windll.user32.MessageBoxW(None, text, "ModelVault", kind | in_front)
+
+
+def ask_owner(text: str) -> bool:
+    return message_box(text, 0x4 | 0x20 | 0x100) == 6      # yes or no, with No as the default
+
+
+def tell_owner(text: str) -> None:
+    message_box(text, 0x40)
+
+
+def helper_running() -> bool:
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2)
+    try:
+        c.request("GET", "/")
+        return c.getresponse().getheader("Server", "").startswith("ModelVault")
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        c.close()
+
+
+def start_helper() -> subprocess.Popen:
+    # python.exe and not pythonw.exe: this gives it a console nobody sees, which stopping a transfer needs.
+    python = Path(sys.executable).with_name("python.exe")
+    with open(mv.HOME / "connect.log", "w", encoding="utf-8") as log:
+        return subprocess.Popen([str(python if python.exists() else sys.executable), str(SCRIPT), "open"],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=SCRIPT.parent,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def cmd_open(args) -> int:
+    if args.url is None:
+        return serve()
+    link = re.fullmatch(r"modelvault://connect/?\?code=([A-Za-z0-9_-]{43})", args.url)
+    if not link:
+        tell_owner("That link isn't from ModelVault's Connect button, so nothing was started.")
+        return 1
+    now = settings()
+    if not now["site"]:
+        tell_owner("Tell ModelVault which website to trust first. In its folder, run:\n\n"
+                   "python modelvault.py connect https://your-site")
+        return 1
+    code = fingerprint(link[1])
+    if code not in now["allowed"]:
+        if not ask_owner(f"Allow {now['site']} to use ModelVault on this computer?\n\n"
+                         "It can store Hugging Face models in your Telegram channel, verify them and list them. "
+                         "It can't delete, replace or restore anything.\n\n"
+                         "Choose No if you didn't just click Connect to PC."):
+            return 1
+        save_settings({**now, "allowed": [*now["allowed"], code][-10:]})
+    if not helper_running():
+        start_helper()
+    return 0
+
+
+# ---------------------------------------------------------------- answering the site
+
+class SiteHandler(mv_web.Handler):
+    files = {}
+
+    def site(self) -> str | None:
+        """The website, if this request comes from it."""
+        site = settings()["site"]
+        return site if site and self.headers.get("Origin") == site else None
+
+    def extra_headers(self) -> dict:
+        site = self.site()
+        return {"Vary": "Origin", **({"Access-Control-Allow-Origin": site} if site else {})}
+
+    def check_sender(self, changes: bool) -> None:
+        if self.headers.get("Host", "") not in self.server.hosts:
+            raise mv_web.Refused(403, "Wrong address.")
+        if not self.site():
+            raise mv_web.Refused(403, "This website can't use ModelVault.")
+
+    def check_token(self) -> None:
+        if fingerprint(self.headers.get("X-ModelVault-Token", "")) not in settings()["allowed"]:
+            raise mv_web.Refused(401, "This browser isn't connected yet. Click Connect to PC.")
+        self.server.last_used = time.monotonic()
+
+    def do_OPTIONS(self):
+        """Browsers ask this before a website's request to this computer."""
+        try:
+            self.check_sender(changes=True)
+        except mv_web.Refused as e:
+            self.reply(e.status, b"", "text/plain")
+            return
+        self.send_response(204)
+        for name, value in {**self.extra_headers(), "Access-Control-Allow-Methods": "GET, POST",
+                            "Access-Control-Allow-Headers": "X-ModelVault-Token, Content-Type",
+                            "Access-Control-Allow-Private-Network": "true", "Access-Control-Max-Age": "600"}.items():
+            self.send_header(name, value)
+        self.end_headers()
+
+    def act(self, body: dict) -> dict:
+        if self.path == "/api/disconnect":
+            if self.server.jobs.busy():
+                raise mv_web.Refused(409, "A transfer is running. Wait for it to finish, or stop it first.")
+            self.server.close_soon()
+            return {}
+        if self.path == "/api/jobs" and body.get("action") not in ACTIONS:
+            raise mv_web.Refused(403, "The website can't do that. Use the terminal on this computer.")
+        if self.path == "/api/mark":
+            raise mv_web.Refused(404, "Nothing here.")
+        return super().act(body)
+
+
+class SiteServer(mv_web.Server):
+    def __init__(self, port: int):
+        super().__init__(port, SiteHandler)
+        self.last_used, self.closing = time.monotonic(), False
+
+    def close_soon(self) -> None:
+        if not self.closing:
+            self.closing = True      # shutdown() waits for the server's own loop, so it can't be called from it
+            threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def service_actions(self) -> None:
+        if self.jobs.busy():
+            self.last_used = time.monotonic()
+        elif time.monotonic() - self.last_used > IDLE_SECONDS:
+            self.close_soon()
+
+
+def make_site_server(port: int) -> SiteServer:
+    try:
+        return SiteServer(port)
+    except OSError:
+        raise mv.VaultError(f"Port {port} is already in use by another program, so the website can't connect.")
+
+
+def serve() -> int:
+    server = make_site_server(PORT)
+    print(f"Answering {settings()['site']} on this computer. Close this to disconnect it.", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.jobs.close()
+        server.server_close()
+    return 0

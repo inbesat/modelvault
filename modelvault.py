@@ -766,6 +766,9 @@ async def log_in():
     return client, app
 
 
+CONNECTED = "ModelVault is connected."      # posted by setup, and how a second computer finds the channel
+
+
 def channel_problem(chat) -> str | None:
     if not isinstance(chat, types.Channel) or not chat.broadcast:
         return ("That's a group or chat, not a channel. In Telegram's menu choose New Channel, "
@@ -775,11 +778,29 @@ def channel_problem(chat) -> str | None:
     return None
 
 
+async def existing_channels(client):
+    """This account's private channels that ModelVault has used and can post in."""
+    async for dialog in client.iter_dialogs():
+        chat = dialog.entity
+        if channel_problem(chat):
+            continue
+        can_post = chat.creator or (chat.admin_rights and chat.admin_rights.post_messages)
+        if can_post and (chat.title == "ModelVault"
+                         or await client.get_messages(chat, limit=1, search=CONNECTED)):
+            yield chat
+
+
 async def find_channel(client, me) -> tuple[int, str]:
-    """(id, title) of the private channel to use: made here, or found by a posted code."""
+    """(id, title) of the private channel to use: an earlier one, a new one, or found by a posted code."""
     print("\nStep 3. Choose the private channel that will hold your models.")
-    if not me.bot and input("  Create a new private channel called ModelVault for you? [Y/n] "
-                            ).strip().lower() in ("", "y", "yes"):
+    if not me.bot:       # Telegram doesn't let bots list their chats
+        print("  Looking for a channel ModelVault already uses...")
+        async for chat in existing_channels(client):
+            if input(f"  Use your existing channel '{shown(chat.title)}'? [Y/n] "
+                     ).strip().lower() in ("", "y", "yes"):
+                return utils.get_peer_id(chat), chat.title
+    if not me.bot and input("  Create a NEW private channel called ModelVault? [y/N] "
+                            ).strip().lower() in ("y", "yes"):
         result = await client(functions.channels.CreateChannelRequest(
             title="ModelVault", about="Private model archive. Keep this channel private.", broadcast=True))
         chat = result.chats[0]
@@ -816,7 +837,7 @@ async def cmd_setup(_args) -> None:
     try:
         channel, title = await find_channel(client, await client.get_me())
         try:
-            await client.send_message(channel, "ModelVault is connected.")
+            await client.send_message(channel, CONNECTED)
         except errors.RPCError as e:
             raise VaultError(f"Can't post in that channel: {e}")
         save_config({**app, "channel": channel})
@@ -1256,6 +1277,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, choices=range(1024, 65536), default=8377, metavar="PORT")
     s.add_argument("--no-browser", action="store_true", help="only print the link")
     s.set_defaults(run=later("mv_web", "cmd_web"))
+    s = sub.add_parser("connect")
+    s.add_argument("site", nargs="?", help="the address of your ModelVault website")
+    s.add_argument("--remove", action="store_true", help="stop the website from using this computer")
+    s.set_defaults(run=later("mv_connect", "cmd_connect"))
+    # Browsers start this one with text from a website, so it must never get any options.
+    s = sub.add_parser("open", help="used by the website's Connect button")
+    s.add_argument("url", nargs="?")
+    s.set_defaults(run=later("mv_connect", "cmd_open"))
     s = sub.add_parser("schedule")
     s.add_argument("--at", type=lambda t: importlib.import_module("mv_schedule").clock(t), default="12:00",
                    metavar="HH:MM", help="when to check each day (default 12:00)")
@@ -1269,7 +1298,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
             "check", "history", "repair", "search", "mark", "unmark", "marks",
-            "export", "mirror", "copies", "web", "schedule"}
+            "export", "mirror", "copies", "web", "connect", "open", "schedule"}
 
 
 def main(argv: list[str] | None = None) -> int:

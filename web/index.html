@@ -17,6 +17,8 @@
       <a href="#/" data-page="vault">Vault</a>
       <a href="#/find" data-page="find">Find models</a>
     </nav>
+    <p id="connection" hidden><span id="connection-state" role="status"></span>
+      <button type="button" id="disconnect">Disconnect</button></p>
   </header>
   <section id="job" aria-label="Running command" hidden>
     <div class="job-head">
@@ -38,7 +40,7 @@
     <noscript><p>This page needs JavaScript. Everything here also works in the terminal: python modelvault.py --help</p></noscript>
   </main>
   <footer>
-    <p>Runs on this computer only. Transfers continue if you close the browser, but not if you close the ModelVault terminal window.</p>
+    <p id="about">Runs on this computer only. Transfers continue if you close the browser, but not if you close the ModelVault terminal window.</p>
   </footer>
 </body>
 </html>

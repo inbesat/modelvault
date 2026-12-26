@@ -23,6 +23,7 @@ class SetupClient:
     bot = True
     logins = []
     created = []
+    dialogs = []      # (channel, whether ModelVault's own message is found in it)
 
     def __init__(self, *_args, **_kw):
         self.sent = []
@@ -48,6 +49,15 @@ class SetupClient:
         assert request.broadcast and not request.megagroup
         self.created.append(request.title)
         return SimpleNamespace(chats=[channel(id=77, title=request.title)])
+
+    async def iter_dialogs(self):
+        assert not self.bot, "Telegram doesn't let bots list their chats"
+        for chat, _ in self.dialogs:
+            yield SimpleNamespace(entity=chat)
+
+    async def get_messages(self, chat, limit, search):
+        assert search == "ModelVault is connected."
+        return [m for c, used in self.dialogs if c is chat and used for m in ("found",)][:limit]
 
     def on(self, _event):
         def register(handler):
@@ -135,16 +145,54 @@ def test_an_existing_login_can_be_changed(setup, monkeypatch):
 
 
 def test_a_personal_account_can_have_the_channel_made_for_it(setup):
-    setup.typed, setup.pasted = [API_ID, "yes", ""], [API_HASH, ""]
+    setup.typed, setup.pasted = [API_ID, "yes", "y"], [API_HASH, ""]
     assert setup.run("setup") == 0
     assert SetupClient.created == ["ModelVault"]
     assert mv.read_config()["channel"] == -1000000000077
 
 
-def test_no_channel_is_made_without_agreement(setup):
-    setup.typed, setup.pasted = [API_ID, "yes", "n"], [API_HASH, ""]
+@pytest.mark.parametrize("answer", ["", "n"])
+def test_no_channel_is_made_without_agreement(setup, answer):
+    setup.typed, setup.pasted = [API_ID, "yes", answer], [API_HASH, ""]
     assert setup.run("setup") == 0
     assert SetupClient.created == []
+
+
+POSTER = types.ChatAdminRights(post_messages=True)
+
+
+@pytest.mark.parametrize("chat, used", [
+    (channel(id=9, title="ModelVault", creator=True), False),
+    (channel(id=9, title="Our models", creator=True), True),
+    (channel(id=9, title="Our models", admin_rights=POSTER), True),
+])
+def test_a_second_computer_finds_the_existing_channel(setup, monkeypatch, chat, used):
+    monkeypatch.setattr(SetupClient, "dialogs", [(channel(id=8, title="News", creator=True), False), (chat, used)])
+    setup.typed, setup.pasted = [API_ID, "yes", ""], [API_HASH, ""]
+    assert setup.run("setup") == 0
+    assert mv.read_config()["channel"] == -1000000000009
+    assert SetupClient.created == []
+
+
+@pytest.mark.parametrize("chat", [
+    channel(id=9, title="ModelVault"),
+    channel(id=9, title="ModelVault", creator=True, username="open"),
+    channel(id=9, title="ModelVault", creator=True, broadcast=False, megagroup=True),
+    channel(id=9, title="ModelVault", admin_rights=types.ChatAdminRights(pin_messages=True)),
+    types.User(id=9, first_name="ModelVault"),
+])
+def test_channels_that_would_not_work_are_not_offered(setup, monkeypatch, chat):
+    monkeypatch.setattr(SetupClient, "dialogs", [(chat, True)])
+    setup.typed, setup.pasted = [API_ID, "yes", ""], [API_HASH, ""]
+    assert setup.run("setup") == 0
+    assert mv.read_config()["channel"] == -1001      # the one with the posted code
+
+
+def test_the_existing_channel_can_be_declined(setup, monkeypatch):
+    monkeypatch.setattr(SetupClient, "dialogs", [(channel(id=9, title="ModelVault", creator=True), True)])
+    setup.typed, setup.pasted = [API_ID, "yes", "n", "y"], [API_HASH, ""]
+    assert setup.run("setup") == 0
+    assert SetupClient.created == ["ModelVault"]
 
 
 def test_setup_explains_a_refused_login(setup, monkeypatch, capsys):

@@ -66,5 +66,10 @@ def install() -> None:
 
 if __name__ == "__main__":
     install()
+    if "FAKE_SITE_PORT" in os.environ:
+        import mv_connect
+        import mv_web
+        mv_connect.PORT = int(os.environ["FAKE_SITE_PORT"])
+        mv_connect.SCRIPT = mv_web.SCRIPT = Path(__file__)
     mv.stop_on_break()
     sys.exit(mv.main())

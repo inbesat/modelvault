@@ -100,12 +100,15 @@ class Jobs:
 
     def start(self, title: str, argv: list[str]) -> None:
         with self.lock:
-            if self.current and self.current.state == "running":
+            if self.busy():
                 raise Refused(409, "Something is already running. Wait for it to finish, or stop it first.")
             self.current = Job(title, argv)
 
+    def busy(self) -> bool:
+        return bool(self.current and self.current.state == "running")
+
     def close(self) -> None:
-        if self.current and self.current.state == "running":
+        if self.busy():
             self.current.stop()
 
 
@@ -137,14 +140,14 @@ def job_command(db, body: dict) -> tuple[str, list[str]]:
         need(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit), "Which version of the model?")
         need(isinstance(picks, list) and len(picks) <= 500 and all(isinstance(p, str) for p in picks),
              "Choose which files to archive.")
-        return f"Archiving {repo}", ["archive", f"https://huggingface.co/{repo}/tree/{commit}", "--yes",
+        return f"Storing {repo}", ["archive", f"https://huggingface.co/{repo}/tree/{commit}", "--yes",
                                      *(f"--pick={p}" for p in picks)]
     need(action in ("continue", "verify", "check", "repair", "copies", "restore", "export"), "Unknown action.")
     m = known_model(db, body)
     name, number = m["repo"], str(m["id"])
     if action == "continue":
         need(m["status"] == "incomplete", "That archive is already finished.")
-        return f"Archiving {name}", ["archive", name, "--yes"]
+        return f"Storing {name}", ["archive", name, "--yes"]
     if action in ("restore", "export"):
         replace = ["--replace"] if body.get("replace") is True else []
         title = "Restoring" if action == "restore" else "Copying to a drive:"
@@ -238,8 +241,8 @@ class Server(ThreadingHTTPServer):
     # On Windows this option would let another program listen on the same port.
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, port: int):
-        super().__init__(("127.0.0.1", port), Handler)
+    def __init__(self, port: int, handler=None):
+        super().__init__(("127.0.0.1", port), handler or Handler)
         self.token, self.jobs = secrets.token_urlsafe(32), Jobs()
         self.hosts = {f"{name}:{self.server_address[1]}" for name in ("127.0.0.1", "localhost")}
 
@@ -252,13 +255,17 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version, sys_version = "ModelVault", ""
     timeout = 60
+    files, gets = FILES, GETS
+
+    def extra_headers(self) -> dict:
+        return {}
 
     def log_message(self, *_args):
         pass
 
     def reply(self, status: int, data: bytes, kind: str) -> None:
         self.send_response(status)
-        for name, value in {**HEADERS, "Content-Type": f"{kind}; charset=utf-8",
+        for name, value in {**HEADERS, **self.extra_headers(), "Content-Type": f"{kind}; charset=utf-8",
                             "Content-Length": str(len(data))}.items():
             self.send_header(name, value)
         if status >= 400:       # an unread body would be taken for the next request
@@ -315,8 +322,8 @@ class Handler(BaseHTTPRequestHandler):
         def work():
             self.check_sender(changes=False)
             url = urlsplit(self.path)
-            if self.path in FILES:
-                name, kind = FILES[self.path]
+            if self.path in self.files:
+                name, kind = self.files[self.path]
                 return (HERE / "web" / name).read_bytes(), kind
             if not url.path.startswith("/api/"):
                 raise Refused(404, "Nothing here.")
@@ -324,30 +331,32 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/job":
                 job = self.server.jobs.current
                 return {"job": job.view() if job else None}
-            if url.path not in GETS:
+            if url.path not in self.gets:
                 raise Refused(404, "Nothing here.")
-            return GETS[url.path]({k: v[0] for k, v in parse_qs(url.query).items()})
+            return self.gets[url.path]({k: v[0] for k, v in parse_qs(url.query).items()})
         self.answer(work)
 
     def do_POST(self):
         def work():
             self.check_sender(changes=True)
             self.check_token()
-            body = self.body()
-            if self.path == "/api/jobs":
-                db = mv.open_db()
-                try:
-                    self.server.jobs.start(*job_command(db, body))
-                finally:
-                    db.close()
-                return {}
-            if self.path == "/api/job/stop":
-                self.server.jobs.close()
-                return {}
-            if self.path == "/api/mark":
-                return post_mark(body)
-            raise Refused(404, "Nothing here.")
+            return self.act(self.body())
         self.answer(work)
+
+    def act(self, body: dict) -> dict:
+        if self.path == "/api/jobs":
+            db = mv.open_db()
+            try:
+                self.server.jobs.start(*job_command(db, body))
+            finally:
+                db.close()
+            return {}
+        if self.path == "/api/job/stop":
+            self.server.jobs.close()
+            return {}
+        if self.path == "/api/mark":
+            return post_mark(body)
+        raise Refused(404, "Nothing here.")
 
 
 def make_server(port: int) -> Server:
@@ -369,7 +378,7 @@ def cmd_web(args) -> None:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        if server.jobs.current and server.jobs.current.state == "running":
+        if server.jobs.busy():
             print("\nStopping the running transfer. Finished parts are kept.")
         else:
             print("\nClosed.")

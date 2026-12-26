@@ -16,7 +16,13 @@ function h(tag, props, ...children) {
 const byId = (id) => document.getElementById(id);
 const view = byId("view");
 
+// The same page runs in two places: on 127.0.0.1, opened by `web`, and on the owner's website, where a
+// small ModelVault program on the visitor's computer does the work (mv_connect.py).
+const SITE = !["127.0.0.1", "localhost"].includes(location.hostname);
+const PC = SITE ? "http://127.0.0.1:8391" : "";
+
 function takeToken() {
+  if (SITE) return localStorage.getItem("code") || "";
   const found = location.hash.match(/^#token=([\w-]+)$/);
   if (found) {
     sessionStorage.setItem("token", found[1]);
@@ -27,6 +33,7 @@ function takeToken() {
 let token = takeToken();
 
 class Problem extends Error {}
+class NotConnected extends Problem {}
 
 async function api(path, body) {
   const options = { headers: { "X-ModelVault-Token": token } };
@@ -37,11 +44,15 @@ async function api(path, body) {
   }
   let reply;
   try {
-    reply = await fetch(path, options);
+    // Tells the browser the address is this computer, so it can ask the visitor instead of blocking it.
+    if (SITE) options.targetAddressSpace = "loopback";
+    reply = await fetch(PC + path, options);
   } catch {
+    if (SITE) throw new NotConnected("This PC isn't connected.");
     throw new Problem("ModelVault isn't running. Start it again in the terminal with: python modelvault.py web");
   }
   const data = await reply.json();
+  if (SITE && (reply.status === 401 || reply.status === 403) && !body) throw new NotConnected(data.error);
   if (!reply.ok) throw new Problem(data.error);
   return data;
 }
@@ -132,7 +143,7 @@ function showJob() {
   byId("job-bar").setAttribute("aria-valuenow", percent.toFixed(0));
   byId("job-fill").style.width = `${percent}%`;
   byId("job-numbers").textContent = !running || !p ? "" :
-    `${p.label}: ${percent.toFixed(1)}%, ${human(p.done)} of ${human(p.total)}${timeLeft(p)}`;
+    `${percent.toFixed(1)}%, ${human(p.done)} of ${human(p.total)}${timeLeft(p)}`;
   const state = byId("job-state");
   const text = running ? (p ? "" : "Working...") :
     { done: job.message || "Finished.", stopped: "Stopped. Finished parts are kept.", failed: job.message }[job.state];
@@ -149,11 +160,13 @@ async function followJob() {
     job = (await api("/api/job")).job;
     showJob();
   } catch (e) {
+    if (e instanceof NotConnected) lost();
     if (before === "running") {
       byId("job-state").textContent = e.message;
       byId("job-numbers").textContent = "";
     }
   }
+  if (!connected) return;
   if (before === "running" && job.state !== "running") render(false);
   if (job && job.state === "running") timer = setTimeout(followJob, 1000);
   for (const b of document.querySelectorAll("[data-starts]")) {
@@ -197,6 +210,113 @@ byId("job-close").addEventListener("click", () => {
   view.focus();
 });
 
+// ---------------------------------------------------------------- connecting the website to this PC
+
+let connected = !SITE;
+
+function showConnection() {
+  byId("connection").hidden = !SITE || !connected;
+  document.querySelector("nav").hidden = !connected;
+  if (SITE) {
+    byId("connection-state").textContent = connected ? "This PC is connected" : "";
+    byId("about").textContent = "Models go from Hugging Face through your PC to your Telegram channel, never through this website. "
+      + "Keep the PC on and awake until a transfer finishes. You can close this page.";
+  }
+}
+
+function lost() {
+  if (!connected) return;
+  connected = false;
+  job = null;
+  showJob();
+  showConnection();
+  render(true);
+}
+
+async function tryConnection() {
+  if (!token) return false;
+  try {
+    await api("/api/vault");
+  } catch (e) {
+    if (e instanceof NotConnected) return false;
+    throw e;
+  }
+  connected = true;
+  showConnection();
+  followJob();
+  return true;
+}
+
+// The path a model takes. The gaps close when this PC is connected.
+function route(state) {
+  const words = { off: "This PC isn't connected", waiting: "Connecting to this PC", on: "This PC is connected" }[state];
+  return h("div", { class: `route ${state}`, role: "img", "aria-label": `Hugging Face to this PC to your Telegram channel. ${words}.` },
+    h("span", {}, "Hugging Face"), h("i"), h("strong", {}, "This PC"), h("i"), h("span", {}, "Your Telegram channel"));
+}
+
+function firstTime() {
+  return h("details", { class: "first-time" }, h("summary", {}, "First time on this PC?"),
+    h("p", {}, "ModelVault has to be installed here once, because a website can't run commands by itself. In the ModelVault folder, run these one at a time:"),
+    h("ol", { class: "commands" },
+      h("li", {}, h("code", {}, ".venv\\Scripts\\python modelvault.py setup"), h("span", {}, "Logs in to Telegram and finds your channel.")),
+      h("li", {}, h("code", {}, `.venv\\Scripts\\python modelvault.py connect ${location.origin}`), h("span", {}, "Lets this website, and no other, use ModelVault here."))));
+}
+
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+let attempt = 0;
+
+async function connect(draw) {
+  const mine = ++attempt;
+  if (!token) {
+    const random = crypto.getRandomValues(new Uint8Array(32));
+    token = btoa(String.fromCharCode(...random)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+    localStorage.setItem("code", token);
+  }
+  draw("waiting");
+  location.href = `modelvault://connect?code=${token}`;
+  const end = Date.now() + 90_000;     // time to read and answer the questions
+  while (Date.now() < end && mine === attempt) {
+    await pause(1000);
+    if (mine === attempt && await tryConnection()) {
+      render(true);
+      return;
+    }
+  }
+  if (mine === attempt) draw("failed");
+}
+
+function connectPage() {
+  const box = h("div");
+  const status = h("div", { role: "status" });
+  const button = h("button", { type: "button", class: "main big", onclick: () => connect(draw) });
+
+  function draw(state) {
+    box.replaceChildren(route(state === "waiting" ? "waiting" : "off"));
+    button.textContent = state === "waiting" ? "Open ModelVault again" : "Connect to PC";
+    button.classList.toggle("main", state !== "waiting");
+    status.replaceChildren(...{
+      off: [h("p", {}, "Then paste a Hugging Face link here, and this PC sends the model to your Telegram channel.")],
+      waiting: [h("p", {}, h("strong", {}, "Waiting for this PC.")),
+        h("p", {}, "The first time, say yes to each question: your browser asks to open ModelVault, ModelVault asks to allow this website, and your browser may ask to reach apps on this device.")],
+      failed: [h("div", { class: "note problem" }, h("p", {}, h("strong", {}, "This PC didn't answer.")),
+        h("p", {}, "If nothing opened, ModelVault isn't set up here yet. The steps are below."),
+        h("p", {}, "If you said no to a question, click Connect to PC again. If your browser no longer asks, allow this site to reach apps on this device in its site settings."))],
+    }[state]);
+  }
+  draw("off");
+  return [h("h1", {}, "Connect this PC to your vault"), box, h("div", { class: "next" }, button, status), firstTime()];
+}
+
+byId("disconnect").addEventListener("click", async () => {
+  try {
+    await api("/api/disconnect", {});
+    lost();
+  } catch (e) {
+    if (e instanceof NotConnected) lost();
+    else byId("connection-state").textContent = e.message;
+  }
+});
+
 // ---------------------------------------------------------------- pages
 
 function linkForm() {
@@ -218,9 +338,9 @@ async function vaultPage() {
     h("h1", {}, "Your vault"),
     v.connected ? linkForm() : h("div", { class: "note problem" },
       h("p", {}, "Telegram isn't connected yet. Run this in your terminal, then reload this page:"),
-      h("p", {}, h("code", {}, "python modelvault.py setup"))),
+      h("p", {}, h("code", {}, ".venv\\Scripts\\python modelvault.py setup"))),
     v.models.length === 0
-      ? h("p", { class: "muted" }, "Nothing is archived yet. Paste a link above to choose what to save.")
+      ? h("p", { class: "muted" }, "Nothing is stored yet. Paste a link above to choose what to store.")
       : h("ul", { class: "models" }, v.models.slice().reverse().map((m) => h("li", {},
         h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)), strip(m), facts(m)))),
     wanted.length > 0 && h("section", {}, h("h2", {}, "Marked important, not archived"),
@@ -242,7 +362,7 @@ async function addPage(query) {
     const none = info.choices.length > 0 && picked.length === 0;
     button.dataset.off = none ? "1" : "";
     button.disabled = none || Boolean(job && job.state === "running");
-    button.textContent = `Archive ${human(size)}`;
+    button.textContent = `Store ${human(size)} in Telegram`;
     total.textContent = none ? "Choose at least one version."
       : `This uses about ${human(2 * size)} of internet data: once down from Hugging Face, once up to Telegram. Nothing is saved on this computer.`;
   }
@@ -283,8 +403,12 @@ function cardSection(repo) {
 }
 
 function nextStep(m, errors) {
+  if (SITE && m.status === "damaged") {
+    return h("div", { class: "note problem" }, h("p", {}, "Some parts are missing or damaged in Telegram. Repair it in the terminal on this PC:"),
+      h("p", {}, h("code", {}, `.venv\\Scripts\\python modelvault.py repair ${m.id}`)));
+  }
   const [text, body, why] = {
-    incomplete: ["Continue archiving", { action: "continue", id: m.id }, "Finished parts are kept, so this carries on from there."],
+    incomplete: ["Continue storing", { action: "continue", id: m.id }, "Finished parts are kept, so this carries on from there."],
     damaged: ["Repair", { action: "repair", id: m.id }, "Finds the bad parts and uploads only those again."],
     stored: ["Verify", { action: "verify", id: m.id }, `Downloads all ${human(m.size)} again and checks every file against its original hash.`],
     verified: ["Verify again", { action: "verify", id: m.id }, `Last verified ${m.verified_at ? when(m.verified_at) : ""}. Verifying downloads all ${human(m.size)}.`],
@@ -321,8 +445,11 @@ async function modelPage(query) {
   } }, m.important ? "Remove the important mark" : "Mark as important");
   return [
     h("h1", {}, m.repo), facts(m), strip(m, true), nextStep(m, errors), errors,
-    m.status !== "incomplete" && restoreSection(m, errors),
-    m.status !== "incomplete" && h("section", {}, h("h2", {}, "Second copies"),
+    SITE && m.status !== "incomplete" && h("section", {}, h("h2", {}, "Restore"),
+      h("p", {}, "This website can only store and check models. To get this one back, run this in the terminal on this PC:"),
+      h("p", {}, h("code", {}, `.venv\\Scripts\\python modelvault.py restore ${m.id} E:\\restored`))),
+    !SITE && m.status !== "incomplete" && restoreSection(m, errors),
+    !SITE && m.status !== "incomplete" && h("section", {}, h("h2", {}, "Second copies"),
       m.copies.length === 0 ? h("p", {}, "None yet. To make one on a drive, use the restore section above.")
         : h("ul", { class: "timeline" }, m.copies.map((c) => h("li", {},
           h("span", { class: c.status === "damaged" ? "bad" : "" }, c.kind === "drive" ? `Drive, ${c.status}` : `Hugging Face, ${c.status}`),
@@ -333,7 +460,7 @@ async function modelPage(query) {
     h("section", {}, h("h2", {}, "History"),
       h("ol", { class: "timeline" }, m.timeline.map((e) => h("li", {}, h("time", { datetime: e.at }, when(e.at)),
         h("span", {}, e.word, e.detail && `: ${e.detail}`, e.checks > 1 && ` (${e.checks} checks, last ${when(e.until)})`)))),
-      h("div", { class: "actions" }, m.status !== "incomplete" && starter("Check the original", { action: "check", id: m.id }, errors), mark)),
+      !SITE && h("div", { class: "actions" }, m.status !== "incomplete" && starter("Check the original", { action: "check", id: m.id }, errors), mark)),
     h("section", {}, h("h2", {}, "Files"),
       h("ul", { class: "files" }, m.files.map((f) => h("li", {}, h("span", {}, f.path), h("span", {}, human(f.size)),
         h("span", { class: "muted" }, f.parts === f.needed ? count(f.parts, "part", "parts") : `${f.parts} of ${f.needed} parts`)))),
@@ -381,7 +508,7 @@ function found(r) {
       h("span", {}, r.formats.join(", ")), h("span", {}, `Licence: ${r.license || "not stated"}`),
       h("span", {}, `Updated ${r.updated || "unknown"}`), r.gated && h("span", {}, "Gated")),
     r.base.length > 0 && h("p", { class: "muted" }, `Based on ${r.base.slice(0, 3).join(", ")}`),
-    h("div", { class: "actions" }, r.saved ? h("a", { href: modelLink(r.saved) }, "In your vault") : null, mark), errors);
+    h("div", { class: "actions" }, r.saved ? h("a", { href: modelLink(r.saved) }, "In your vault") : null, !SITE && mark), errors);
 }
 
 async function findPage(query, draw) {
@@ -406,11 +533,12 @@ let latest = 0;
 async function render(moved) {
   const mine = ++latest;
   const [path, query] = location.hash.replace(/^#/, "").split("?");
-  const [tab, page, title] = PAGES[path] || PAGES["/"];
+  const [tab, page, title] = connected ? PAGES[path] || PAGES["/"] : ["", connectPage, "Connect this PC"];
   const draw = (nodes) => {
     if (mine === latest) view.replaceChildren(...nodes.filter(Boolean));
   };
   document.title = `${title} - ModelVault`;
+  showConnection();
   for (const a of document.querySelectorAll("nav a")) {
     if (a.dataset.page === tab) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
@@ -419,6 +547,7 @@ async function render(moved) {
   try {
     draw(await page(new URLSearchParams(query || ""), draw));
   } catch (e) {
+    if (e instanceof NotConnected) return lost();
     if (!(e instanceof Problem)) throw e;
     draw([h("h1", {}, title), h("div", { class: "note problem", role: "alert" }, h("p", {}, e.message)),
       path === "/add" ? linkForm() : h("button", { type: "button", onclick: () => render(true) }, "Try again")]);
@@ -435,11 +564,18 @@ byId("skip").addEventListener("click", (e) => {
 });
 
 window.addEventListener("hashchange", () => {
-  if (location.hash.startsWith("#token=")) {
+  if (!SITE && location.hash.startsWith("#token=")) {
     token = takeToken();
     followJob();
   }
   render(true);
 });
 
-followJob().then(() => render(false));
+showConnection();
+if (SITE) {
+  // Only a browser that has connected before looks for the PC by itself, so a first visit asks nothing.
+  tryConnection().catch(() => false).then(() => render(false));
+  setInterval(() => connected && followJob(), 5 * 60_000);     // the program on the PC closes when nobody uses it
+} else {
+  followJob().then(() => render(false));
+}

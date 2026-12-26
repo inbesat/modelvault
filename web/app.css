@@ -64,6 +64,8 @@ nav a { color: var(--ink); text-decoration: none; padding: 0.6rem 0; border-bott
 nav a:hover { border-color: var(--line); color: var(--ink); }
 nav a[aria-current] { border-color: var(--accent); font-weight: 600; }
 
+#connection { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1rem; margin: 0 0 0 auto; color: var(--accent); font-weight: 600; }
+
 footer { margin-top: 3.5rem; padding-top: 0.75rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.9rem; }
 
 button, .button {
@@ -152,11 +154,29 @@ pre { white-space: pre-wrap; margin: 0; max-height: 22rem; overflow: auto; paddi
 .files li { display: grid; grid-template-columns: 1fr 6rem 8rem; gap: 0 1rem; padding: 0.45rem 0; border-bottom: 1px solid var(--line); }
 .files span:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
 
+/* The path a model takes on the website: dashed until this PC is connected. */
+.route { display: grid; grid-template-columns: auto 1fr auto 1fr auto; align-items: center; gap: 0 0.75rem; margin: 1.75rem 0; }
+.route i { height: 0.75rem; border: 1px dashed var(--edge); }
+.route.on i { background: var(--accent); border: 1px solid var(--accent); }
+.route.off strong { color: var(--muted); }
+.route.waiting i { background: repeating-linear-gradient(90deg, var(--edge) 0 10px, transparent 10px 20px); }
+@media (prefers-reduced-motion: no-preference) {
+  .route.waiting i { animation: travel 0.8s linear infinite; }
+  @keyframes travel { to { background-position: 20px 0; } }
+}
+button.big { font-size: 1.15rem; min-height: 3.5rem; padding: 0.75rem 1.75rem; }
+.first-time { margin-top: 2.5rem; border-top: 1px solid var(--line); }
+.commands li { display: grid; gap: 0.15rem; padding: 0.6rem 0; }
+
 .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.75rem; }
 
 @media (max-width: 38rem) {
   header { gap: 0 1.25rem; margin-bottom: 1rem; }
   section { margin-top: 1.75rem; }
+  #connection { margin: 0; width: 100%; justify-content: space-between; }
+  .route { grid-template-columns: 1fr; justify-items: start; gap: 0.4rem; }
+  .route i { width: 0.75rem; height: 1.75rem; }
+  .route.waiting i { background: repeating-linear-gradient(0deg, var(--edge) 0 10px, transparent 10px 20px); animation: none; }
   .row > button { flex: 1 1 100%; }
   .timeline li { grid-template-columns: 1fr; }
   .files li { grid-template-columns: 1fr auto; }

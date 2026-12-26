@@ -13,17 +13,38 @@ python -m venv .venv
 .venv\Scripts\python modelvault.py selftest
 ```
 
-`setup` asks for an `api_id` and `api_hash` from https://my.telegram.org. You can log in with a bot token or with your own account, and it can create the private channel for you when you use your own account. Type these only into your own terminal.
+`setup` asks for an `api_id` and `api_hash` from https://my.telegram.org. You can log in with a bot token or with your own account. With your own account, setup offers the private channel ModelVault already uses, and only creates a new one if you answer `y`. Type these only into your own terminal.
 
 `selftest` sends dummy data up and back and compares it. Run `selftest --mb 2000` once before you archive files over 1.8 GB, because that tests a full-size part.
 
 Below, `python` means `.venv\Scripts\python`.
+
+## The website and its Connect button
+
+The website is the `web` folder, so any static host can serve it. On Vercel, import the repo and set **Root Directory** to `web`, with no build command. No model files, Telegram details or lists of models are sent to it: the page talks straight to ModelVault on the PC it is open on.
+
+Do this once on each PC, after `setup`, with the address of your website:
+
+```powershell
+.venv\Scripts\python modelvault.py connect https://name.vercel.app
+```
+
+Then open the website there and click **Connect to PC**. The first time, say yes when the browser asks to open ModelVault, when ModelVault asks to allow the website, and if the browser asks to reach apps on this device. After that, paste a link and choose **Store**.
+
+- The website can store, continue, verify, list and search. It can't delete, replace, repair or restore anything.
+- ModelVault runs in the background with no window. It closes when you click **Disconnect**, or after 15 minutes without use. It never closes during a transfer.
+- You can close the page during a transfer, but the PC has to stay on and awake.
+- It works on Windows, not on phones. To undo it, run `connect --remove`.
+
+**A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so use `import` to add models stored from the other one.
 
 ## Everyday use
 
 | Command | What it does |
 |---|---|
 | `python modelvault.py web` | Opens a local page with most of the commands below |
+| `python modelvault.py connect <website>` | Lets your website use ModelVault on this PC. `--remove` undoes it |
+| `python modelvault.py open` | Used by the Connect button. You don't need to run it |
 | `python modelvault.py archive <link>` | Archives a model. Shows the versions and sizes, then asks |
 | `python modelvault.py list` | Shows what is in the vault |
 | `python modelvault.py verify <number>` | Downloads everything again and checks every hash |
@@ -53,7 +74,7 @@ If a transfer stops, run the same command again. Finished parts are kept.
 
 **`verify` says a model is damaged.** Run `repair`. It needs one other working copy of the damaged part.
 
-**This computer is lost.** Install ModelVault on the new one and run `setup` with the same Telegram account. When it offers to create a channel, answer `n`, then post the code it shows in your old channel. In that channel, search for `MANIFEST`, download the newest manifest file of each model, and run `import` on each one. After that, `restore` works as before.
+**This computer is lost.** Install ModelVault on the new one and run `setup` with the same Telegram account. Press Enter when it offers your old channel. If it doesn't find it, answer `n` to a new channel and post the code it shows in the old one. In that channel, search for `MANIFEST`, download the newest manifest file of each model, and run `import` on each one. After that, `restore` works as before.
 
 **Telegram is lost.** Only second copies can help then. A folder made by `export` holds the ordinary model files, so you can use it without ModelVault. Make one for every model you can't afford to lose.
 
@@ -76,6 +97,7 @@ Your settings and catalogue are in the `.modelvault` folder in your user folder.
 - Anyone who has the `.modelvault` folder can use your Telegram login. Don't share it, sync it or commit it. The API hash in it is encrypted for your Windows account, but Telegram's session file isn't.
 - Keep the channel private.
 - The web page only listens on this computer, and its link stops working when you close the terminal window.
+- The Connect button only answers the one website you named in `connect`, and only browsers you allowed. Whoever can change that website could store models in your channel, so protect the account that hosts it.
 
 ## Development
 
@@ -84,4 +106,4 @@ Your settings and catalogue are in the `.modelvault` folder in your user folder.
 .venv\Scripts\python -m pytest
 ```
 
-The tests use fake versions of Telegram and Hugging Face and never touch the real ones. To see the web page on fake data, run `.venv\Scripts\python tests\demo_web.py`.
+The tests use fake versions of Telegram and Hugging Face and never touch the real ones. To see the web page on fake data, run `.venv\Scripts\python tests\demo_web.py`. For the website with its Connect button, run `tests\demo_site.py`.
