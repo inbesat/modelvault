@@ -41,7 +41,7 @@ from huggingface_hub import HfApi, get_token, hf_hub_url
 from huggingface_hub.errors import (
     GatedRepoError, HfHubHTTPError, RepositoryNotFoundError, RevisionNotFoundError,
 )
-from telethon import TelegramClient, errors, events, functions, types
+from telethon import TelegramClient, errors, events, functions, types, utils
 
 HOME = Path(os.environ.get("MODELVAULT_HOME", Path.home() / ".modelvault"))
 CONFIG = HOME / "config.json"
@@ -541,9 +541,10 @@ async def restore_part(client, message, part, out, whole, progress) -> FileHash:
 
 
 def load_config() -> dict:
-    if not CONFIG.exists():
+    cfg = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else {}
+    if "channel" not in cfg:
         raise VaultError("Telegram isn't connected yet. Run: python modelvault.py setup")
-    return json.loads(CONFIG.read_text("utf-8"))
+    return cfg
 
 
 async def connect(cfg: dict):
@@ -585,19 +586,57 @@ def ask_token() -> str:
             return token
 
 
-async def cmd_setup(_args) -> None:
-    HOME.mkdir(parents=True, exist_ok=True)
+def ask_app() -> dict:
     print("Step 1. Open https://my.telegram.org > API development tools, and create an app.")
     api_id = int(ask("  api_id: ", r"[0-9]{1,12}", "the api_id is a number"))
     api_hash = ask("  api_hash (hidden while you paste): ", r"[0-9a-fA-F]{32}",
                    "the api_hash has 32 letters and numbers", hidden=True)
+    return {"api_id": api_id, "api_hash": api_hash}
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG.write_text(json.dumps(cfg), "utf-8")
+    if os.name != "nt":
+        for p in HOME.iterdir():
+            if p.is_file():
+                p.chmod(0o600)
+
+
+async def reuse_login(app: dict):
+    """The client from an earlier login, if it still works and the owner wants it."""
+    client = TelegramClient(str(SESSION), app["api_id"], app["api_hash"])
+    try:
+        await client.connect()
+        if await client.is_user_authorized():
+            me = await client.get_me()
+            name = f"@{me.username}" if me.username else me.first_name
+            kind = "bot" if me.bot else "your own account"
+            if input(f"Already logged in as {shown(name)} ({kind}). Use this login? [Y/n] "
+                     ).strip().lower() in ("", "y", "yes"):
+                return client
+    except sqlite3.OperationalError:
+        raise VaultError("ModelVault is already running in another window.")
+    except errors.RPCError:
+        pass     # an unusable old login is the same as none
+    await client.disconnect()
+    return None
+
+
+async def log_in():
+    """Return (client, app), reusing an earlier login where possible."""
+    saved = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else None
+    app = {k: saved[k] for k in ("api_id", "api_hash")} if saved else ask_app()
+    if SESSION.with_name(SESSION.name + ".session").exists():
+        if client := await reuse_login(app):
+            return client, app
+    if saved:
+        app = ask_app()
     print("\nStep 2. In Telegram, message @BotFather, send /newbot, and copy the token.")
     print("  (Or leave this empty to use your own account instead of a bot.)")
     token = ask_token()
-
     for old in HOME.glob("telegram.session*"):
         old.unlink()
-    client = TelegramClient(str(SESSION), api_id, api_hash)
+    client = TelegramClient(str(SESSION), app["api_id"], app["api_hash"])
     try:
         if token:
             await client.start(bot_token=token)
@@ -606,40 +645,65 @@ async def cmd_setup(_args) -> None:
     except (errors.RPCError, ValueError) as e:
         await client.disconnect()
         raise VaultError(f"Telegram refused the login: {e}")
-    try:
-        me = await client.get_me()
-        code = "vault-" + secrets.token_hex(3)
-        print(f"\nStep 3. Create a new PRIVATE channel in Telegram.")
-        if token:
-            print(f"  Add @{me.username} as an administrator that can post messages.")
-        print(f"  Then post this in the channel:   {code}")
-        print("  Waiting up to 10 minutes...")
-        found = asyncio.get_running_loop().create_future()
+    save_config(app)     # so a later problem doesn't cost another login
+    return client, app
 
-        @client.on(events.NewMessage)
-        async def seen(event):
-            if (event.raw_text or "").strip() == code and not found.done():
-                found.set_result(event)
 
-        try:
-            event = await asyncio.wait_for(found, 600)
-        except asyncio.TimeoutError:
-            raise VaultError("Didn't see the code. Check the bot is an admin, then run setup again.")
+def channel_problem(chat) -> str | None:
+    if not isinstance(chat, types.Channel) or not chat.broadcast:
+        return ("That's a group or chat, not a channel. In Telegram's menu choose New Channel, "
+                "then post the code there.")
+    if chat.username or chat.usernames:
+        return "That channel is public. Make it private in its settings, then post the code again."
+    return None
+
+
+async def find_channel(client, me) -> tuple[int, str]:
+    """(id, title) of the private channel to use: made here, or found by a posted code."""
+    print("\nStep 3. Choose the private channel that will hold your models.")
+    if not me.bot and input("  Create a new private channel called ModelVault for you? [Y/n] "
+                            ).strip().lower() in ("", "y", "yes"):
+        result = await client(functions.channels.CreateChannelRequest(
+            title="ModelVault", about="Private model archive. Keep this channel private.", broadcast=True))
+        chat = result.chats[0]
+        return utils.get_peer_id(chat), chat.title
+
+    code = "vault-" + secrets.token_hex(3)
+    print("  In Telegram, make a New Channel (not a group) and set it to Private.")
+    if me.bot:
+        print(f"  Add @{me.username} as an administrator that can post messages.")
+    print(f"  Then post this in the channel:   {code}")
+    print("  Waiting up to 10 minutes...")
+    found = asyncio.get_running_loop().create_future()
+
+    @client.on(events.NewMessage)
+    async def seen(event):
+        if (event.raw_text or "").strip() != code or found.done():
+            return
         chat = await event.get_chat()
-        if not isinstance(chat, types.Channel) or not chat.broadcast:
-            raise VaultError("That was a chat or group. Please use a channel.")
-        if chat.username:
-            raise VaultError("That channel is public. Make it private, then run setup again.")
+        if problem := channel_problem(chat):
+            print(f"  {problem} Still waiting...")
+        elif not found.done():
+            found.set_result((event.chat_id, chat.title))
+
+    try:
+        return await asyncio.wait_for(found, 600)
+    except asyncio.TimeoutError:
+        raise VaultError("Didn't see the code in a private channel. Your login is kept, "
+                         "so run setup again to retry this step.")
+
+
+async def cmd_setup(_args) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
+    client, app = await log_in()
+    try:
+        channel, title = await find_channel(client, await client.get_me())
         try:
-            await client.send_message(event.chat_id, "ModelVault is connected.")
+            await client.send_message(channel, "ModelVault is connected.")
         except errors.RPCError as e:
             raise VaultError(f"Can't post in that channel: {e}")
-        CONFIG.write_text(json.dumps({"api_id": api_id, "api_hash": api_hash,
-                                      "channel": event.chat_id}), "utf-8")
-        if os.name != "nt":
-            for p in HOME.iterdir():
-                p.chmod(0o600)
-        print(f"\nConnected to '{chat.title}'. Next, run: python modelvault.py selftest")
+        save_config({**app, "channel": channel})
+        print(f"\nConnected to '{shown(title)}'. Next, run: python modelvault.py selftest")
         print(f"Keep {HOME} private, because it holds your Telegram login.")
     finally:
         await client.disconnect()
