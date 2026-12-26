@@ -82,7 +82,7 @@ def setup(vault, monkeypatch):
 
 def test_setup_saves_the_channel_and_never_prints_secrets(setup, capsys):
     assert setup.run("setup") == 0
-    assert json.loads(mv.CONFIG.read_text("utf-8"))["channel"] == -1001
+    assert mv.read_config()["channel"] == -1001
     printed = "".join(capsys.readouterr())
     assert "Connected to 'Vault'" in printed
     assert not any(s in printed for s in (API_HASH, TOKEN))
@@ -110,7 +110,7 @@ def test_wrong_places_are_never_saved(setup, monkeypatch, capsys):
     monkeypatch.setattr(SetupClient, "posts", [channel(username="open")])
     monkeypatch.setattr(mv.asyncio, "wait_for", gives_up)
     assert setup.run("setup") == 1
-    assert "channel" not in json.loads(mv.CONFIG.read_text("utf-8"))
+    assert "channel" not in mv.read_config()
     assert setup.run("selftest") == 1
     assert "modelvault.py setup" in capsys.readouterr().err
 
@@ -122,7 +122,7 @@ def test_a_finished_login_is_reused_instead_of_asking_again(setup, monkeypatch):
     setup.typed, setup.pasted = [""], []
     assert setup.run("setup") == 0
     assert SetupClient.logins == []
-    assert json.loads(mv.CONFIG.read_text("utf-8"))["channel"] == -1001
+    assert mv.read_config()["channel"] == -1001
 
 
 def test_an_existing_login_can_be_changed(setup, monkeypatch):
@@ -138,7 +138,7 @@ def test_a_personal_account_can_have_the_channel_made_for_it(setup):
     setup.typed, setup.pasted = [API_ID, "yes", ""], [API_HASH, ""]
     assert setup.run("setup") == 0
     assert SetupClient.created == ["ModelVault"]
-    assert json.loads(mv.CONFIG.read_text("utf-8"))["channel"] == -1000000000077
+    assert mv.read_config()["channel"] == -1000000000077
 
 
 def test_no_channel_is_made_without_agreement(setup):
@@ -178,7 +178,7 @@ def test_a_failed_paste_is_noticed_and_asked_again(setup, capsys):
     setup.typed = ["", "my app", API_ID]
     setup.pasted = ["", "\x16", API_HASH[:20], API_HASH, "not a token", TOKEN]
     assert setup.run("setup") == 0
-    assert json.loads(mv.CONFIG.read_text("utf-8"))["api_hash"] == API_HASH
+    assert mv.read_config()["api_hash"] == API_HASH
     printed = "".join(capsys.readouterr())
     assert "got 0 characters" in printed and "got 20 characters" in printed
     assert API_HASH[:20] not in printed and "not a token" not in printed
@@ -187,7 +187,7 @@ def test_a_failed_paste_is_noticed_and_asked_again(setup, capsys):
 def test_invisible_paste_characters_are_ignored(setup):
     setup.pasted = [f"\x1b[200~{API_HASH}\x1b[201~", f" {TOKEN}\x16"]
     assert setup.run("setup") == 0
-    assert json.loads(mv.CONFIG.read_text("utf-8"))["api_hash"] == API_HASH
+    assert mv.read_config()["api_hash"] == API_HASH
 
 
 def test_an_empty_token_never_switches_to_the_personal_account_by_accident(setup):

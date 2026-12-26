@@ -42,6 +42,11 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
   Passed for real (personal account): setup, a 100 MB self-test, and archive, verify and
   restore of an 88.8 MB model. Not yet run: `selftest --mb 2000`.
 - Improve `modelvault.py`; do not rewrite it. New features go in small modules beside it.
+  `mv_watch` check, history, repair; `mv_search` search and marks; `mv_copies` mirror, export and
+  reading from any copy; `mv_web` + `web/` local page; `mv_schedule` daily check.
+- All five phases are built. `README.md` lists every command, and a test checks that it does.
+- The web page starts the same commands as separate processes. Don't reimplement them there.
+- `tests/demo_web.py` shows the page on fake data.
 - Set up: `python -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements-dev.txt`
 - Test: `.venv\Scripts\python -m pytest`
 - Tests use the fake Telegram and Hugging Face in `tests/fakes.py`, with

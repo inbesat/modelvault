@@ -21,12 +21,15 @@ this computer's disk unless you run `restore`.
     python modelvault.py search [words]        find abliterated models
     python modelvault.py mark <link>           mark as important (also: unmark, marks)
     python modelvault.py web                   the same things on a local web page
+    python modelvault.py schedule              check the originals every day (asks first)
     python modelvault.py import <manifest.json>   rebuild a lost catalogue entry
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import ctypes
 import fnmatch
 import getpass
 import hashlib
@@ -606,11 +609,54 @@ async def restore_part(fetch, part, out, whole, progress) -> FileHash:
             keep, progress.done = 0, before     # the leftovers were bad, so start this part over
 
 
-def load_config() -> dict:
+def dpapi(action: str, data: bytes) -> bytes:
+    """Encrypt ("Protect") or decrypt ("Unprotect") with a key only this Windows account has."""
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+    buffer = ctypes.create_string_buffer(data, len(data))
+    given, result = Blob(len(data), ctypes.cast(buffer, ctypes.c_void_p)), Blob()
+    call = getattr(ctypes.WinDLL("crypt32", use_last_error=True), f"Crypt{action}Data")
+    never_ask = 1
+    if not call(ctypes.byref(given), None, None, None, None, never_ask, ctypes.byref(result)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        ctypes.WinDLL("kernel32").LocalFree(ctypes.c_void_p(result.data))
+
+
+def read_config() -> dict:
+    """The saved settings, with the API hash decrypted."""
     cfg = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else {}
+    secret = cfg.get("api_hash", "")
+    if secret.startswith("dpapi:"):
+        try:
+            cfg["api_hash"] = dpapi("Unprotect", base64.b64decode(secret[6:])).decode()
+        except (OSError, ValueError, AttributeError):
+            raise VaultError("The saved Telegram settings belong to another computer or Windows account. "
+                             "Run: python modelvault.py setup")
+    elif secret and os.name == "nt":
+        try:
+            save_config(cfg)         # saved by an older version, so protect it now
+        except OSError:
+            pass                     # the old file still works
+    return cfg
+
+
+def load_config() -> dict:
+    cfg = read_config()
     if "channel" not in cfg:
         raise VaultError("Telegram isn't connected yet. Run: python modelvault.py setup")
     return cfg
+
+
+def saved_app() -> dict | None:
+    """The API id and hash from an earlier setup, if they can still be read."""
+    try:
+        cfg = read_config()
+    except VaultError:
+        return None
+    return {k: cfg[k] for k in ("api_id", "api_hash")} if cfg else None
 
 
 async def connect(cfg: dict):
@@ -661,7 +707,12 @@ def ask_app() -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    CONFIG.write_text(json.dumps(cfg), "utf-8")
+    if os.name == "nt":
+        secret = base64.b64encode(dpapi("Protect", cfg["api_hash"].encode())).decode()
+        cfg = {**cfg, "api_hash": f"dpapi:{secret}"}
+    fresh = CONFIG.with_suffix(".new")
+    fresh.write_text(json.dumps(cfg), "utf-8")
+    os.replace(fresh, CONFIG)
     if os.name != "nt":
         for p in HOME.iterdir():
             if p.is_file():
@@ -690,8 +741,8 @@ async def reuse_login(app: dict):
 
 async def log_in():
     """Return (client, app), reusing an earlier login where possible."""
-    saved = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else None
-    app = {k: saved[k] for k in ("api_id", "api_hash")} if saved else ask_app()
+    saved = saved_app()
+    app = saved or ask_app()
     if SESSION.with_name(SESSION.name + ".session").exists():
         if client := await reuse_login(app):
             return client, app
@@ -1205,6 +1256,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, choices=range(1024, 65536), default=8377, metavar="PORT")
     s.add_argument("--no-browser", action="store_true", help="only print the link")
     s.set_defaults(run=later("mv_web", "cmd_web"))
+    s = sub.add_parser("schedule")
+    s.add_argument("--at", type=lambda t: importlib.import_module("mv_schedule").clock(t), default="12:00",
+                   metavar="HH:MM", help="when to check each day (default 12:00)")
+    s.add_argument("--remove", action="store_true", help="remove the daily check")
+    s.set_defaults(run=later("mv_schedule", "cmd_schedule"))
     s = sub.add_parser("import")
     s.add_argument("manifest")
     s.set_defaults(run=cmd_import)
@@ -1213,7 +1269,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
             "check", "history", "repair", "search", "mark", "unmark", "marks",
-            "export", "mirror", "copies", "web"}
+            "export", "mirror", "copies", "web", "schedule"}
 
 
 def main(argv: list[str] | None = None) -> int:
