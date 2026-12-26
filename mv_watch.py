@@ -1,13 +1,13 @@
 """Watching the originals on Hugging Face, and repairing damaged archives."""
 from __future__ import annotations
 
-
 import httpx2
 from huggingface_hub.errors import (
     DisabledRepoError, GatedRepoError, HfHubHTTPError, RepositoryNotFoundError,
 )
 
 import modelvault as mv
+import mv_copies
 
 # A public repo that should always exist. If it seems missing too, the network is lying.
 KNOWN_REPO = "openai-community/gpt2"
@@ -115,10 +115,28 @@ async def replace_part(client, db, m, f, part, read, progress) -> None:
                                         mv.model_label(m), progress, mv.FileHash(f["size"]))
     if sha != part["sha256"]:
         await client.delete_messages(m["channel"], [msg_id])     # only the part just uploaded
-        raise mv.VaultError(f"What Hugging Face sent for {mv.shown(f['path'])} isn't the archived version, "
-                            "so nothing was replaced.")
+        raise mv.SourceError(f"What Hugging Face sent for {mv.shown(f['path'])} isn't the archived version, "
+                             "so nothing was replaced.")
     with db:
         db.execute("UPDATE parts SET message_id=? WHERE file_id=? AND idx=?", (msg_id, f["id"], part["idx"]))
+
+
+async def repair_part(sources, client, db, m, f, part, progress) -> None:
+    """Upload one part again from the first other copy that has it intact."""
+    async for s in sources.ready():
+        before = progress.done
+        try:
+            if s.kind == "drive":        # cheap to check first, so a bad copy is never uploaded
+                async for _ in mv_copies.guarded(s, f, part, mv.Progress(part["size"], "Checking the drive")):
+                    pass
+            await replace_part(client, db, m, f, part, s.reader(f), progress)
+            return
+        except mv.DamagedError as e:
+            sources.note(s, e)
+        except mv.SourceError as e:
+            progress.done = before
+            sources.note(s, e)
+    raise sources.none_left(f)
 
 
 async def cmd_repair(args) -> None:
@@ -146,10 +164,9 @@ async def cmd_repair(args) -> None:
             print("Nothing was uploaded.")
             return
         progress = mv.Progress(size, "Repairing")
-        async with mv.web_client() as http:
+        async with mv_copies.Sources(db, m, skip=("telegram",)) as sources:
             for f, p in bad:
-                read = mv.hf_source(http, m["repo"], m["commit_id"], f["path"])
-                await replace_part(client, db, m, f, p, read, progress)
+                await repair_part(sources, client, db, m, f, p, progress)
         progress.finish()
         await mv.post_manifest(client, db, m)
         mv.log_event(db, m["id"], "repaired", f"{len(bad)} parts uploaded again")

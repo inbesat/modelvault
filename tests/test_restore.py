@@ -66,6 +66,7 @@ def test_replace_option_skips_the_question(archived, out):
 
 def stop_partway(archived, out, chunks=1):
     """Break the download inside the weights' second part (3 small files come first, one empty)."""
+    archived.hub.repos.clear()      # otherwise the original would be used instead
     archived.tg.cut_downloads = [None, None, None, chunks]
     assert archived.run("restore", 1, out) == 1
     archived.tg.download_offsets.clear()
@@ -95,6 +96,7 @@ def test_corrupted_part_never_becomes_a_finished_file(archived, out, capsys):
                       "WHERE path LIKE '%.gguf' AND idx=2").fetchone()
     db.close()
     archived.tg.corrupt(part["message_id"])
+    archived.hub.repos.clear()
     assert archived.run("restore", 1, out) == 1
     assert "doesn't match" in capsys.readouterr().err
     assert WEIGHTS not in restored(out)

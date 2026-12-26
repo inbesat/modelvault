@@ -111,7 +111,9 @@ def test_continuing_a_download_never_reads_past_the_end(tmp_path):
         target = tmp_path / "w.gguf"
         target.write_bytes(data[:mv.BLOCK + 100])
         with open(target, "r+b") as out:
-            await mv.restore_part(client, message, part, out, mv.FileHash(len(data)), mv.Progress(len(data), "x"))
+            progress = mv.Progress(len(data), "x")
+            await mv.restore_part(lambda start, sha: mv.read_part(client, message, part, progress, start, sha),
+                                  part, out, mv.FileHash(len(data)), progress)
         assert target.read_bytes() == data
         assert server.past_end == 0
     run(job)

@@ -2,6 +2,7 @@
 about the real services, only about ModelVault's own logic."""
 import asyncio
 import hashlib
+import re
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -123,15 +124,36 @@ class FakeHub:
         self.offline = False
         self.fail = {}            # repo -> error to raise when asked about it
         self.ignore_ranges = False
+        self.used = {}            # repo -> bytes of storage it uses
+        self.pending = 0          # how many more readiness checks see an unfinished copy
+        self.duplicated = []
 
     def add(self, repo, files, commit="c" * 40, licence="apache-2.0", gated=False,
-            tags=(), downloads=0):
+            tags=(), downloads=0, private=False):
         self.repos[repo] = SimpleNamespace(files=files, commit=commit, licence=licence, gated=gated,
-                                           tags=list(tags), downloads=downloads)
+                                           tags=list(tags), downloads=downloads, private=private)
 
-    def list_models(self, search=None, filter=None, sort=None, limit=None, expand=None):
+    def whoami(self):
+        return {"name": "me"}
+
+    def duplicate_repo(self, from_id, to_id, private=None, exist_ok=False):
+        assert private is True, "a copy must never be public"
+        self.duplicated.append((from_id, to_id))
+        source = self.repos[from_id]
+        self.repos[to_id] = SimpleNamespace(**{**vars(source), "files": dict(source.files), "private": True})
+
+    def list_datasets(self, author=None):
+        return iter([])
+
+    def dataset_info(self, repo, expand=None):
+        raise AssertionError("no datasets here")
+
+    def list_models(self, search=None, filter=None, sort=None, limit=None, expand=None, author=None):
         if self.offline:
             raise httpx2.ConnectError("no internet")
+        if author:
+            return iter([SimpleNamespace(id=n, private=r.private) for n, r in self.repos.items()
+                         if n.startswith(author + "/")])
         found = [SimpleNamespace(id=name, tags=r.tags, downloads=r.downloads, likes=1, gated=r.gated,
                                  last_modified=datetime(2026, 12, 1, tzinfo=timezone.utc), base_models=None,
                                  siblings=[SimpleNamespace(rfilename=f) for f in r.files])
@@ -140,7 +162,7 @@ class FakeHub:
                  and (not filter or filter in r.tags)]
         return iter(sorted(found, key=lambda m: -m.downloads)[:limit])
 
-    def model_info(self, repo, revision=None, files_metadata=False):
+    def model_info(self, repo, revision=None, files_metadata=False, expand=None):
         if self.offline:
             raise httpx2.ConnectError("no internet")   # what huggingface_hub 2.8 really raises
         if repo in self.fail:
@@ -149,6 +171,11 @@ class FakeHub:
         if not r:
             reply = mv.httpx.Response(401, request=mv.httpx.Request("GET", "https://huggingface.co"))
             raise mv.RepositoryNotFoundError("not found", response=reply)
+        if expand:
+            return SimpleNamespace(used_storage=self.used.get(repo, sum(map(len, r.files.values()))))
+        if revision and re.fullmatch("[0-9a-f]{40}", revision) and revision != r.commit:
+            reply = mv.httpx.Response(404, request=mv.httpx.Request("GET", "https://huggingface.co"))
+            raise mv.RevisionNotFoundError("no such version", response=reply)
         siblings = []
         for path, data in r.files.items():
             is_lfs = len(data) > 1_000_000 or path.endswith((".gguf", ".safetensors"))
@@ -156,7 +183,7 @@ class FakeHub:
                 rfilename=path, size=len(data),
                 lfs=SimpleNamespace(sha256=hashlib.sha256(data).hexdigest()) if is_lfs else None,
                 blob_id=hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()))
-        return SimpleNamespace(id=repo, sha=r.commit, gated=r.gated, tags=[],
+        return SimpleNamespace(id=repo, sha=r.commit, gated=r.gated, tags=[], private=r.private,
                                card_data=SimpleNamespace(license=r.licence), siblings=siblings)
 
     def handle(self, request):
@@ -164,6 +191,9 @@ class FakeHub:
         owner, name, _resolve, _commit, path = request.url.path.lstrip("/").split("/", 4)
         r = self.repos.get(f"{owner}/{name}")
         if not r or path not in r.files:
+            return mv.httpx.Response(404)
+        if self.pending and r.private:
+            self.pending -= 1
             return mv.httpx.Response(404)
         data = r.files[path]
         first, last = request.headers["range"].removeprefix("bytes=").split("-")
