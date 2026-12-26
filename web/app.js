@@ -255,12 +255,18 @@ function route(state) {
     h("span", {}, "Hugging Face"), h("i"), h("strong", {}, "This PC"), h("i"), h("span", {}, "Your Telegram channel"));
 }
 
+const DOWNLOAD = "https://github.com/inbesat/modelvault/releases/latest/download/ModelVault-Setup.exe";
+
 function firstTime() {
-  return h("details", { class: "first-time" }, h("summary", {}, "First time on this PC?"),
-    h("p", {}, "ModelVault has to be installed here once, because a website can't run commands by itself. In the ModelVault folder, run these one at a time:"),
-    h("ol", { class: "commands" },
-      h("li", {}, h("code", {}, ".venv\\Scripts\\python modelvault.py setup"), h("span", {}, "Logs in to Telegram and finds your channel.")),
-      h("li", {}, h("code", {}, `.venv\\Scripts\\python modelvault.py connect ${location.origin}`), h("span", {}, "Lets this website, and no other, use ModelVault here."))));
+  return h("section", {}, h("h2", {}, "First time on this PC?"),
+    h("p", {}, "A website can't run anything on your PC by itself, so install ModelVault here once. It's for Windows 10 and 11."),
+    h("div", { class: "next" }, h("a", { class: "button plain", href: DOWNLOAD }, "Download ModelVault for Windows"),
+      h("p", { class: "muted" }, "17 MB, from GitHub")),
+    h("ol", { class: "steps" },
+      h("li", {}, "Open the downloaded file and follow it to the end. If Windows says it protected your PC, choose ", h("strong", {}, "More info"),
+        ", then ", h("strong", {}, "Run anyway"), ". Windows shows this because the file isn't signed."),
+      h("li", {}, "A page opens where you log in to Telegram and choose your channel."),
+      h("li", {}, "Come back here and click ", h("strong", {}, "Connect to PC"), ".")));
 }
 
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -302,7 +308,7 @@ function connectPage() {
       waiting: [h("p", {}, h("strong", {}, "Waiting for this PC.")),
         h("p", {}, "The first time, say yes to each question: your browser asks to open ModelVault, ModelVault asks to allow this website, and your browser may ask to reach apps on this device.")],
       failed: [h("div", { class: "note problem" }, h("p", {}, h("strong", {}, "This PC didn't answer.")),
-        h("p", {}, "If nothing opened, ModelVault isn't set up here yet. The steps are below."),
+        h("p", {}, "If nothing opened, ModelVault isn't installed here yet. The steps are below."),
         h("p", {}, "If you said no to a question, click Connect to PC again. If your browser no longer asks, allow this site to reach apps on this device in its site settings."))],
     }[state]);
   }

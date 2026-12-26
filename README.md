@@ -25,7 +25,7 @@ Below, `python` means `.venv\Scripts\python`.
 
 The website is the `web` folder, so any static host can serve it. On Vercel, import the repo and set **Root Directory** to `web`, with no build command. No model files, Telegram details or lists of models are sent to it: the page talks straight to ModelVault on the PC it is open on.
 
-Do this once on each PC, after `setup`, with the address of your website:
+The site's **Download ModelVault for Windows** button installs everything on a PC and connects it: see the Windows setup file below. If you installed ModelVault as above instead, do this once on each PC, after `setup`, with the address of your website:
 
 ```powershell
 .venv\Scripts\python modelvault.py connect https://name.vercel.app
@@ -46,7 +46,7 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 `ModelVault-Setup.exe` installs all of this on a 64-bit Windows 10 or 11 PC with no Python, terminal or administrator. It sets up the Connect button for one website and then opens the Telegram setup page. Opening a newer setup file updates ModelVault and keeps the Telegram login and the list of models.
 
-To build it, with the address of your website:
+The website downloads it from this repo's latest GitHub release, so publish a new one there after building. To build it, with the address of your website:
 
 ```powershell
 winget install JRSoftware.InnoSetup

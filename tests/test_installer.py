@@ -36,6 +36,12 @@ def test_nothing_private_or_unneeded_is_included():
         assert re.fullmatch(r"(modelvault|mv_\w+)\.py|(web|setup-page)/[\w-]+\.(html|js|css|svg)", name), name
 
 
+def test_the_website_links_to_the_file_that_gets_built():
+    link = re.search(r'DOWNLOAD = "(.+)"', (ROOT / "web" / "app.js").read_text("utf-8"))[1]
+    assert re.fullmatch(r"https://github\.com/[\w-]+/modelvault/releases/latest/download/ModelVault-Setup\.exe", link)
+    assert "OutputBaseFilename=ModelVault-Setup\n" in (ROOT / "installer" / "modelvault.iss").read_text("utf-8")
+
+
 def test_the_packages_match_the_requirements_and_all_have_hashes():
     pinned = {}
     for line in (ROOT / "installer" / "packages.txt").read_text("utf-8").splitlines():
