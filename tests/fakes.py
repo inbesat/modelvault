@@ -2,6 +2,7 @@
 about the real services, only about ModelVault's own logic."""
 import asyncio
 import hashlib
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx2
@@ -123,8 +124,21 @@ class FakeHub:
         self.fail = {}            # repo -> error to raise when asked about it
         self.ignore_ranges = False
 
-    def add(self, repo, files, commit="c" * 40, licence="apache-2.0", gated=False):
-        self.repos[repo] = SimpleNamespace(files=files, commit=commit, licence=licence, gated=gated)
+    def add(self, repo, files, commit="c" * 40, licence="apache-2.0", gated=False,
+            tags=(), downloads=0):
+        self.repos[repo] = SimpleNamespace(files=files, commit=commit, licence=licence, gated=gated,
+                                           tags=list(tags), downloads=downloads)
+
+    def list_models(self, search=None, filter=None, sort=None, limit=None, expand=None):
+        if self.offline:
+            raise httpx2.ConnectError("no internet")
+        found = [SimpleNamespace(id=name, tags=r.tags, downloads=r.downloads, likes=1, gated=r.gated,
+                                 last_modified=datetime(2026, 12, 1, tzinfo=timezone.utc), base_models=None,
+                                 siblings=[SimpleNamespace(rfilename=f) for f in r.files])
+                 for name, r in self.repos.items()
+                 if all(w in name.lower() for w in (search or "").lower().split())
+                 and (not filter or filter in r.tags)]
+        return iter(sorted(found, key=lambda m: -m.downloads)[:limit])
 
     def model_info(self, repo, revision=None, files_metadata=False):
         if self.offline:
@@ -155,6 +169,7 @@ class FakeHub:
         first, last = request.headers["range"].removeprefix("bytes=").split("-")
         if self.ignore_ranges:
             return mv.httpx.Response(200, content=data)
+        last = min(int(last), len(data) - 1)
         body = data[int(first):int(last) + 1]
         cut = self.cuts.pop(0) if self.cuts else None
 

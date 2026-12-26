@@ -75,3 +75,21 @@ def test_real_part_size_fits_the_free_limit():
 def test_unsafe_file_names_are_refused(tmp_path, name):
     with pytest.raises(mv.VaultError):
         mv.safe_target(tmp_path, name)
+
+
+@pytest.mark.parametrize("helper", [
+    "mtp-m-Q4_K_M.gguf", "lora/m-LoRA-Q4_K_M.gguf", "imatrix-m-Q4_K_M.gguf", "m-Q4_K_M-extra.gguf"])
+def test_small_helper_files_are_never_suggested_as_the_model(helper):
+    files = [entry(helper, 700_000_000), entry("m-Q4_K_M.gguf", 20_000_000_000)]
+    assert picked(files) == {"m-Q4_K_M.gguf"}
+
+
+def test_a_full_model_with_mtp_in_its_name_is_still_suggested():
+    files = [entry("Big-MTP-Q4_K_M.gguf", 18_000_000_000), entry("Big-MTP-Q8_0.gguf", 30_000_000_000)]
+    assert picked(files) == {"Big-MTP-Q4_K_M.gguf"}
+
+
+def test_uncommon_version_names_still_get_a_middle_sized_suggestion():
+    files = [entry("m-UD-IQ2_XS.gguf", 24_000_000_000), entry("m-UD-Q4_K_XL.gguf", 36_000_000_000),
+             entry("m-UD-Q8_K_XL.gguf", 62_000_000_000)]
+    assert picked(files) == {"m-UD-Q4_K_XL.gguf"}

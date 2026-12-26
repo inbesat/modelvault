@@ -15,6 +15,8 @@ this computer's disk unless you run `restore`.
     python modelvault.py check [number]        are the originals still on Hugging Face?
     python modelvault.py history <number>      everything that happened to a model
     python modelvault.py repair <number>       upload only the bad parts again
+    python modelvault.py search [words]        find abliterated models
+    python modelvault.py mark <link>           mark as important (also: unmark, marks)
     python modelvault.py import <manifest.json>   rebuild a lost catalogue entry
 """
 from __future__ import annotations
@@ -174,6 +176,7 @@ CREATE TABLE IF NOT EXISTS parts(
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY, model_id INTEGER NOT NULL REFERENCES models(id),
   at TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
+CREATE TABLE IF NOT EXISTS marks(repo TEXT PRIMARY KEY, at TEXT NOT NULL);
 """
 
 
@@ -322,6 +325,10 @@ SHARD = re.compile(r"-\d{5}-of-\d{5}(?=\.\w+$)")
 OLD_COPIES = re.compile(r"(^|/)(pytorch_model.*\.bin.*|tf_model.*\.h5.*|flax_model.*\.msgpack.*)$")
 
 
+# Extra files some repos keep next to the model: draft heads, adapters, quantising data.
+HELPER = re.compile(r"(^|/)(mtp|draft)[-_.][^/]*$|(^|[-_./])(lora|imatrix)([-_.]|$)|mmproj", re.IGNORECASE)
+
+
 def build_choices(files: list[dict]) -> tuple[list[dict], list[dict], set[int]]:
     """Split a repo into (always-saved small files, weight choices, default choices)."""
     groups: dict[str, list[dict]] = {}
@@ -349,9 +356,11 @@ def build_choices(files: list[dict]) -> tuple[list[dict], list[dict], set[int]]:
 
     default: set[int] = set()
     names = [c["name"] for c in choices]
-    quants = [i for i, n in enumerate(names) if n.endswith(".gguf") and "mmproj" not in n.lower()]
+    ggufs = [i for i, n in enumerate(names) if n.endswith(".gguf")]
+    largest = max((choices[i]["size"] for i in ggufs), default=0)
+    quants = [i for i in ggufs if not HELPER.search(names[i]) and choices[i]["size"] >= largest / 20] or ggufs
     if quants:
-        for want in ("q4_k_m", "q5_k_m", "q4_k_s", "q4_0", "q6_k", "q8_0"):
+        for want in ("q4_k_m", "q5_k_m", "q4_k", "q4_0", "iq4", "q5", "q6", "q8"):
             hit = next((i for i in quants if want in names[i].lower()), None)
             if hit is not None:
                 default.add(hit)
@@ -909,8 +918,10 @@ def cmd_list(_args) -> None:
                       "LEFT JOIN files f ON f.model_id=m.id GROUP BY m.id ORDER BY m.id").fetchall()
     if not rows:
         print("The vault is empty.")
+    marks = {r["repo"] for r in db.execute("SELECT repo FROM marks")}
     for r in rows:
-        print(f"{r['id']:>4}  {r['status']:<10}  {human(r['size']):>9}  {r['repo']} @ {r['commit_id'][:8]}")
+        print(f"{r['id']:>4}  {r['status']:<10}  {human(r['size']):>9}  {r['repo']} @ {r['commit_id'][:8]}"
+              + ("  [important]" if r["repo"] in marks else ""))
         seen = last_check(db, r["id"])
         if seen and seen["kind"] != "live":
             word = "gone or private" if seen["kind"] == "gone" else "changed"
@@ -1092,6 +1103,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("model")
     s.add_argument("--yes", action="store_true", help="upload without asking")
     s.set_defaults(run=later("mv_watch", "cmd_repair"))
+    s = sub.add_parser("search")
+    s.add_argument("words", nargs="*", help="extra words, like qwen or 8b")
+    s.add_argument("--label", choices=["documented", "claimed", "unclear"])
+    s.add_argument("--sort", choices=["downloads", "updated", "likes"], default="downloads")
+    s.add_argument("--limit", type=int, choices=range(1, 51), default=10, metavar="1-50")
+    s.set_defaults(run=later("mv_search", "cmd_search"))
+    for name in ("mark", "unmark"):
+        s = sub.add_parser(name)
+        s.add_argument("link")
+        s.set_defaults(run=later("mv_search", "cmd_mark"))
+    sub.add_parser("marks").set_defaults(run=later("mv_search", "cmd_marks"))
     s = sub.add_parser("import")
     s.add_argument("manifest")
     s.set_defaults(run=cmd_import)
@@ -1099,7 +1121,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
-            "check", "history", "repair"}
+            "check", "history", "repair", "search", "mark", "unmark", "marks"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1115,8 +1137,8 @@ def main(argv: list[str] | None = None) -> int:
         args = build_parser().parse_args(argv)
         result = args.run(args)
         if asyncio.iscoroutine(result):
-            asyncio.run(result)
-        return 0
+            result = asyncio.run(result)
+        return result or 0
     except VaultError as e:
         print(f"\n{e}", file=sys.stderr)
     except errors.RPCError as e:
