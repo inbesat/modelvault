@@ -1,0 +1,894 @@
+#!/usr/bin/env python3
+"""ModelVault: save Hugging Face models to your own private Telegram channel.
+
+The model is streamed through memory in small blocks. It is never written to
+this computer's disk unless you run `restore`.
+
+    pip install telethon huggingface_hub httpx psutil
+
+    python modelvault.py setup                 connect Telegram (once)
+    python modelvault.py selftest              prove the pipeline with dummy data
+    python modelvault.py <hugging face link>   archive a model
+    python modelvault.py list                  what is in the vault
+    python modelvault.py verify <number>       read it all back and check hashes
+    python modelvault.py restore <number> <folder>
+    python modelvault.py import <manifest.json>   rebuild a lost catalogue entry
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import fnmatch
+import getpass
+import hashlib
+import io
+import json
+import math
+import os
+import random
+import re
+import secrets
+import shutil
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urlparse
+
+import httpx
+from huggingface_hub import HfApi, get_token, hf_hub_url
+from huggingface_hub.errors import (
+    GatedRepoError, HfHubHTTPError, RepositoryNotFoundError, RevisionNotFoundError,
+)
+from telethon import TelegramClient, errors, events, functions, types
+
+HOME = Path(os.environ.get("MODELVAULT_HOME", Path.home() / ".modelvault"))
+CONFIG = HOME / "config.json"
+DB_FILE = HOME / "vault.db"
+SESSION = HOME / "telegram"
+
+BLOCK = 512 * 1024               # Telegram's largest upload block
+PART_SIZE = 3600 * BLOCK         # 1.89 GB, safely under the 2 GB free limit
+IN_FLIGHT = 6                    # blocks uploading at once (about 3 MB of memory)
+SMALL_LIMIT = 10 * 1024 * 1024   # Telegram uses a different call below this
+TRIES = 5
+
+
+class VaultError(Exception):
+    """A problem worth explaining to the user without a traceback."""
+
+
+# ---------------------------------------------------------------- small helpers
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1000:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.2f} TB"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def split_parts(size: int, part_size: int) -> list[tuple[int, int]]:
+    """(offset, length) for every part of a file. An empty file has no parts."""
+    return [(o, min(part_size, size - o)) for o in range(0, size, part_size)]
+
+
+class Progress:
+    def __init__(self, total: int, label: str):
+        self.total, self.label = max(total, 1), label
+        self.done = self.shown = self.base = 0   # base: sent in an earlier run
+        self.start = time.monotonic()
+        self.peak = 0
+        try:
+            import psutil
+            self.proc = psutil.Process()
+        except ImportError:
+            self.proc = None
+
+    def add(self, n: int) -> None:
+        self.done += n
+        t = time.monotonic()
+        if t - self.shown < 0.5 and self.done < self.total:
+            return
+        self.shown = t
+        if self.proc:
+            self.peak = max(self.peak, self.proc.memory_info().rss)
+        speed = (self.done - self.base) / max(t - self.start, 0.01)
+        left = (self.total - self.done) / max(speed, 1)
+        print(f"\r  {self.label} {100 * self.done / self.total:5.1f}%  {human(self.done)}"
+              f" of {human(self.total)}  {human(speed)}/s  {int(left // 60)}m{int(left % 60):02d}s left   ",
+              end="", flush=True)
+
+    def finish(self) -> None:
+        print()
+
+
+class FileHash:
+    """Whole-file SHA-256, plus the git hash Hugging Face gives for small files."""
+
+    def __init__(self, size: int):
+        self.sha = hashlib.sha256()
+        self.git = hashlib.sha1(b"blob %d\0" % size)
+
+    def update(self, data: bytes) -> None:
+        self.sha.update(data)
+        self.git.update(data)
+
+    def copy(self) -> "FileHash":
+        c = object.__new__(FileHash)
+        c.sha, c.git = self.sha.copy(), self.git.copy()
+        return c
+
+    def matches(self, f) -> bool:
+        if f["sha256"]:
+            return self.sha.hexdigest() == f["sha256"]
+        return self.git.hexdigest() == f["git_sha1"]
+
+
+# ---------------------------------------------------------------- catalogue
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS models(
+  id INTEGER PRIMARY KEY, repo TEXT NOT NULL, commit_id TEXT NOT NULL,
+  license TEXT, channel INTEGER NOT NULL, created TEXT NOT NULL,
+  status TEXT NOT NULL, verified_at TEXT, manifest_message INTEGER,
+  UNIQUE(repo, commit_id, channel));
+CREATE TABLE IF NOT EXISTS files(
+  id INTEGER PRIMARY KEY, model_id INTEGER NOT NULL REFERENCES models(id),
+  path TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT, git_sha1 TEXT,
+  part_size INTEGER NOT NULL, UNIQUE(model_id, path));
+CREATE TABLE IF NOT EXISTS parts(
+  file_id INTEGER NOT NULL REFERENCES files(id), idx INTEGER NOT NULL,
+  offset INTEGER NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
+  message_id INTEGER NOT NULL, PRIMARY KEY(file_id, idx));
+"""
+
+
+def open_db() -> sqlite3.Connection:
+    HOME.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB_FILE)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    db.executescript(SCHEMA)
+    return db
+
+
+def model_files(db, model_id):
+    return db.execute("SELECT * FROM files WHERE model_id=? ORDER BY size, path",
+                      (model_id,)).fetchall()
+
+
+def file_parts(db, file_id):
+    return db.execute("SELECT * FROM parts WHERE file_id=? ORDER BY idx", (file_id,)).fetchall()
+
+
+def file_complete(db, f) -> bool:
+    return len(file_parts(db, f["id"])) == len(split_parts(f["size"], f["part_size"]))
+
+
+def find_model(db, key: str):
+    if key.isdigit():
+        row = db.execute("SELECT * FROM models WHERE id=?", (int(key),)).fetchone()
+    else:
+        row = db.execute("SELECT * FROM models WHERE repo=? ORDER BY id DESC", (key,)).fetchone()
+    if not row:
+        raise VaultError(f"'{key}' isn't in the vault. Run `list` to see the numbers.")
+    return row
+
+
+# ---------------------------------------------------------------- Hugging Face
+
+def parse_link(link: str) -> tuple[str, str | None, str | None]:
+    """Return (repo, revision, file) from a link or a plain owner/name."""
+    link = link.strip().strip("<>\"'")
+    if re.match(r"^(www\.)?(huggingface\.co|hf\.co)/", link):
+        link = "https://" + link
+    if "://" in link:
+        url = urlparse(link)
+        if url.hostname not in ("huggingface.co", "www.huggingface.co", "hf.co"):
+            raise VaultError("That isn't a Hugging Face link.")
+        bits = [unquote(b) for b in url.path.split("/") if b]
+    else:
+        bits = [b for b in link.split("/") if b]
+        if len(bits) > 2:
+            raise VaultError("Use a full link, or just owner/model-name.")
+    if not bits:
+        raise VaultError("That link doesn't point to a model.")
+    if bits[0] in ("datasets", "spaces", "collections", "papers", "docs", "blog", "models"):
+        raise VaultError("ModelVault only archives models, and that link is something else.")
+    markers = ("tree", "blob", "resolve", "raw", "commit", "discussions")
+    cut = 1 if len(bits) == 1 or bits[1] in markers else 2
+    repo, rest = "/".join(bits[:cut]), bits[cut:]
+    if not re.fullmatch(r"[\w.\-]+(/[\w.\-]+)?", repo):
+        raise VaultError(f"'{repo}' doesn't look like a model name.")
+    if len(rest) >= 2 and rest[0] in ("tree", "commit"):
+        return repo, rest[1], None
+    if len(rest) >= 3 and rest[0] in ("blob", "resolve", "raw"):
+        return repo, rest[1], "/".join(rest[2:])
+    return repo, None, None
+
+
+def inspect_repo(repo: str, revision: str | None) -> dict:
+    """File list, sizes and hashes. Downloads no weights."""
+    try:
+        info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+    except GatedRepoError:
+        raise VaultError("This model is gated. Accept its terms on Hugging Face, then set HF_TOKEN.")
+    except RevisionNotFoundError:
+        raise VaultError(f"That version of {repo} doesn't exist.")
+    except RepositoryNotFoundError:
+        raise VaultError(f"Couldn't find {repo}. It may be deleted, private or misspelled.")
+    except (HfHubHTTPError, httpx.HTTPError) as e:
+        raise VaultError(f"Hugging Face didn't answer properly: {e}")
+    licence = getattr(info.card_data, "license", None) if info.card_data else None
+    if not licence:
+        licence = next((t[8:] for t in info.tags or [] if t.startswith("license:")), None)
+    files = [{"path": s.rfilename, "size": s.size or 0,
+              "sha256": s.lfs.sha256 if s.lfs else None,
+              "git_sha1": None if s.lfs else s.blob_id} for s in info.siblings or []]
+    if not files:
+        raise VaultError(f"{repo} has no files.")
+    return {"repo": info.id, "commit": info.sha, "gated": bool(info.gated),
+            "license": str(licence) if licence else None, "files": files}
+
+
+def hf_source(http: httpx.AsyncClient, repo: str, commit: str, path: str):
+    """read(offset, length) -> async blocks. Reconnects where it left off."""
+    url = hf_hub_url(repo, path, revision=commit)
+
+    async def read(offset: int, length: int):
+        pos, end, failures = offset, offset + length, 0
+        while pos < end:
+            headers = {"Range": f"bytes={pos}-{end - 1}", "Accept-Encoding": "identity"}
+            if token := get_token():
+                headers["Authorization"] = f"Bearer {token}"
+            try:
+                async with http.stream("GET", url, headers=headers) as r:
+                    if r.status_code in (401, 403):
+                        raise VaultError("Hugging Face refused the download. If the model is gated, "
+                                         "accept its terms there, then set HF_TOKEN.")
+                    if r.status_code == 404:
+                        raise VaultError(f"{path} is no longer on Hugging Face.")
+                    r.raise_for_status()
+                    if r.status_code == 206:
+                        if not r.headers.get("content-range", "").startswith(f"bytes {pos}-"):
+                            raise httpx.RemoteProtocolError("server sent the wrong range")
+                    elif pos != 0:
+                        raise httpx.RemoteProtocolError("server ignored the range request")
+                    async for data in r.aiter_bytes():
+                        data = data[: end - pos]
+                        if not data:
+                            break
+                        pos += len(data)
+                        failures = 0
+                        yield data
+                if pos < end:
+                    raise httpx.RemoteProtocolError("connection closed early")
+            except httpx.HTTPError as e:
+                failures += 1
+                if failures >= TRIES:
+                    raise VaultError(f"Lost the connection to Hugging Face: {e}")
+                await asyncio.sleep(min(2 ** failures, 30))
+    return read
+
+
+# ---------------------------------------------------------------- choosing files
+
+SHARD = re.compile(r"-\d{5}-of-\d{5}(?=\.\w+$)")
+OLD_COPIES = re.compile(r"(^|/)(pytorch_model.*\.bin.*|tf_model.*\.h5.*|flax_model.*\.msgpack.*)$")
+
+
+def build_choices(files: list[dict]) -> tuple[list[dict], list[dict], set[int]]:
+    """Split a repo into (always-saved small files, weight choices, default choices)."""
+    groups: dict[str, list[dict]] = {}
+    small = []
+    has_st = any(f["path"].endswith(".safetensors") for f in files)
+    has_shards = any(f["path"].endswith(".safetensors") and SHARD.search(f["path"]) for f in files)
+    for f in files:
+        path, name = f["path"], PurePosixPath(f["path"]).name
+        if path.endswith(".gguf"):
+            key = SHARD.sub("", path)
+        elif has_st and OLD_COPIES.search(path):
+            key = "Older-format copy of the same weights"
+        elif has_shards and name.startswith("consolidated") and path.endswith(".safetensors"):
+            key = "Second (consolidated) copy of the same weights"
+        elif path.endswith(".safetensors") or f["size"] > SMALL_LIMIT:
+            key = "Original weights"
+        elif re.search(r"\.(bin|pt|pth|ckpt|h5|msgpack|onnx)$", path):
+            key = "Original weights"
+        else:
+            small.append(f)
+            continue
+        groups.setdefault(key, []).append(f)
+    choices = [{"name": k, "files": v, "size": sum(x["size"] for x in v)} for k, v in groups.items()]
+    choices.sort(key=lambda c: (c["name"].endswith(".gguf"), c["size"]))
+
+    default: set[int] = set()
+    names = [c["name"] for c in choices]
+    quants = [i for i, n in enumerate(names) if n.endswith(".gguf") and "mmproj" not in n.lower()]
+    if quants:
+        for want in ("q4_k_m", "q5_k_m", "q4_k_s", "q4_0", "q6_k", "q8_0"):
+            hit = next((i for i in quants if want in names[i].lower()), None)
+            if hit is not None:
+                default.add(hit)
+                break
+        if not default:
+            default.add(quants[0])
+        vision = [i for i, n in enumerate(names) if "mmproj" in n.lower()]
+        if vision:    # image models need this extra file to see
+            default.add(next((i for i in vision if "f16" in names[i].lower()), vision[0]))
+    elif "Original weights" in names:
+        default.add(names.index("Original weights"))
+    elif choices:
+        default.add(0)
+    return small, choices, default
+
+
+def choose_files(info: dict, only: str | None, pattern: str | None, take_all: bool, yes: bool):
+    files = info["files"]
+    small, choices, default = build_choices(files)
+    if take_all:
+        return files
+    if only:
+        if not any(f["path"] == only for f in files):
+            raise VaultError(f"{only} isn't in this model.")
+        key = SHARD.sub("", only)
+        picked = [f for f in files if SHARD.sub("", f["path"]) == key]
+        return picked + [f for f in small if f not in picked]
+    if pattern:
+        picked = [f for f in files if fnmatch.fnmatch(f["path"].lower(), pattern.lower())]
+        if not picked:
+            raise VaultError(f"No files match {pattern}.")
+        return picked + [f for f in small if f not in picked]
+    if len(choices) > 1 and not yes:
+        print("\nThis model comes in several versions:")
+        for i, c in enumerate(choices):
+            print(f"  {i + 1:>3}. {human(c['size']):>9}  {c['name']}{'   <- suggested' if i in default else ''}")
+        while True:
+            answer = input("Which ones? Numbers like 2,5 or Enter for the suggested: ").strip()
+            if not answer:
+                break
+            picks = re.split(r"[,\s]+", answer.strip(", "))
+            if all(p.isdigit() and 1 <= int(p) <= len(choices) for p in picks):
+                default = {int(p) - 1 for p in picks}
+                break
+            print("Please type numbers from the list.")
+    return small + [f for i in sorted(default) for f in choices[i]["files"]]
+
+
+# ---------------------------------------------------------------- Telegram
+
+async def blocks(stream, size: int):
+    """Regroup a byte stream into exact BLOCK-sized pieces."""
+    buf = bytearray()
+    async for data in stream:
+        buf += data
+        while len(buf) >= size:
+            yield bytes(buf[:size])
+            del buf[:size]
+    if buf:
+        yield bytes(buf)
+
+
+async def upload_part(client, channel, read, offset, size, name, caption, progress, whole):
+    """Stream one part to the channel. Returns (message id, sha256)."""
+    big, total = size > SMALL_LIMIT, math.ceil(size / BLOCK)
+    file_id = random.SystemRandom().getrandbits(63)
+    sha, md5, sent, tasks = hashlib.sha256(), hashlib.md5(), 0, set()
+
+    async def send(i, data):
+        if big:
+            ok = await client(functions.upload.SaveBigFilePartRequest(file_id, i, total, data))
+        else:
+            ok = await client(functions.upload.SaveFilePartRequest(file_id, i, data))
+        if not ok:
+            raise ConnectionError("Telegram rejected a block")
+        progress.add(len(data))
+
+    try:
+        i = 0
+        async for data in blocks(read(offset, size), BLOCK):
+            sha.update(data)
+            md5.update(data)
+            whole.update(data)
+            sent += len(data)
+            while len(tasks) >= IN_FLIGHT:
+                done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    t.result()
+            tasks.add(asyncio.create_task(send(i, data)))
+            i += 1
+        if tasks:
+            await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if sent != size:
+        raise ConnectionError(f"expected {size} bytes but got {sent}")
+
+    handle = (types.InputFileBig(file_id, total, name) if big
+              else types.InputFile(file_id, total, name, md5.hexdigest()))
+    media = types.InputMediaUploadedDocument(
+        file=handle, mime_type="application/octet-stream", force_file=True,
+        attributes=[types.DocumentAttributeFilename(name)])
+    msg = await client.send_file(channel, media, caption=caption, parse_mode=None, silent=True)
+    if not msg.document or msg.document.size != size:
+        raise ConnectionError("Telegram stored a different size than was sent")
+    return msg.id, sha.hexdigest()
+
+
+async def upload_file(client, channel, read, f, label, progress, saved, save) -> bool:
+    """Upload whatever parts of a file are missing.
+
+    `saved` holds finished part numbers and `save` records a new one. Returns
+    True if the whole file passed through and its hash matched the original.
+    """
+    plan = split_parts(f["size"], f["part_size"])
+    whole, fresh = FileHash(f["size"]), not saved
+    base = PurePosixPath(f["path"]).name
+    for idx, (offset, size) in enumerate(plan):
+        if idx in saved:
+            continue
+        name = base if len(plan) == 1 else f"{base}.part{idx + 1:03d}"
+        caption = f"{label}\n{f['path']}\npart {idx + 1} of {len(plan)}"[:1000]
+        for attempt in range(1, TRIES + 1):
+            trial, before = whole.copy(), progress.done
+            try:
+                msg_id, sha = await upload_part(client, channel, read, offset, size,
+                                                name, caption, progress, trial)
+                break
+            except errors.FloodWaitError as e:
+                raise VaultError(f"Telegram asked for a {e.seconds // 60 + 1} minute break. "
+                                 "Run the same command after that and it will continue.")
+            except (OSError, asyncio.TimeoutError, errors.ServerError) as e:
+                progress.done = before
+                if attempt == TRIES:
+                    raise VaultError(f"Upload kept failing: {e}. Run the same command to continue.")
+                await asyncio.sleep(min(2 ** attempt, 30))
+        whole = trial
+        save(idx, offset, size, sha, msg_id)
+    if not fresh:
+        return False
+    if not whole.matches(f):
+        raise VaultError(f"{f['path']} doesn't match Hugging Face's checksum, so it wasn't kept.")
+    return True
+
+
+async def get_part_messages(client, channel, parts):
+    """Fetch part messages, checking that each exists with the right size."""
+    found = {}
+    ids = [p["message_id"] for p in parts]
+    for i in range(0, len(ids), 100):
+        for m in await client.get_messages(channel, ids=ids[i:i + 100]):
+            if m and m.document:
+                found[m.id] = m
+    for p in parts:
+        m = found.get(p["message_id"])
+        if not m or m.document.size != p["size"]:
+            raise VaultError(f"Telegram message {p['message_id']} is missing or damaged.")
+    return found
+
+
+async def read_part(client, message, part, progress):
+    """Stream one part back, failing if it isn't exactly what was uploaded."""
+    sha = hashlib.sha256()
+    async for data in client.iter_download(message, request_size=BLOCK):
+        data = bytes(data)
+        sha.update(data)
+        progress.add(len(data))
+        yield data
+    if sha.hexdigest() != part["sha256"]:
+        raise VaultError(f"Telegram message {part['message_id']} doesn't match its checksum.")
+
+
+def load_config() -> dict:
+    if not CONFIG.exists():
+        raise VaultError("Telegram isn't connected yet. Run: python modelvault.py setup")
+    return json.loads(CONFIG.read_text("utf-8"))
+
+
+async def connect(cfg: dict):
+    client = TelegramClient(str(SESSION), cfg["api_id"], cfg["api_hash"],
+                            flood_sleep_threshold=120, request_retries=8, connection_retries=10)
+    try:
+        await client.connect()
+    except sqlite3.OperationalError:
+        raise VaultError("ModelVault is already running in another window.")
+    if not await client.is_user_authorized():
+        await client.disconnect()
+        raise VaultError("The Telegram login has expired. Run setup again.")
+    return client
+
+
+# ---------------------------------------------------------------- commands
+
+async def cmd_setup(_args) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
+    print("Step 1. Open https://my.telegram.org > API development tools, and create an app.")
+    try:
+        api_id = int(input("  api_id: ").strip())
+    except ValueError:
+        raise VaultError("The api_id is a number.")
+    api_hash = getpass.getpass("  api_hash (hidden while you paste): ").strip()
+    print("\nStep 2. In Telegram, message @BotFather, send /newbot, and copy the token.")
+    print("  (Or leave this empty to use your own account instead of a bot.)")
+    token = getpass.getpass("  bot token (hidden): ").strip()
+
+    for old in HOME.glob("telegram.session*"):
+        old.unlink()
+    client = TelegramClient(str(SESSION), api_id, api_hash)
+    try:
+        if token:
+            await client.start(bot_token=token)
+        else:
+            await client.start(phone=lambda: input("  phone number with country code: "))
+    except (errors.RPCError, ValueError) as e:
+        await client.disconnect()
+        raise VaultError(f"Telegram refused the login: {e}")
+    try:
+        me = await client.get_me()
+        code = "vault-" + secrets.token_hex(3)
+        print(f"\nStep 3. Create a new PRIVATE channel in Telegram.")
+        if token:
+            print(f"  Add @{me.username} as an administrator that can post messages.")
+        print(f"  Then post this in the channel:   {code}")
+        print("  Waiting up to 10 minutes...")
+        found = asyncio.get_running_loop().create_future()
+
+        @client.on(events.NewMessage)
+        async def seen(event):
+            if (event.raw_text or "").strip() == code and not found.done():
+                found.set_result(event)
+
+        try:
+            event = await asyncio.wait_for(found, 600)
+        except asyncio.TimeoutError:
+            raise VaultError("Didn't see the code. Check the bot is an admin, then run setup again.")
+        chat = await event.get_chat()
+        if not isinstance(chat, types.Channel) or not chat.broadcast:
+            raise VaultError("That was a chat or group. Please use a channel.")
+        if chat.username:
+            raise VaultError("That channel is public. Make it private, then run setup again.")
+        try:
+            await client.send_message(event.chat_id, "ModelVault is connected.")
+        except errors.RPCError as e:
+            raise VaultError(f"Can't post in that channel: {e}")
+        CONFIG.write_text(json.dumps({"api_id": api_id, "api_hash": api_hash,
+                                      "channel": event.chat_id}), "utf-8")
+        if os.name != "nt":
+            for p in HOME.iterdir():
+                p.chmod(0o600)
+        print(f"\nConnected to '{chat.title}'. Next, run: python modelvault.py selftest")
+        print(f"Keep {HOME} private, because it holds your Telegram login.")
+    finally:
+        await client.disconnect()
+
+
+def dummy_source(seed: int):
+    """Repeatable random data, so nothing needs to be stored to check it."""
+    async def read(offset, length):
+        pos, end = offset, offset + length
+        while pos < end:
+            n, skip = divmod(pos, BLOCK)
+            data = random.Random(seed * 1_000_003 + n).randbytes(BLOCK)[skip:skip + end - pos]
+            pos += len(data)
+            yield data
+    return read
+
+
+async def cmd_selftest(args) -> None:
+    cfg = load_config()
+    size = args.mb * 1_000_000
+    if size < 1:
+        raise VaultError("Use a size of at least 1 MB.")
+    # Small runs still get split in two, with a first part above the 50 MB bot limit.
+    part_size = PART_SIZE if size > PART_SIZE else max(BLOCK, math.ceil(size * 0.6 / BLOCK) * BLOCK)
+    read = dummy_source(secrets.randbelow(10**9))
+    whole = FileHash(size)
+    print(f"Making {human(size)} of dummy data in memory...")
+    async for data in read(0, size):
+        whole.update(data)
+    f = {"path": "selftest.bin", "size": size, "part_size": part_size,
+         "sha256": whole.sha.hexdigest(), "git_sha1": None}
+    client, parts = await connect(cfg), []
+    try:
+        up = Progress(size, "Uploading  ")
+        await upload_file(client, cfg["channel"], read, f, "ModelVault self-test", up, set(),
+                          lambda idx, off, n, sha, mid: parts.append(
+                              {"idx": idx, "offset": off, "size": n, "sha256": sha, "message_id": mid}))
+        up.finish()
+        messages = await get_part_messages(client, cfg["channel"], parts)
+        down, back = Progress(size, "Downloading"), FileHash(size)
+        for p in parts:
+            async for data in read_part(client, messages[p["message_id"]], p, down):
+                back.update(data)
+        down.finish()
+        if not back.matches(f):
+            raise VaultError("The file came back different. Don't archive real models yet.")
+        print(f"\nPASSED: {len(parts)} parts went up, came back, and joined into an identical file.")
+        if peak := max(up.peak, down.peak):
+            print(f"Highest memory use: {human(peak)}. Nothing was saved to disk.")
+    except errors.RPCError as e:
+        raise VaultError(f"FAILED: Telegram said '{e}'. If you used a bot, run setup again "
+                         "and leave the token empty to try your own account.")
+    finally:
+        if parts:
+            try:
+                await client.delete_messages(cfg["channel"], [p["message_id"] for p in parts])
+            except errors.RPCError:
+                print("Couldn't delete the test files. You can remove them from the channel yourself.")
+        await client.disconnect()
+
+
+def make_manifest(db, m) -> dict:
+    return {"modelvault": 1, "repo": m["repo"], "commit": m["commit_id"], "license": m["license"],
+            "channel": m["channel"], "created": m["created"],
+            "files": [{**{k: f[k] for k in ("path", "size", "sha256", "git_sha1", "part_size")},
+                       "parts": [{k: p[k] for k in ("idx", "offset", "size", "sha256", "message_id")}
+                                 for p in file_parts(db, f["id"])]}
+                      for f in model_files(db, m["id"])]}
+
+
+async def cmd_archive(args) -> None:
+    cfg = load_config()
+    repo, revision, only = parse_link(args.link)
+    db = open_db()
+    m = None
+    if not revision and not only and not args.files and not args.all:
+        m = db.execute("SELECT * FROM models WHERE repo=? AND channel=? AND status='incomplete' "
+                       "ORDER BY id DESC", (repo, cfg["channel"])).fetchone()
+    if m:
+        print(f"Continuing the unfinished archive of {repo}.")
+    else:
+        info = await asyncio.to_thread(inspect_repo, repo, revision)
+        print(f"\n{info['repo']}\n  version  {info['commit'][:12]}\n  licence  {info['license'] or 'not stated'}")
+        if info["gated"]:
+            print("  gated    yes, so you must have accepted its terms")
+        chosen = choose_files(info, only, args.files, args.all, args.yes)
+        total = sum(f["size"] for f in chosen)
+        seconds = total * 8 / 20e6
+        print(f"\n{len(chosen)} files, {human(total)}. That uses about {human(total * 2)} of internet data, "
+              f"and takes about {max(1, round(seconds / 60))} min at 20 Mbps upload.")
+        if not args.yes and input("Archive it? [Y/n] ").strip().lower() not in ("", "y", "yes"):
+            print("Nothing was archived.")
+            return
+        with db:
+            db.execute("INSERT OR IGNORE INTO models(repo, commit_id, license, channel, created, status) "
+                       "VALUES(?,?,?,?,?,'incomplete')",
+                       (info["repo"], info["commit"], info["license"], cfg["channel"], now()))
+            m = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=?",
+                           (info["repo"], info["commit"], cfg["channel"])).fetchone()
+            for f in chosen:
+                db.execute("INSERT OR IGNORE INTO files(model_id, path, size, sha256, git_sha1, part_size) "
+                           "VALUES(?,?,?,?,?,?)",
+                           (m["id"], f["path"], f["size"], f["sha256"], f["git_sha1"], PART_SIZE))
+    files = model_files(db, m["id"])
+    todo = [f for f in files if not file_complete(db, f)]
+    if not todo and m["status"] != "incomplete":
+        print(f"Already in the vault as number {m['id']}.")
+        return
+    with db:
+        db.execute("UPDATE models SET status='incomplete', verified_at=NULL WHERE id=?", (m["id"],))
+
+    client = await connect(cfg)
+    progress = Progress(sum(f["size"] for f in files), "Archiving")
+    progress.done = sum(p["size"] for f in files for p in file_parts(db, f["id"]))
+    already = progress.done
+    progress.base = already
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60, connect=30)) as http:
+            for f in todo:
+                def save(idx, offset, size, sha, msg_id, fid=f["id"]):
+                    with db:
+                        db.execute("INSERT INTO parts VALUES(?,?,?,?,?,?)",
+                                   (fid, idx, offset, size, sha, msg_id))
+                try:
+                    await upload_file(client, cfg["channel"],
+                                      hf_source(http, m["repo"], m["commit_id"], f["path"]), f,
+                                      f"{m['repo']} @ {m['commit_id'][:12]}", progress,
+                                      {p["idx"] for p in file_parts(db, f["id"])}, save)
+                except VaultError as e:
+                    if "checksum" in str(e):
+                        with db:
+                            db.execute("DELETE FROM parts WHERE file_id=?", (f["id"],))
+                    raise
+        progress.finish()
+        parts = [p for f in files for p in file_parts(db, f["id"])]
+        await get_part_messages(client, cfg["channel"], parts)
+
+        manifest = json.dumps(make_manifest(db, m), indent=1).encode()
+        name = re.sub(r"[^\w.\-]+", "_", m["repo"]) + f"-{m['commit_id'][:8]}.modelvault.json"
+        (HOME / "manifests").mkdir(exist_ok=True)
+        (HOME / "manifests" / name).write_bytes(manifest)
+        doc = io.BytesIO(manifest)
+        doc.name = name
+        msg = await client.send_file(cfg["channel"], doc, force_document=True, parse_mode=None, silent=True,
+                                     caption=f"MANIFEST {m['repo']} @ {m['commit_id'][:12]}\n"
+                                             "Keep this message. It can rebuild the catalogue.")
+        with db:
+            db.execute("UPDATE models SET status='stored', manifest_message=? WHERE id=?", (msg.id, m["id"]))
+        print(f"\nStored as number {m['id']}: {human(progress.total - already)} sent in this run, "
+              "and every part is in the channel at the right size.")
+        print(f"For a full check (downloads it all again): python modelvault.py verify {m['id']}")
+    finally:
+        await client.disconnect()
+
+
+def cmd_list(_args) -> None:
+    db = open_db()
+    rows = db.execute("SELECT m.*, COUNT(f.id) n, COALESCE(SUM(f.size),0) size FROM models m "
+                      "LEFT JOIN files f ON f.model_id=m.id GROUP BY m.id ORDER BY m.id").fetchall()
+    if not rows:
+        print("The vault is empty.")
+    for r in rows:
+        print(f"{r['id']:>4}  {r['status']:<10}  {human(r['size']):>9}  {r['repo']} @ {r['commit_id'][:8]}")
+        for f in model_files(db, r["id"]):
+            if f["size"] > SMALL_LIMIT:
+                print(f"{'':>29}{f['path']}")
+
+
+async def cmd_verify(args) -> None:
+    cfg, db = load_config(), open_db()
+    m = find_model(db, args.model)
+    files = model_files(db, m["id"])
+    if not all(file_complete(db, f) for f in files):
+        raise VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
+    progress = Progress(sum(f["size"] for f in files), "Checking")
+    client = await connect(cfg)
+    try:
+        for f in files:
+            parts, whole = file_parts(db, f["id"]), FileHash(f["size"])
+            messages = await get_part_messages(client, m["channel"], parts)
+            for p in parts:
+                async for data in read_part(client, messages[p["message_id"]], p, progress):
+                    whole.update(data)
+            if not whole.matches(f):
+                raise VaultError(f"{f['path']} doesn't match the original.")
+    except VaultError:
+        with db:
+            db.execute("UPDATE models SET status='damaged' WHERE id=?", (m["id"],))
+        raise
+    finally:
+        await client.disconnect()
+    progress.finish()
+    with db:
+        db.execute("UPDATE models SET status='verified', verified_at=? WHERE id=?", (now(), m["id"]))
+    print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
+
+
+def safe_target(folder: Path, name: str) -> Path:
+    """Refuse file names that would land outside the chosen folder."""
+    pieces = PurePosixPath(name).parts
+    if not pieces or any(p in ("..", "/") or re.search(r'[\\:*?"<>|\x00-\x1f]', p) for p in pieces):
+        raise VaultError(f"Unsafe file name in archive: {name!r}")
+    target = folder.joinpath(*pieces)
+    if not target.resolve().is_relative_to(folder.resolve()):
+        raise VaultError(f"Unsafe file name in archive: {name!r}")
+    return target
+
+
+async def cmd_restore(args) -> None:
+    cfg, db = load_config(), open_db()
+    m = find_model(db, args.model)
+    files = model_files(db, m["id"])
+    if not all(file_complete(db, f) for f in files):
+        raise VaultError("This archive isn't finished, so it can't be restored in full.")
+    folder = Path(args.folder).expanduser() / re.sub(r"[^\w.\-]+", "_", m["repo"])
+    targets = [(f, safe_target(folder, f["path"])) for f in files]
+    folder.mkdir(parents=True, exist_ok=True)
+    todo = [(f, t) for f, t in targets if not (t.exists() and t.stat().st_size == f["size"])]
+    need = sum(f["size"] for f, _ in todo)
+    if need > shutil.disk_usage(folder).free:
+        raise VaultError(f"This needs {human(need)}, and that drive doesn't have enough space.")
+    if len(todo) < len(files):
+        print(f"{len(files) - len(todo)} files of the right size are already there, so they're skipped.")
+    progress = Progress(need, "Restoring")
+    client = await connect(cfg)
+    try:
+        for f, target in todo:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            partial = target.with_name(target.name + ".partial")
+            parts, whole = file_parts(db, f["id"]), FileHash(f["size"])
+            messages = await get_part_messages(client, m["channel"], parts)
+            with open(partial, "wb") as out:
+                for p in parts:
+                    async for data in read_part(client, messages[p["message_id"]], p, progress):
+                        out.write(data)
+                        whole.update(data)
+            if not whole.matches(f):
+                partial.unlink()
+                raise VaultError(f"{f['path']} doesn't match the original, so it was removed.")
+            os.replace(partial, target)
+    finally:
+        await client.disconnect()
+    progress.finish()
+    print(f"Restored to {folder}. Every restored file matches the original.")
+
+
+def cmd_import(args) -> None:
+    try:
+        d = json.loads(Path(args.manifest).read_text("utf-8"))
+        assert d["modelvault"] == 1
+        db = open_db()
+        with db:
+            cur = db.execute("INSERT INTO models(repo, commit_id, license, channel, created, status) "
+                             "VALUES(?,?,?,?,?,'stored')",
+                             (d["repo"], d["commit"], d["license"], d["channel"], d["created"]))
+            for f in d["files"]:
+                fid = db.execute("INSERT INTO files(model_id, path, size, sha256, git_sha1, part_size) "
+                                 "VALUES(?,?,?,?,?,?)", (cur.lastrowid, f["path"], f["size"], f["sha256"],
+                                                         f["git_sha1"], f["part_size"])).lastrowid
+                db.executemany("INSERT INTO parts VALUES(?,?,?,?,?,?)",
+                               [(fid, p["idx"], p["offset"], p["size"], p["sha256"], p["message_id"])
+                                for p in f["parts"]])
+    except sqlite3.IntegrityError:
+        raise VaultError("That model is already in the catalogue.")
+    except (OSError, ValueError, KeyError, TypeError, AssertionError):
+        raise VaultError("That isn't a ModelVault manifest file.")
+    print(f"Added {d['repo']} as number {cur.lastrowid}.")
+
+
+# ---------------------------------------------------------------- start
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="modelvault", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("setup").set_defaults(run=cmd_setup)
+    s = sub.add_parser("selftest")
+    s.add_argument("--mb", type=int, default=100, help="size of the dummy file (default 100)")
+    s.set_defaults(run=cmd_selftest)
+    s = sub.add_parser("archive")
+    s.add_argument("link")
+    s.add_argument("--files", help='only weights matching a pattern, like "*Q5_K_M*"')
+    s.add_argument("--all", action="store_true", help="save every file in the model")
+    s.add_argument("--yes", action="store_true", help="accept the suggestions without asking")
+    s.set_defaults(run=cmd_archive)
+    sub.add_parser("list").set_defaults(run=cmd_list)
+    s = sub.add_parser("verify")
+    s.add_argument("model")
+    s.set_defaults(run=cmd_verify)
+    s = sub.add_parser("restore")
+    s.add_argument("model")
+    s.add_argument("folder")
+    s.set_defaults(run=cmd_restore)
+    s = sub.add_parser("import")
+    s.add_argument("manifest")
+    s.set_defaults(run=cmd_import)
+    return p
+
+
+COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if not argv:
+            argv = ["archive", input("Paste a Hugging Face model link: ")] if CONFIG.exists() else ["setup"]
+        elif argv[0] not in COMMANDS and not argv[0].startswith("-"):
+            argv.insert(0, "archive")
+        args = build_parser().parse_args(argv)
+        result = args.run(args)
+        if asyncio.iscoroutine(result):
+            asyncio.run(result)
+        return 0
+    except VaultError as e:
+        print(f"\n{e}", file=sys.stderr)
+    except errors.RPCError as e:
+        print(f"\nTelegram refused that: {e}", file=sys.stderr)
+    except (ConnectionError, httpx.HTTPError) as e:
+        print(f"\nConnection problem: {e}. Run the same command to continue.", file=sys.stderr)
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped. Finished parts are kept, so the same command continues from there.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+telethon==1.46.0
+huggingface_hub==2.8.0
+httpx==0.29.0
+psutil==7.2.2
+# Telethon falls back to pure-Python encryption without this, which is far slower.
+cryptg==0.6.1

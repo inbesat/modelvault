@@ -1,0 +1,22 @@
+# Private data: Telegram login, API hash, catalogue
+.modelvault/
+*.session
+*.session-journal
+vault.db*
+config.json
+.env*
+
+# Model weights never belong in Git
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.partial
+
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
