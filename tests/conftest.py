@@ -43,6 +43,14 @@ def vault(tmp_path, monkeypatch):
     monkeypatch.setattr(mv, "PART_SIZE", 3 * mv.BLOCK)
     mv.CONFIG.write_text(json.dumps({"api_id": 1, "api_hash": "fake", "channel": CHANNEL}), "utf-8")
 
+    real_open = mv.open_db
+
+    def open_db():
+        db = real_open()
+        db.execute("PRAGMA synchronous = OFF")     # throwaway databases needn't survive a power cut
+        return db
+    monkeypatch.setattr(mv, "open_db", open_db)
+
     async def connect(_cfg):
         return tg.client()
     monkeypatch.setattr(mv, "connect", connect)

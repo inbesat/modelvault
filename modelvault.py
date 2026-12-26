@@ -20,6 +20,7 @@ this computer's disk unless you run `restore`.
     python modelvault.py copies <number>       check the second copies
     python modelvault.py search [words]        find abliterated models
     python modelvault.py mark <link>           mark as important (also: unmark, marks)
+    python modelvault.py web                   the same things on a local web page
     python modelvault.py import <manifest.json>   rebuild a lost catalogue entry
 """
 from __future__ import annotations
@@ -38,6 +39,7 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import sys
 import time
@@ -62,6 +64,7 @@ PART_SIZE = 3600 * BLOCK         # 1.89 GB, safely under the 2 GB free limit
 IN_FLIGHT = 6                    # blocks uploading at once (about 3 MB of memory)
 SMALL_LIMIT = 10 * 1024 * 1024   # Telegram uses a different call below this
 TRIES = 5
+PROGRESS_ENV, PROGRESS_MARK = "MODELVAULT_PROGRESS", "\x1e"     # how the web page follows a command
 
 
 class VaultError(Exception):
@@ -122,6 +125,10 @@ class Progress:
             self.peak = max(self.peak, self.proc.memory_info().rss)
         speed = (self.done - self.base) / max(t - self.start, 0.01)
         left = (self.total - self.done) / max(speed, 1)
+        if os.environ.get(PROGRESS_ENV):
+            print(PROGRESS_MARK + json.dumps({"label": self.label.strip(), "done": self.done, "total": self.total,
+                                              "speed": round(speed), "left": round(left)}), flush=True)
+            return
         line = (f"  {self.label} {100 * self.done / self.total:5.1f}%  {human(self.done)}"
                 f" of {human(self.total)}  {human(speed)}/s  {int(left // 60)}m{int(left % 60):02d}s left")
         width = shutil.get_terminal_size().columns - 1     # a wrapped line can't be overwritten
@@ -388,7 +395,8 @@ def build_choices(files: list[dict]) -> tuple[list[dict], list[dict], set[int]]:
     return small, choices, default
 
 
-def choose_files(info: dict, only: str | None, pattern: str | None, take_all: bool, yes: bool):
+def choose_files(info: dict, only: str | None, pattern: str | None, take_all: bool, yes: bool,
+                 names: list[str] | None = None):
     files = info["files"]
     small, choices, default = build_choices(files)
     if take_all:
@@ -404,7 +412,11 @@ def choose_files(info: dict, only: str | None, pattern: str | None, take_all: bo
         if not picked:
             raise VaultError(f"No files match {pattern}.")
         return picked + [f for f in small if f not in picked]
-    if len(choices) > 1 and not yes:
+    if names:
+        if unknown := set(names) - {c["name"] for c in choices}:
+            raise VaultError(f"This model has no version called {shown(min(unknown))}.")
+        default = {i for i, c in enumerate(choices) if c["name"] in names}
+    elif len(choices) > 1 and not yes:
         print("\nThis model comes in several versions:")
         for i, c in enumerate(choices):
             print(f"  {i + 1:>3}. {human(c['size']):>9}  {shown(c['name'])}{'   <- suggested' if i in default else ''}")
@@ -860,7 +872,7 @@ async def cmd_archive(args) -> None:
     repo, revision, only = parse_link(args.link)
     db = open_db()
     m = None
-    if not revision and not only and not args.files and not args.all:
+    if not (revision or only or args.files or args.all or args.pick):
         m = db.execute("SELECT * FROM models WHERE repo=? AND channel=? AND status='incomplete' "
                        "ORDER BY id DESC", (repo, cfg["channel"])).fetchone()
     if m:
@@ -870,7 +882,7 @@ async def cmd_archive(args) -> None:
         print(f"\n{info['repo']}\n  version  {info['commit'][:12]}\n  licence  {shown(info['license'] or 'not stated')}")
         if info["gated"]:
             print("  gated    yes, so you must have accepted its terms")
-        chosen = choose_files(info, only, args.files, args.all, args.yes)
+        chosen = choose_files(info, only, args.files, args.all, args.yes, args.pick)
         safe_targets(HOME, chosen)     # refuse now rather than fail at restore time
         total = sum(f["size"] for f in chosen)
         seconds = total * 8 / 20e6
@@ -933,25 +945,39 @@ async def cmd_archive(args) -> None:
         await client.disconnect()
 
 
+def summaries(db) -> list[dict]:
+    """Everything `list` and the web page show about each model."""
+    marks = {r["repo"] for r in db.execute("SELECT repo FROM marks")}
+    found = []
+    for m in db.execute("SELECT * FROM models ORDER BY id").fetchall():
+        files, seen = model_files(db, m["id"]), last_check(db, m["id"])
+        parts = [p["size"] for f in files for p in file_parts(db, f["id"])]
+        copies = db.execute("SELECT kind, location, status FROM copies WHERE model_id=? ORDER BY id", (m["id"],))
+        found.append({
+            "id": m["id"], "repo": m["repo"], "commit": m["commit_id"], "status": m["status"],
+            "license": shown(m["license"]) if m["license"] else None, "size": sum(f["size"] for f in files),
+            "created": m["created"], "verified_at": m["verified_at"], "important": m["repo"] in marks,
+            "original": {"kind": seen["kind"], "at": seen["at"]} if seen else None,
+            "copies": [dict(c) for c in copies], "parts": parts,
+            "weights": [shown(f["path"]) for f in files if f["size"] > SMALL_LIMIT]})
+    return found
+
+
 def cmd_list(_args) -> None:
-    db = open_db()
-    rows = db.execute("SELECT m.*, COUNT(f.id) n, COALESCE(SUM(f.size),0) size FROM models m "
-                      "LEFT JOIN files f ON f.model_id=m.id GROUP BY m.id ORDER BY m.id").fetchall()
+    rows = summaries(open_db())
     if not rows:
         print("The vault is empty.")
-    marks = {r["repo"] for r in db.execute("SELECT repo FROM marks")}
     for r in rows:
-        print(f"{r['id']:>4}  {r['status']:<10}  {human(r['size']):>9}  {r['repo']} @ {r['commit_id'][:8]}"
-              + ("  [important]" if r["repo"] in marks else ""))
-        seen = last_check(db, r["id"])
+        print(f"{r['id']:>4}  {r['status']:<10}  {human(r['size']):>9}  {r['repo']} @ {r['commit'][:8]}"
+              + ("  [important]" if r["important"] else ""))
+        seen = r["original"]
         if seen and seen["kind"] != "live":
             word = "gone or private" if seen["kind"] == "gone" else "changed"
             print(f"{'':>29}original {word} on {seen['at'][:10]}")
-        for c in db.execute("SELECT * FROM copies WHERE model_id=? ORDER BY id", (r["id"],)):
+        for c in r["copies"]:
             print(f"{'':>29}second copy ({c['status']}): {c['location']}")
-        for f in model_files(db, r["id"]):
-            if f["size"] > SMALL_LIMIT:
-                print(f"{'':>29}{shown(f['path'])}")
+        for path in r["weights"]:
+            print(f"{'':>29}{path}")
 
 
 async def cmd_verify(args) -> None:
@@ -1125,6 +1151,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("archive")
     s.add_argument("link")
     s.add_argument("--files", help='only weights matching a pattern, like "*Q5_K_M*"')
+    s.add_argument("--pick", action="append", metavar="NAME",
+                   help="one version by its exact listed name (can be repeated)")
     s.add_argument("--all", action="store_true", help="save every file in the model")
     s.add_argument("--yes", action="store_true", help="accept the suggestions without asking")
     s.set_defaults(run=cmd_archive)
@@ -1173,6 +1201,10 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("link")
         s.set_defaults(run=later("mv_search", "cmd_mark"))
     sub.add_parser("marks").set_defaults(run=later("mv_search", "cmd_marks"))
+    s = sub.add_parser("web")
+    s.add_argument("--port", type=int, choices=range(1024, 65536), default=8377, metavar="PORT")
+    s.add_argument("--no-browser", action="store_true", help="only print the link")
+    s.set_defaults(run=later("mv_web", "cmd_web"))
     s = sub.add_parser("import")
     s.add_argument("manifest")
     s.set_defaults(run=cmd_import)
@@ -1181,7 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
             "check", "history", "repair", "search", "mark", "unmark", "marks",
-            "export", "mirror", "copies"}
+            "export", "mirror", "copies", "web"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1207,11 +1239,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nConnection problem: {e}. Run the same command to continue.", file=sys.stderr)
     except OSError as e:
         print(f"\nCouldn't read or write a file: {e}", file=sys.stderr)
-    except (KeyboardInterrupt, EOFError):
+    except EOFError:
+        print("\nThat needs an answer, and there was nobody to ask, so it stopped.", file=sys.stderr)
+    except KeyboardInterrupt:
         print("\nStopped. Finished parts are kept, so the same command continues from there.", file=sys.stderr)
     return 1
 
 
+def stop_on_break() -> None:
+    """Treat Ctrl+Break like Ctrl+C. The web page uses it to stop a command."""
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+
+
 if __name__ == "__main__":
     # The mv_* files import this one by name, so run that same copy and not a second one.
+    stop_on_break()
     sys.exit(importlib.import_module("modelvault").main())

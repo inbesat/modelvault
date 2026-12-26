@@ -208,3 +208,11 @@ def test_progress_fits_a_narrow_window(vault, monkeypatch, capsys):
     bar = mv.Progress(1000, "Downloading")
     bar.add(1000)
     assert max(len(part) for part in capsys.readouterr().out.split("\r")) < 50
+
+
+def test_checking_one_model_ends_with_a_plain_sentence(watched, capsys):
+    watched.run("check", 1)
+    assert capsys.readouterr().out.splitlines()[-1] == "The original is still online and unchanged."
+    del watched.hub.repos["owner/tiny"]
+    watched.run("check", 1)
+    assert "is gone or private" in capsys.readouterr().out.splitlines()[-1]

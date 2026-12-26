@@ -1,0 +1,320 @@
+import http.client
+import json
+import re
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import modelvault as mv
+import mv_web
+
+ROOT = Path(__file__).parent
+WEIGHTS = "tiny-Q4_K_M.gguf"
+
+
+class Page:
+    """Talks to the server the way the page does, or the way an attacker might."""
+
+    def __init__(self, server):
+        self.server, self.port = server, server.server_address[1]
+
+    def raw(self, method, path, body=None, headers=None, token=True):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        sent = {"X-ModelVault-Token": self.server.token} if token else {}
+        if body is not None:
+            sent["Content-Type"] = "application/json"
+        if method == "POST":
+            sent["Origin"] = f"http://127.0.0.1:{self.port}"
+        c.request(method, path, None if body is None else json.dumps(body), {**sent, **(headers or {})})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, r.headers, data
+
+    def get(self, path):
+        status, _, data = self.raw("GET", path)
+        return status, json.loads(data)
+
+    def post(self, path, body):
+        status, _, data = self.raw("POST", path, body)
+        return status, json.loads(data)
+
+    def wait(self, seconds=40):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            _, job = self.get("/api/job")
+            if job["job"] and job["job"]["state"] != "running":
+                return job["job"]
+            time.sleep(0.05)
+        raise AssertionError("the job never finished")
+
+
+@pytest.fixture
+def page(vault, monkeypatch):
+    monkeypatch.setattr(mv_web, "SCRIPT", ROOT / "fake_cli.py")
+    monkeypatch.setenv("MODELVAULT_HOME", str(vault.home))
+    from fake_cli import make_hub
+    vault.hub.repos.update(make_hub().repos)
+    server = mv_web.make_server(0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    p = Page(server)
+    p.vault = vault
+    yield p
+    server.jobs.close()
+    server.shutdown()
+    server.server_close()
+
+
+ARCHIVE = {"action": "archive", "repo": "owner/tiny-abliterated", "commit": "c" * 40, "picks": [WEIGHTS]}
+
+
+@pytest.fixture
+def stored(page):
+    assert page.post("/api/jobs", ARCHIVE)[0] == 200
+    assert page.wait()["state"] == "done"
+    return page
+
+
+# ---------------------------------------------------------------- who may ask
+
+def test_only_listens_on_this_computer(page):
+    assert page.server.server_address[0] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("path", ["/api/vault", "/api/job", "/api/model?id=1", "/api/search", "/api/nothing"])
+def test_everything_needs_the_session_token(page, path):
+    assert page.raw("GET", path, token=False)[0] == 401
+    assert page.raw("GET", path, headers={"X-ModelVault-Token": "wrong"})[0] == 401
+    assert page.raw("GET", path, headers={"X-ModelVault-Token": "\xe9"})[0] == 401
+
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:80", "127.0.0.1", "127.0.0.1.evil.example", ""])
+def test_other_host_names_are_refused(page, host):
+    for path in ("/", "/api/vault"):
+        assert page.raw("GET", path, headers={"Host": host})[0] == 403
+
+
+@pytest.mark.parametrize("headers", [
+    {"Origin": "https://evil.example"}, {"Origin": "null"}, {"Origin": "http://127.0.0.1:1"},
+    {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}])
+def test_other_websites_cannot_start_anything(page, headers):
+    assert page.raw("POST", "/api/jobs", ARCHIVE, headers=headers)[0] == 403
+    assert page.get("/api/job")[1]["job"] is None
+
+
+def test_a_post_without_an_origin_is_refused(page):
+    c = http.client.HTTPConnection("127.0.0.1", page.port)
+    c.request("POST", "/api/jobs", json.dumps(ARCHIVE),
+              {"X-ModelVault-Token": page.server.token, "Content-Type": "application/json"})
+    assert c.getresponse().status == 403
+
+
+def test_form_posts_and_large_bodies_are_refused(page):
+    assert page.raw("POST", "/api/jobs", ARCHIVE, headers={"Content-Type": "text/plain"})[0] == 415
+    assert page.raw("POST", "/api/jobs", {"x": "y" * 200_000})[0] == 413
+    assert page.raw("POST", "/api/jobs", [1])[0] == 400
+
+
+def test_the_page_locks_itself_down(page):
+    status, headers, body = page.raw("GET", "/", token=False)
+    assert status == 200
+    policy = headers["Content-Security-Policy"]
+    assert "default-src 'none'" in policy and "unsafe" not in policy and "frame-ancestors 'none'" in policy
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["Referrer-Policy"] == "no-referrer"
+    assert "Access-Control-Allow-Origin" not in headers
+    assert page.server.token.encode() not in body
+
+
+@pytest.mark.parametrize("path", ["/../modelvault.py", "/%2e%2e/modelvault.py", "/config.json", "/web/app.js", "//x"])
+def test_only_the_page_files_are_served(page, path):
+    assert page.raw("GET", path)[0] == 404
+
+
+def test_the_script_never_inserts_html():
+    script = (ROOT.parent / "web" / "app.js").read_text("utf-8")
+    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
+
+
+def test_tokens_differ_between_sessions():
+    a, b = mv_web.make_server(0), mv_web.make_server(0)
+    a.server_close(), b.server_close()
+    assert a.token != b.token and len(a.token) >= 32
+
+
+# ---------------------------------------------------------------- what it may run
+
+@pytest.mark.parametrize("body", [
+    {}, {"action": "setup"}, {"action": "mirror", "id": 1}, {"action": "verify"}, {"action": "verify", "id": "--help"},
+    {"action": "verify", "id": 99}, {"action": "verify", "id": True},
+    {**ARCHIVE, "repo": "--all"}, {**ARCHIVE, "repo": "https://evil.example/a/b"}, {**ARCHIVE, "commit": "main"},
+    {**ARCHIVE, "picks": "all"}, {**ARCHIVE, "picks": [1]},
+    {"action": "restore", "id": 1, "folder": "--replace"}, {"action": "restore", "id": 1, "folder": "relative"},
+    {"action": "restore", "id": 1, "folder": ""}, {"action": "restore", "id": 1},
+])
+def test_requests_that_make_no_sense_are_refused(page, body):
+    db = mv.open_db()
+    with db:
+        db.execute("INSERT INTO models VALUES(1,'a/b',?,NULL,-1,'2026-12-01','stored',NULL,NULL)", ("c" * 40,))
+    db.close()
+    assert page.post("/api/jobs", body)[0] == 400
+    assert page.get("/api/job")[1]["job"] is None
+
+
+def test_a_file_name_that_looks_like_an_option_stays_a_name(page):
+    argv = mv_web.job_command(mv.open_db(), {**ARCHIVE, "picks": ["--all"]})[1]
+    assert "--pick=--all" in argv and "--all" not in argv
+
+
+# ---------------------------------------------------------------- the page and the command line agree
+
+def test_archive_verify_and_restore_from_the_page(stored, tmp_path, capsys):
+    [m] = stored.get("/api/vault")[1]["models"]
+    assert (m["repo"], m["status"]) == ("owner/tiny-abliterated", "stored")
+    stored.vault.run("list")
+    line = capsys.readouterr().out.splitlines()[0]
+    assert m["repo"] in line and mv.human(m["size"]) in line and m["status"] in line
+
+    assert stored.post("/api/jobs", {"action": "verify", "id": 1})[0] == 200
+    job = stored.wait()
+    assert job["state"] == "done" and "Verified" in job["message"]
+    assert stored.get("/api/vault")[1]["models"][0]["status"] == "verified"
+
+    out = tmp_path / "out"
+    assert stored.post("/api/jobs", {"action": "restore", "id": 1, "folder": str(out)})[0] == 200
+    assert stored.wait()["state"] == "done"
+    from fake_cli import make_hub
+    original = make_hub().repos["owner/tiny-abliterated"].files
+    assert (out / "owner_tiny-abliterated" / WEIGHTS).read_bytes() == original[WEIGHTS]
+    assert not (out / "owner_tiny-abliterated" / "tiny-Q8_0.gguf").exists()
+
+    page = stored.get("/api/model?id=1")[1]
+    stored.vault.run("history", 1)
+    shown = capsys.readouterr().out
+    assert [e["word"] for e in page["timeline"]] == ["archived", "verified"]
+    assert all(e["word"] in shown for e in page["timeline"])
+
+
+def test_progress_is_live_and_a_closed_browser_changes_nothing(page, monkeypatch):
+    monkeypatch.setenv("FAKE_PAUSE", "0.05")
+    page.post("/api/jobs", ARCHIVE)
+    seen = []
+    while len(seen) < 2:
+        job = page.get("/api/job")[1]["job"]
+        assert job["state"] == "running", job
+        if job["progress"] and job["progress"]["done"] not in seen:
+            seen.append(job["progress"]["done"])
+        time.sleep(0.05)
+    # No requests at all for a while, like a closed browser.
+    server_job = page.server.jobs.current
+    server_job.process.wait(40)
+    assert page.wait()["state"] == "done"
+
+
+def test_only_one_job_runs_at_a_time(page, monkeypatch):
+    monkeypatch.setenv("FAKE_PAUSE", "2")
+    page.post("/api/jobs", ARCHIVE)
+    status, reply = page.post("/api/jobs", ARCHIVE)
+    assert status == 409 and "running" in reply["error"]
+    page.post("/api/job/stop", {})
+    assert page.wait()["state"] == "stopped"
+
+
+def test_a_stopped_archive_can_be_continued(page, monkeypatch):
+    monkeypatch.setenv("FAKE_PAUSE", "0.1")
+    page.post("/api/jobs", ARCHIVE)
+    while not (page.get("/api/vault")[1]["models"] or [{"parts": []}])[0]["parts"]:
+        time.sleep(0.05)
+    page.post("/api/job/stop", {})
+    page.wait()
+    [m] = page.get("/api/vault")[1]["models"]
+    assert m["status"] == "incomplete"
+    monkeypatch.setenv("FAKE_PAUSE", "0")
+    assert page.post("/api/jobs", {"action": "continue", "id": m["id"]})[0] == 200
+    assert page.wait()["state"] == "done"
+
+
+def test_a_failure_shows_the_same_words_as_the_terminal(stored):
+    (stored.vault.home / "fake-channel.bin").unlink()
+    stored.post("/api/jobs", {"action": "verify", "id": 1})
+    job = stored.wait()
+    assert job["state"] == "failed" and "missing or damaged" in job["message"]
+    assert stored.get("/api/vault")[1]["models"][0]["status"] == "damaged"
+
+
+def test_restoring_over_different_files_explains_what_to_do(stored, tmp_path):
+    target = tmp_path / "owner_tiny-abliterated" / "config.json"
+    target.parent.mkdir()
+    target.write_bytes(b"mine")
+    stored.post("/api/jobs", {"action": "restore", "id": 1, "folder": str(tmp_path)})
+    job = stored.wait()
+    assert job["state"] == "failed" and target.read_bytes() == b"mine"
+    assert any("config.json" in line for line in job["log"])
+    stored.post("/api/jobs", {"action": "restore", "id": 1, "folder": str(tmp_path), "replace": True})
+    assert stored.wait()["state"] == "done"
+
+
+# ---------------------------------------------------------------- looking things up
+
+def test_looking_up_a_link_lists_the_versions(page):
+    status, info = page.get("/api/inspect?link=https%3A%2F%2Fhuggingface.co%2Fowner%2Ftiny-abliterated")
+    assert status == 200
+    assert [(c["name"], c["suggested"]) for c in info["choices"]] == [(WEIGHTS, True), ("tiny-Q8_0.gguf", False)]
+    assert info["small"]["count"] == 2 and info["commit"] == "c" * 40
+    status, reply = page.get("/api/inspect?link=https%3A%2F%2Fevil.example%2Fa%2Fb")
+    assert status == 400 and "Hugging Face link" in reply["error"]
+
+
+def test_a_link_to_one_file_suggests_that_file(page):
+    link = "https%3A%2F%2Fhuggingface.co%2Fowner%2Ftiny-abliterated%2Fblob%2Fmain%2Ftiny-Q8_0.gguf"
+    info = page.get(f"/api/inspect?link={link}")[1]
+    assert [c["name"] for c in info["choices"] if c["suggested"]] == ["tiny-Q8_0.gguf"]
+
+
+def test_search_and_marks_match_the_command_line(page, capsys):
+    status, found = page.get("/api/search?words=tiny&sort=downloads&limit=5")
+    assert status == 200
+    [r] = found["results"]
+    assert r["label"] == "documented" and "abliteration" in r["evidence"][0]
+    page.vault.run("search", "tiny")
+    assert r["evidence"][0] in capsys.readouterr().out
+    assert page.post("/api/mark", {"repo": r["repo"], "important": True})[0] == 200
+    page.vault.run("marks")
+    assert r["repo"] in capsys.readouterr().out
+    assert page.get("/api/search?words=tiny")[1]["results"][0]["important"] is True
+
+
+@pytest.mark.parametrize("query", ["sort=evil", "limit=0", "limit=1000", "limit=x", "label=evil"])
+def test_bad_search_options_are_refused(page, query):
+    assert page.get(f"/api/search?{query}")[0] == 400
+
+
+def test_a_model_card_is_sent_as_text(page):
+    status, card = page.get("/api/card?repo=owner%2Ftiny-abliterated")
+    assert status == 200 and "created with abliteration" in card["text"]
+    assert page.get("/api/card?repo=owner%2Fnone")[1]["text"] is None
+
+
+def test_without_setup_the_page_says_so(page):
+    assert page.get("/api/vault")[1]["connected"] is True
+    mv.CONFIG.unlink()
+    assert page.get("/api/vault")[1]["connected"] is False
+
+
+def test_an_unexpected_error_keeps_its_details_out_of_the_reply(page, monkeypatch, capsys):
+    monkeypatch.setattr(mv, "summaries", lambda _db: 1 / 0)
+    status, reply = page.get("/api/vault")
+    assert status == 500 and "ZeroDivision" not in reply["error"]
+    assert "ZeroDivisionError" in capsys.readouterr().err
+
+
+def test_a_taken_port_is_explained(page):
+    with pytest.raises(mv.VaultError, match="--port"):
+        mv_web.make_server(page.port)
+
+
+def test_the_result_is_shown_without_terminal_instructions(stored):
+    message = stored.get("/api/job")[1]["job"]["message"]
+    assert message.startswith("Stored as number 1") and "modelvault.py" not in message

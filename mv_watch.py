@@ -16,6 +16,9 @@ WORDS = {"live": "live", "changed": "changed", "gone": "gone or private", "unkno
          "archived": "archived", "verified": "verified", "damaged": "damaged", "repaired": "repaired",
          "copied": "second copy", "imported": "imported"}
 
+SENTENCES = {"live": "is still online and unchanged", "changed": "has changed since you archived it",
+             "gone": "is gone or private", "unknown": "couldn't be checked just now"}
+
 
 def look_up(repo: str, commit: str) -> tuple[str, str]:
     """(result, detail) for one original. Only a clear answer counts as gone."""
@@ -60,6 +63,8 @@ def cmd_check(args) -> None:
                 result, detail = "unknown", "Hugging Face isn't answering normally"
         mv.log_event(db, m["id"], result, detail)
         print(f"{m['id']:>4}  {WORDS[result]:<15}  {m['repo']}" + (f"  ({mv.shown(detail)})" if detail else ""))
+    if args.model:
+        print(f"The original {SENTENCES[result]}.")
 
 
 def timeline(db, m) -> list[dict]:
