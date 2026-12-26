@@ -25,8 +25,22 @@ def weights(seed: int, size: int) -> bytes:
     return random.Random(seed).randbytes(size)
 
 
+class MadeUp(dict):
+    """For the website demo: any model found in the real search gets small made-up files."""
+
+    def get(self, repo, default=None):
+        if repo not in self and "/" in repo:
+            hub, name = FakeHub(), repo.split("/")[1]
+            hub.add(repo, {"config.json": b"{}", "README.md": b"Made-up files for the demo, not the real model.",
+                           f"{name}-Q4_K_M.gguf": weights(4, 9 * MB), f"{name}-Q8_0.gguf": weights(5, 14 * MB)})
+            self.update(hub.repos)
+        return super().get(repo, default)
+
+
 def make_hub() -> FakeHub:
     hub = FakeHub()
+    if "FAKE_SITE_PORT" in os.environ:
+        hub.repos = MadeUp()
     card = ("---\nlicense: apache-2.0\n---\n# Tiny\nThis model was created with abliteration.\n"
             "<script>alert('from a model card')</script>\n")
     hub.add("owner/tiny-abliterated", {

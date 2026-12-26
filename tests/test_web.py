@@ -83,7 +83,7 @@ def test_only_listens_on_this_computer(page):
     assert page.server.server_address[0] == "127.0.0.1"
 
 
-@pytest.mark.parametrize("path", ["/api/vault", "/api/job", "/api/model?id=1", "/api/search", "/api/nothing"])
+@pytest.mark.parametrize("path", ["/api/vault", "/api/job", "/api/model?id=1", "/api/evidence", "/api/nothing"])
 def test_everything_needs_the_session_token(page, path):
     assert page.raw("GET", path, token=False)[0] == 401
     assert page.raw("GET", path, headers={"X-ModelVault-Token": "wrong"})[0] == 401
@@ -134,7 +134,7 @@ def test_only_the_page_files_are_served(page, path):
 
 
 def test_the_script_never_inserts_html():
-    script = (ROOT.parent / "web" / "app.js").read_text("utf-8")
+    script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "search.js"))
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
 
 
@@ -274,21 +274,26 @@ def test_a_link_to_one_file_suggests_that_file(page):
 
 
 def test_search_and_marks_match_the_command_line(page, capsys):
-    status, found = page.get("/api/search?words=tiny&sort=downloads&limit=5")
-    assert status == 200
-    [r] = found["results"]
-    assert r["label"] == "documented" and "abliteration" in r["evidence"][0]
+    repo = "owner/tiny-abliterated"
+    status, r = page.get(f"/api/evidence?repo={repo}")
+    assert status == 200 and r["label"] == "documented" and "abliteration" in r["evidence"][0]
     page.vault.run("search", "tiny")
     assert r["evidence"][0] in capsys.readouterr().out
-    assert page.post("/api/mark", {"repo": r["repo"], "important": True})[0] == 200
+    assert page.post("/api/mark", {"repo": repo, "important": True})[0] == 200
     page.vault.run("marks")
-    assert r["repo"] in capsys.readouterr().out
-    assert page.get("/api/search?words=tiny")[1]["results"][0]["important"] is True
+    assert repo in capsys.readouterr().out
+    assert repo in page.get("/api/vault")[1]["marks"]
 
 
-@pytest.mark.parametrize("query", ["sort=evil", "limit=0", "limit=1000", "limit=x", "label=evil"])
-def test_bad_search_options_are_refused(page, query):
-    assert page.get(f"/api/search?{query}")[0] == 400
+def test_evidence_uses_the_tags_too(page):
+    page.vault.hub.add("a/plain-name", {"README.md": b"A model."}, tags=["abliterated"])
+    r = page.get("/api/evidence?repo=a/plain-name")[1]
+    assert r["label"] == "claimed" and "tagged abliterated" in r["evidence"]
+
+
+@pytest.mark.parametrize("repo", ["", "https://evil.example/a/b", "a/none"])
+def test_evidence_for_something_that_is_not_a_model(page, repo):
+    assert page.get(f"/api/evidence?repo={repo}")[0] == 400
 
 
 def test_a_model_card_is_sent_as_text(page):

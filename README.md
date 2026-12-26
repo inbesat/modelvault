@@ -31,6 +31,8 @@ Do this once on each PC, after `setup`, with the address of your website:
 
 Then open the website there and click **Connect to PC**. The first time, say yes when the browser asks to open ModelVault, when ModelVault asks to allow the website, and if the browser asks to reach apps on this device. After that, paste a link and choose **Store**.
 
+**Find models** searches every public model on Hugging Face, on the website and on the local page. The icon beside a model copies its link, and **Store** opens its versions. Searching works before you connect, and on a phone.
+
 - The website can store, continue, verify, list and search. It can't delete, replace, repair or restore anything.
 - ModelVault runs in the background with no window. It closes when you click **Disconnect**, or after 15 minutes without use. It never closes during a transfer.
 - You can close the page during a transfer, but the PC has to stay on and awake.
@@ -89,6 +91,7 @@ Your settings and catalogue are in the `.modelvault` folder in your user folder.
 - **The computer must stay awake and online during a transfer.** You can close the browser when using the web page, but not the terminal window.
 - **Hugging Face gives free accounts about 100 GB of private storage.** `mirror` refuses to go over that. It copies the whole repo, not only the version you archived.
 - **`check` can't tell deleted from private.** Hugging Face gives the same answer for both.
+- **Hugging Face limits how often you can search**, to about 500 requests every 5 minutes per internet connection. If you reach it, the page says how long to wait. What you type goes from your browser straight to Hugging Face.
 - **Search labels describe what a repo says about itself.** ModelVault doesn't run or test models.
 - **Gated models** need their terms accepted on Hugging Face first. ModelVault doesn't work around that.
 

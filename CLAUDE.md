@@ -50,6 +50,7 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
   needs the owner's go-ahead. Remote workers are still "Not now".
 - All five phases are built. `README.md` lists every command, and a test checks that it does.
 - The web page starts the same commands as separate processes. Don't reimplement them there.
+- `web/search.js` asks Hugging Face for models from the browser. `tests/test_hub_search.py` runs it in Node.
 - `web/app.js` serves both pages; `SITE` in it is true on the website. The website may only store, continue,
   verify and look things up. Keep `ACTIONS` in `mv_connect.py` that short.
 - `tests/demo_web.py` shows the local page on fake data, `tests/demo_site.py` the website.

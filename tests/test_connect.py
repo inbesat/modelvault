@@ -197,7 +197,7 @@ def test_a_running_helper_is_not_started_twice(pc, monkeypatch):
 
 # ---------------------------------------------------------------- who may ask
 
-READS = ["/api/vault", "/api/job", "/api/model?id=1", "/api/search", "/api/inspect?link=a/b"]
+READS = ["/api/vault", "/api/job", "/api/model?id=1", "/api/evidence?repo=a/b", "/api/inspect?link=a/b"]
 
 
 def test_the_helper_only_listens_on_this_computer(helper):
@@ -319,7 +319,7 @@ def test_the_page_and_its_host_settings_name_the_same_port():
     assert address in (web / "app.js").read_text("utf-8")
     [rule] = json.loads((web / "vercel.json").read_text("utf-8"))["headers"]
     policy = {h["key"]: h["value"] for h in rule["headers"]}["Content-Security-Policy"]
-    assert f"connect-src {address};" in policy
+    assert f"connect-src {address} " in policy
     assert "default-src 'none'" in policy and "unsafe" not in policy and "frame-ancestors 'none'" in policy
 
 

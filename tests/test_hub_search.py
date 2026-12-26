@@ -1,0 +1,133 @@
+"""web/search.js, the part of the page that asks Hugging Face for its public model list. Runs in Node."""
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import mv_web
+
+WEB = Path(__file__).parent.parent / "web"
+pytestmark = pytest.mark.skipif(not shutil.which("node"), reason="needs Node to run the page's script")
+
+
+def js(body: str, **values):
+    """Run the body with search.js loaded. `answer` is what a fake Hugging Face says per address."""
+    script = (WEB / "search.js").read_text("utf-8") + """
+    const given = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    const asked = [];
+    const fetcher = async (address) => {
+      asked.push(address);
+      const page = given.pages[asked.length - 1] || {};
+      if (page.offline) throw new TypeError("Failed to fetch");
+      const headers = new Map(Object.entries(page.headers || {}));
+      return { ok: (page.status || 200) < 400, status: page.status || 200,
+               headers: { get: (n) => headers.get(n) ?? null }, json: async () => page.models || [] };
+    };
+    (async () => { """ + body + """ })().then((r) => console.log(JSON.stringify(r)));"""
+    done = subprocess.run(["node", "-e", script], input=json.dumps({"pages": [], **values}), capture_output=True,
+                          text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def model(name, downloads=0, **more):
+    return {"id": name, "downloads": downloads, "likes": 1, "tags": [], "gated": False,
+            "createdAt": "2026-01-01T00:00:00.000Z", "lastModified": "2026-02-01T00:00:00.000Z", **more}
+
+
+def next_page(url):
+    return {"Link": f'<{url}>; rel="next"'}
+
+
+MORE = "https://huggingface.co/api/models?cursor=abc"
+RUN = "const s = new HubSearch(given.options, fetcher);"
+PLAIN = {"words": "", "sort": "downloads", "gguf": False, "abliterated": False}
+
+
+@pytest.mark.parametrize("typed, words", [
+    ("qwen 8b", "qwen 8b"), ("  qwen  ", "qwen"), ("https://huggingface.co/owner/name", "owner/name"),
+    ("huggingface.co/owner/name/tree/main?x=1", "owner/name"), ("https://evil.example/a/b", "https://evil.example/a/b")])
+def test_a_pasted_link_finds_that_model(typed, words):
+    assert js("return searchWords(given.typed)", typed=typed) == words
+
+
+def test_the_question_asked_matches_the_filters():
+    ask = "return hubAddresses(given.options)"
+    [plain] = js(ask, options={**PLAIN, "words": "a&b=c"})
+    assert plain.startswith("https://huggingface.co/api/models?") and "search=a%26b%3Dc" in plain
+    assert "sort=downloads" in plain and "filter" not in plain
+    [gguf] = js(ask, options={**PLAIN, "sort": "newest", "gguf": True})
+    assert "sort=createdAt" in gguf and "filter=gguf" in gguf
+    named, tagged = js(ask, options={**PLAIN, "words": "qwen", "abliterated": True, "gguf": True})
+    assert "search=abliterated+qwen" in named and "filter=abliterated" not in named
+    assert "search=qwen" in tagged and "filter=gguf" in tagged and "filter=abliterated" in tagged
+
+
+def test_an_unknown_order_falls_back_to_downloads():
+    assert "sort=downloads" in js("return hubAddresses(given.options)", options={**PLAIN, "sort": "evil"})[0]
+
+
+def test_results_come_page_by_page():
+    pages = [{"models": [model("a/1", 9), model("a/2", 8)], "headers": next_page(MORE)}, {"models": [model("a/3", 7)]}]
+    first, half, rest, end, asked = js(RUN + """
+        const names = (l) => l.map((m) => m.repo);
+        const first = names(await s.more(2)), half = s.finished;
+        return [first, half, names(await s.more(2)), s.finished, asked];""", options=PLAIN, pages=pages)
+    assert (first, half, rest, end) == (["a/1", "a/2"], False, ["a/3"], True)
+    assert asked[1] == MORE
+
+
+def test_two_lists_become_one_in_order_without_repeats():
+    pages = [{"models": [model("a/named", 9), model("a/both", 5)]}, {"models": [model("b/tagged", 7), model("a/both", 5)]}]
+    names = js(RUN + "return (await s.more(9)).map((m) => m.repo)", options={**PLAIN, "abliterated": True}, pages=pages)
+    assert names == ["a/named", "b/tagged", "a/both"]
+
+
+def test_only_hugging_face_is_followed():
+    pages = [{"models": [model("a/1")], "headers": next_page("https://evil.example/api/models?x")}]
+    assert js(RUN + "await s.more(5); return [s.finished, asked.length]", options=PLAIN, pages=pages) == [True, 1]
+
+
+def test_a_result_holds_what_the_page_shows():
+    m = model("a/1", 45_416_287, tags=["gguf", "abliterated", "license:mit"], pipeline_tag="text-generation", gated="auto")
+    [r] = js(RUN + "return s.more(1)", options=PLAIN, pages=[{"models": [m]}])
+    assert r == {"repo": "a/1", "kind": "text generation", "downloads": 45_416_287, "likes": 1, "gated": True,
+                 "updated": "2026-02-01", "created": "2026-01-01", "formats": ["GGUF"], "license": "mit",
+                 "abliterated": True}
+
+
+def test_odd_entries_are_left_out():
+    odd = [{"id": "a/b?x=<script>"}, {"id": 5}, {}, None, model("a/fine")]
+    assert js(RUN + "return (await s.more(9)).map((m) => m.repo)", options=PLAIN, pages=[{"models": odd}]) == ["a/fine"]
+
+
+@pytest.mark.parametrize("page, words", [
+    ({"offline": True}, "internet connection"), ({"status": 500}, "error 500"),
+    ({"status": 429, "headers": {"RateLimit": '"api";r=0;t=126'}}, "3 minutes"),
+    ({"status": 429}, "a few minutes")])
+def test_problems_are_explained(page, words):
+    assert words in js(RUN + "try { await s.more(1) } catch (e) { return e.message }", options=PLAIN, pages=[page])
+
+
+def test_a_failed_page_can_be_asked_for_again():
+    pages = [{"offline": True}, {"models": [model("a/1")]}]
+    assert js(RUN + "await s.more(1).catch(() => 0); return (await s.more(1)).length", options=PLAIN, pages=pages) == 1
+
+
+def test_a_problem_halfway_loses_no_results():
+    pages = [{"models": [model("a/1")], "headers": next_page(MORE)}, {"offline": True}, {"offline": True},
+             {"models": [model("a/2")]}]
+    assert js(RUN + """
+        const first = (await s.more(2)).map((m) => m.repo), problem = await s.more(1).catch((e) => e.message);
+        return [first, problem, (await s.more(1)).map((m) => m.repo)];""", options=PLAIN, pages=pages) == [
+            ["a/1"], "Couldn't reach Hugging Face. Check your internet connection, then try again.", ["a/2"]]
+
+
+def test_both_pages_may_ask_hugging_face_and_nobody_else():
+    [rule] = json.loads((WEB / "vercel.json").read_text("utf-8"))["headers"]
+    for policy in (mv_web.HEADERS["Content-Security-Policy"], rule["headers"][0]["value"]):
+        [allowed] = re.findall(r"connect-src ([^;]+)", policy)
+        assert set(allowed.split()) - {"'self'", "http://127.0.0.1:8391"} == {"https://huggingface.co"}

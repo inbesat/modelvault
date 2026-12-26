@@ -213,10 +213,11 @@ byId("job-close").addEventListener("click", () => {
 // ---------------------------------------------------------------- connecting the website to this PC
 
 let connected = !SITE;
+const onFind = () => location.hash.startsWith("#/find");
 
 function showConnection() {
   byId("connection").hidden = !SITE || !connected;
-  document.querySelector("nav").hidden = !connected;
+  document.querySelector("nav a").textContent = connected ? "Vault" : "Connect to PC";
   if (SITE) {
     byId("connection-state").textContent = connected ? "This PC is connected" : "";
     byId("about").textContent = "Models go from Hugging Face through your PC to your Telegram channel, never through this website. "
@@ -230,7 +231,7 @@ function lost() {
   job = null;
   showJob();
   showConnection();
-  render(true);
+  if (!onFind()) render(true);      // searching works without the PC, so leave the results there
 }
 
 async function tryConnection() {
@@ -286,6 +287,7 @@ async function connect(draw) {
 }
 
 function connectPage() {
+  const wanted = location.hash.startsWith("#/add?") && new URLSearchParams(location.hash.slice(6)).get("link");
   const box = h("div");
   const status = h("div", { role: "status" });
   const button = h("button", { type: "button", class: "main big", onclick: () => connect(draw) });
@@ -295,7 +297,8 @@ function connectPage() {
     button.textContent = state === "waiting" ? "Open ModelVault again" : "Connect to PC";
     button.classList.toggle("main", state !== "waiting");
     status.replaceChildren(...{
-      off: [h("p", {}, "Then paste a Hugging Face link here, and this PC sends the model to your Telegram channel.")],
+      off: [wanted ? h("p", {}, "Then choose which version of ", h("strong", {}, wanted), " to store in your Telegram channel.")
+        : h("p", {}, "Then paste a Hugging Face link here, and this PC sends the model to your Telegram channel.")],
       waiting: [h("p", {}, h("strong", {}, "Waiting for this PC.")),
         h("p", {}, "The first time, say yes to each question: your browser asks to open ModelVault, ModelVault asks to allow this website, and your browser may ask to reach apps on this device.")],
       failed: [h("div", { class: "note problem" }, h("p", {}, h("strong", {}, "This PC didn't answer.")),
@@ -474,54 +477,178 @@ function select(id, label, options, value) {
   return h("div", { class: "field" }, h("label", { for: id }, label), box);
 }
 
-function searchForm(query) {
-  return h("form", { class: "row", onsubmit: (e) => {
-    e.preventDefault();
-    const wanted = `#/find?${new URLSearchParams(new FormData(e.target))}`;
-    if (location.hash === wanted) render(true);
-    else location.hash = wanted;
-  } },
-  h("div", { class: "field wide" }, h("label", { for: "words" }, "Words in the name"),
-    h("input", { type: "search", id: "words", name: "words", value: query.get("words") || "", placeholder: "qwen, llama, 8b" })),
-  select("label", "Label", [["", "Any"], ["documented", "Documented"], ["claimed", "Claimed"], ["unclear", "Unclear"]], query.get("label") || ""),
-  select("sort", "Order", [["downloads", "Most downloaded"], ["updated", "Recently updated"], ["likes", "Most liked"]], query.get("sort") || "downloads"),
-  h("button", { class: "main", type: "submit" }, "Search"));
+const SHEETS = "M9 9h11v11H9z M5 15H4V4h11v1";
+const TICK = "M5 13l5 5L20 7";
+
+function drawing(path) {
+  const make = (tag, props) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, value] of Object.entries(props)) node.setAttribute(key, value);
+    return node;
+  };
+  const svg = make("svg", { viewBox: "0 0 24 24", width: 22, height: 22, "aria-hidden": "true" });
+  svg.append(make("path", { d: path, fill: "none", stroke: "currentColor", "stroke-width": 2 }));
+  return svg;
 }
 
-function found(r) {
-  const errors = h("div", { role: "alert" });
-  const mark = h("button", { type: "button", onclick: async () => {
+function copyButton(repo) {
+  const link = `${HUB}/${repo}`;
+  const said = h("span", { class: "said", role: "status" });
+  const refused = h("p", { class: "refused", role: "status" });
+  let undo = 0;
+  const button = h("button", { type: "button", class: "icon", title: "Copy link", "aria-label": `Copy the link to ${repo}`,
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(link);
+      } catch {
+        refused.textContent = `Your browser didn't allow copying. The link is ${link}`;
+        return;
+      }
+      said.textContent = "Copied";
+      button.replaceChildren(drawing(TICK));
+      clearTimeout(undo);
+      undo = setTimeout(() => {
+        said.textContent = "";
+        button.replaceChildren(drawing(SHEETS));
+      }, 2000);
+    } }, drawing(SHEETS));
+  return [h("div", { class: "copy" }, said, button), refused];
+}
+
+const brief = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const EVIDENCE = { documented: "Documented", claimed: "Claimed", unclear: "Unclear" };
+
+function markButton(repo, marks) {
+  let important = repo in marks;
+  const problem = h("span", { class: "bad", role: "alert" });
+  const words = () => (important ? "Remove the important mark" : "Mark as important");
+  const button = h("button", { type: "button", onclick: async () => {
     try {
-      await api("/api/mark", { repo: r.repo, important: !r.important });
-      r.important = !r.important;
-      mark.textContent = r.important ? "Remove the important mark" : "Mark as important";
+      await api("/api/mark", { repo, important: !important });
+      important = !important;
+      button.textContent = words();
     } catch (e) {
-      errors.replaceChildren(h("p", { class: "bad" }, e.message));
+      problem.textContent = e.message;
     }
-  } }, r.important ? "Remove the important mark" : "Mark as important");
-  const label = { documented: "Documented", claimed: "Claimed", unclear: "Unclear" }[r.label];
-  return h("li", {},
-    h("h2", {}, h("a", { href: addLink(r.repo) }, r.repo)),
-    h("p", {}, h("strong", {}, `${label}: `), r.evidence.join("; ")),
-    h("p", { class: "facts muted" },
-      h("span", {}, r.size === null ? "Size unknown" : `${human(r.suggested)} suggested, ${human(r.size)} for everything`),
-      h("span", {}, r.formats.join(", ")), h("span", {}, `Licence: ${r.license || "not stated"}`),
-      h("span", {}, `Updated ${r.updated || "unknown"}`), r.gated && h("span", {}, "Gated")),
-    r.base.length > 0 && h("p", { class: "muted" }, `Based on ${r.base.slice(0, 3).join(", ")}`),
-    h("div", { class: "actions" }, r.saved ? h("a", { href: modelLink(r.saved) }, "In your vault") : null, !SITE && mark), errors);
+  } }, words());
+  return [button, problem];
 }
 
-async function findPage(query, draw) {
-  const top = [h("h1", {}, "Find abliterated models"), searchForm(query)];
-  if (!query.has("words")) {
-    return [...top, h("p", { class: "muted" }, "Searches Hugging Face and reads each model card for evidence. No weights are downloaded. Leave the words empty to see the most downloaded.")];
+function found(r, vault, sort) {
+  const saved = vault && vault.models.find((m) => m.repo === r.repo && m.status !== "incomplete");
+  return h("li", { class: "found" },
+    h("h2", {}, h("a", { href: `${HUB}/${r.repo}`, target: "_blank", rel: "noopener noreferrer" }, r.repo)),
+    copyButton(r.repo),
+    h("a", { class: "button store", href: addLink(r.repo), "aria-label": `Store ${r.repo}` }, "Store"),
+    h("p", { class: "facts muted" },
+      r.kind && h("span", {}, r.kind),
+      r.formats.length > 0 && h("span", {}, r.formats.join(", ")),
+      h("span", {}, `${brief.format(r.downloads)} downloads`), h("span", {}, `${brief.format(r.likes)} likes`),
+      sort === "newest" ? h("span", {}, `Added ${r.created}`) : h("span", {}, `Updated ${r.updated}`),
+      h("span", {}, `Licence: ${r.license || "not stated"}`),
+      r.gated && h("span", { class: "warn" }, "Accept its terms on Hugging Face first")),
+    r.abliterated && h("p", { class: "evidence", hidden: true }),
+    vault && (saved || !SITE) && h("div", { class: "actions" },
+      saved && h("a", { class: "button plain", href: modelLink(saved.id) }, "In your vault"),
+      !SITE && markButton(r.repo, vault.marks)));
+}
+
+// What each card says about abliteration, read by ModelVault on the PC. A few at a time, to go easy on Hugging Face.
+async function addEvidence(items) {
+  const waiting = items.filter(([r]) => r.abliterated);
+  const worker = async () => {
+    for (let next = waiting.shift(); next && next[1].isConnected; next = waiting.shift()) {
+      const [r, node] = next;
+      try {
+        const { label, evidence } = await api(`/api/evidence?repo=${encodeURIComponent(r.repo)}`);
+        const line = node.querySelector(".evidence");
+        line.replaceChildren(h("strong", {}, `${EVIDENCE[label]}: `), evidence.join("; "));
+        line.hidden = false;
+      } catch (e) {
+        if (e instanceof NotConnected) return;     // the label is extra, so the search carries on without it
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+}
+
+function findPage(query) {
+  const words = h("input", { type: "search", id: "words", autocomplete: "off", spellcheck: "false", value: query.get("words") || "",
+    placeholder: "qwen 8b, or a Hugging Face link" });
+  const tick = (id, label) => {
+    const box = h("input", { type: "checkbox", id, checked: query.get(id) === "1", onchange: () => run() });
+    return [box, h("label", { class: "tick", for: id }, box, label)];
+  };
+  const order = select("sort", "Order", [["downloads", "Most downloaded"], ["likes", "Most liked"], ["newest", "Newest"],
+    ["updated", "Recently updated"]], query.get("sort") || "downloads");
+  const sort = order.querySelector("select");
+  const [gguf, ggufLabel] = tick("gguf", "GGUF only");
+  const [abliterated, abliteratedLabel] = tick("abliterated", "Abliterated only");
+  const status = h("p", { class: "muted", role: "status" });
+  const list = h("ul", { class: "models" });
+  const more = h("button", { type: "button", hidden: true, onclick: () => load() }, "Load more");
+  const vaultProblem = h("p", { class: "bad", role: "alert", hidden: true });
+  let search = null;
+  let typing = 0;
+
+  // The results come from Hugging Face, so they still show when the vault can't be read.
+  function noVault(e) {
+    if (!SITE) {
+      vaultProblem.textContent = e.message;
+      vaultProblem.hidden = false;
+    }
+    return null;
   }
-  draw([...top, h("p", { role: "status" }, "Searching Hugging Face and reading the model cards...")]);
-  const { results } = await api(`/api/search?${query}`);
-  return [...top,
-    h("p", { class: "muted" }, "Labels describe what each repo says about itself. ModelVault hasn't tested the models."),
-    results.length === 0 ? h("p", {}, "No abliterated models matched. Try fewer words, or set the label to Any.")
-      : h("ul", { class: "models" }, results.map(found))];
+
+  async function load() {
+    const mine = search;
+    more.disabled = true;
+    if (list.children.length === 0) status.textContent = "Searching Hugging Face...";
+    try {
+      const [models, vault] = await Promise.all([mine.more(20), connected ? api("/api/vault").catch(noVault) : null]);
+      if (mine !== search) return;
+      const items = models.map((r) => [r, found(r, vault, sort.value)]);
+      list.append(...items.map(([, node]) => node));
+      more.hidden = mine.finished;
+      const shown = list.children.length;
+      status.className = "muted";
+      status.textContent = shown === 0 ? "No models matched. Try fewer words, or clear the boxes above."
+        : `${count(shown, "model", "models")} shown${mine.finished ? ", and that's all of them" : ""}. ${
+          abliterated.checked ? "Abliterated is what each repo says about itself. ModelVault hasn't tested them." : ""}`;
+      if (vault) addEvidence(items);
+    } catch (e) {
+      if (mine !== search) return;
+      status.className = "bad";
+      status.textContent = e.message;
+      more.hidden = false;
+    }
+    more.textContent = status.className === "bad" ? "Try again" : "Load more";
+    more.disabled = false;
+  }
+
+  function run() {
+    clearTimeout(typing);
+    const options = { words: searchWords(words.value), sort: sort.value, gguf: gguf.checked, abliterated: abliterated.checked };
+    const wanted = new URLSearchParams({ words: words.value.trim(), sort: options.sort });
+    for (const name of ["gguf", "abliterated"]) if (options[name]) wanted.set(name, "1");
+    history.replaceState(null, "", `#/find?${wanted}`);
+    search = new HubSearch(options);
+    list.replaceChildren();
+    more.hidden = true;
+    load();
+  }
+
+  words.addEventListener("input", () => {
+    clearTimeout(typing);
+    typing = setTimeout(() => words.isConnected && run(), 500);
+  });
+  sort.addEventListener("change", run);
+  run();
+  return [h("h1", {}, "Find models"),
+    h("form", { onsubmit: (e) => { e.preventDefault(); run(); } },
+      h("div", { class: "row" }, h("div", { class: "field wide" }, h("label", { for: "words" }, "Search every public model on Hugging Face"), words), order),
+      h("div", { class: "ticks" }, ggufLabel, abliteratedLabel)),
+    vaultProblem, status, list, more];
 }
 
 // ---------------------------------------------------------------- moving between pages
@@ -533,7 +660,7 @@ let latest = 0;
 async function render(moved) {
   const mine = ++latest;
   const [path, query] = location.hash.replace(/^#/, "").split("?");
-  const [tab, page, title] = connected ? PAGES[path] || PAGES["/"] : ["", connectPage, "Connect this PC"];
+  const [tab, page, title] = connected || onFind() ? PAGES[path] || PAGES["/"] : ["vault", connectPage, "Connect this PC"];
   const draw = (nodes) => {
     if (mine === latest) view.replaceChildren(...nodes.filter(Boolean));
   };
@@ -574,7 +701,8 @@ window.addEventListener("hashchange", () => {
 showConnection();
 if (SITE) {
   // Only a browser that has connected before looks for the PC by itself, so a first visit asks nothing.
-  tryConnection().catch(() => false).then(() => render(false));
+  if (onFind()) render(false);
+  tryConnection().catch(() => false).then((yes) => (yes || !onFind()) && render(false));
   setInterval(() => connected && followJob(), 5 * 60_000);     // the program on the PC closes when nobody uses it
 } else {
   followJob().then(() => render(false));

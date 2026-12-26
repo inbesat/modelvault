@@ -172,7 +172,7 @@ class FakeHub:
             reply = mv.httpx.Response(401, request=mv.httpx.Request("GET", "https://huggingface.co"))
             raise mv.RepositoryNotFoundError("not found", response=reply)
         if expand:
-            return SimpleNamespace(used_storage=self.used.get(repo, sum(map(len, r.files.values()))))
+            return SimpleNamespace(tags=r.tags, used_storage=self.used.get(repo, sum(map(len, r.files.values()))))
         if revision and re.fullmatch("[0-9a-f]{40}", revision) and revision != r.commit:
             reply = mv.httpx.Response(404, request=mv.httpx.Request("GET", "https://huggingface.co"))
             raise mv.RevisionNotFoundError("no such version", response=reply)

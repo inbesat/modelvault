@@ -28,10 +28,11 @@ import mv_watch
 HERE = Path(__file__).parent
 SCRIPT = HERE / "modelvault.py"
 FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
-         "/app.js": ("app.js", "text/javascript"), "/icon.svg": ("icon.svg", "image/svg+xml")}
+         "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
+         "/icon.svg": ("icon.svg", "image/svg+xml")}
 BODY_LIMIT = 100_000
 HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://huggingface.co; "
                                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
     "Cross-Origin-Resource-Policy": "same-origin", "Cross-Origin-Opener-Policy": "same-origin",
@@ -196,18 +197,8 @@ def get_inspect(query) -> dict:
                         for i, c in enumerate(choices)]}
 
 
-def get_search(query) -> dict:
-    sort, label, limit = query.get("sort", "downloads"), query.get("label", ""), query.get("limit", "10")
-    need(sort in mv_search.SORTS, "Unknown sort order.")
-    need(label in ("", "documented", "claimed", "unclear"), "Unknown label.")
-    need(limit.isdigit() and 1 <= int(limit) <= 50, "The limit must be from 1 to 50.")
-    words = query.get("words", "")
-    need(len(words) <= 200, "That search is too long.")
-    found = asyncio.run(mv_search.search(words, sort, int(limit)))
-    vault = get_vault(None)
-    saved = {m["repo"]: m["id"] for m in vault["models"] if m["status"] != "incomplete"}
-    return {"results": [{**r, "important": r["repo"] in vault["marks"], "saved": saved.get(r["repo"])}
-                        for r in found if label in ("", r["label"])]}
+def get_evidence(query) -> dict:
+    return asyncio.run(mv_search.evidence(mv.parse_link(query.get("repo", ""))[0]))
 
 
 def get_card(query) -> dict:
@@ -231,7 +222,7 @@ def post_mark(body) -> dict:
 
 
 GETS = {"/api/vault": get_vault, "/api/model": get_model, "/api/inspect": get_inspect,
-        "/api/search": get_search, "/api/card": get_card}
+        "/api/evidence": get_evidence, "/api/card": get_card}
 
 
 # ---------------------------------------------------------------- server

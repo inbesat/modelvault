@@ -137,6 +137,19 @@ async def search(words: str = "", sort: str = "downloads", limit: int = 10) -> l
         return list(await asyncio.gather(*(describe(http, gate, m) for m in candidates)))
 
 
+async def evidence(repo: str) -> dict:
+    """The label for one model and what it rests on."""
+    def ask():
+        try:
+            return mv.HfApi().model_info(repo, expand=["tags"]).tags or []
+        except (HfHubHTTPError, httpx2.HTTPError) as e:
+            raise mv.VaultError(f"Hugging Face didn't answer properly: {type(e).__name__}")
+    tags = await asyncio.to_thread(ask)
+    async with mv.web_client() as http:
+        label, found = label_model(repo, tags, await read_card(http, repo))
+    return {"label": label, "evidence": found}
+
+
 def set_mark(db, repo: str, important: bool) -> None:
     with db:
         if important:
