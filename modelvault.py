@@ -561,17 +561,39 @@ async def connect(cfg: dict):
 
 # ---------------------------------------------------------------- commands
 
+def ask(prompt: str, pattern: str, wanted: str, hidden=False, optional=False) -> str:
+    """Ask until the answer has the right shape. Never prints a hidden answer."""
+    while True:
+        answer = getpass.getpass(prompt) if hidden else input(prompt)
+        # Some terminals add bracketed-paste markers or a raw Ctrl+V to pasted text.
+        answer = re.sub(r"\x1b\[20[01]~|[\x00-\x1f]", "", answer).strip()
+        if re.fullmatch(pattern, answer) or (optional and not answer):
+            if hidden and answer:
+                print("    Got it.")
+            return answer
+        print(f"    That isn't right: {wanted}, but got {len(answer)} characters. Try again.")
+        if hidden:
+            print("    If Ctrl+V does nothing here, right-click to paste. Nothing shows while you paste.")
+
+
+def ask_token() -> str:
+    while True:
+        token = ask("  bot token (hidden): ", r"\d+:[\w\-]{30,}",
+                    "a bot token looks like 123456:ABC...", hidden=True, optional=True)
+        if token or input("  No token entered. Use your own Telegram account instead? [y/N] "
+                          ).strip().lower() in ("y", "yes"):
+            return token
+
+
 async def cmd_setup(_args) -> None:
     HOME.mkdir(parents=True, exist_ok=True)
     print("Step 1. Open https://my.telegram.org > API development tools, and create an app.")
-    try:
-        api_id = int(input("  api_id: ").strip())
-    except ValueError:
-        raise VaultError("The api_id is a number.")
-    api_hash = getpass.getpass("  api_hash (hidden while you paste): ").strip()
+    api_id = int(ask("  api_id: ", r"[0-9]{1,12}", "the api_id is a number"))
+    api_hash = ask("  api_hash (hidden while you paste): ", r"[0-9a-fA-F]{32}",
+                   "the api_hash has 32 letters and numbers", hidden=True)
     print("\nStep 2. In Telegram, message @BotFather, send /newbot, and copy the token.")
     print("  (Or leave this empty to use your own account instead of a bot.)")
-    token = getpass.getpass("  bot token (hidden): ").strip()
+    token = ask_token()
 
     for old in HOME.glob("telegram.session*"):
         old.unlink()
