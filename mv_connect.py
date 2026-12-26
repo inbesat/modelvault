@@ -11,7 +11,6 @@ import http.client
 import json
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -28,7 +27,6 @@ except ImportError:
 
 PORT = 8391                      # web/app.js and web/vercel.json name it too
 IDLE_SECONDS = 15 * 60           # an open page asks more often than this
-SCRIPT = Path(__file__).resolve().parent / "modelvault.py"
 KEY = r"Software\Classes\modelvault"
 ACTIONS = ("archive", "continue", "verify")
 
@@ -96,7 +94,7 @@ def cmd_connect(args) -> None:
     site, before = site_address(args.site), settings()
     save_settings({"site": site, "allowed": before["allowed"] if before["site"] == site else []})
     quiet = Path(sys.executable).with_name("pythonw.exe")      # doesn't open a window
-    command = f'"{quiet if quiet.exists() else sys.executable}" "{SCRIPT}" open "%1"'
+    command = f'"{quiet if quiet.exists() else sys.executable}" "{mv_web.SCRIPT}" open "%1"'
     for path, values in ((KEY, {"": "URL:ModelVault", "URL Protocol": ""}),
                          (rf"{KEY}\shell\open\command", {"": command})):
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as key:
@@ -136,15 +134,6 @@ def helper_running() -> bool:
         c.close()
 
 
-def start_helper() -> subprocess.Popen:
-    # python.exe and not pythonw.exe: this gives it a console nobody sees, which stopping a transfer needs.
-    python = Path(sys.executable).with_name("python.exe")
-    with open(mv.HOME / "connect.log", "w", encoding="utf-8") as log:
-        return subprocess.Popen([str(python if python.exists() else sys.executable), str(SCRIPT), "open"],
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=SCRIPT.parent,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-
-
 def cmd_open(args) -> int:
     if args.url is None:
         return serve()
@@ -166,7 +155,7 @@ def cmd_open(args) -> int:
             return 1
         save_settings({**now, "allowed": [*now["allowed"], code][-10:]})
     if not helper_running():
-        start_helper()
+        mv_web.start_hidden("open")
     return 0
 
 

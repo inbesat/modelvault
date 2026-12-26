@@ -719,18 +719,19 @@ def save_config(cfg: dict) -> None:
                 p.chmod(0o600)
 
 
-async def reuse_login(app: dict):
-    """The client from an earlier login, if it still works and the owner wants it."""
+def account_name(me) -> str:
+    return shown(f"@{me.username}" if me.username else me.first_name)
+
+
+async def earlier_login(app: dict):
+    """(client, account) from an earlier login that still works, or None."""
+    if not SESSION.with_name(SESSION.name + ".session").exists():
+        return None
     client = TelegramClient(str(SESSION), app["api_id"], app["api_hash"])
     try:
         await client.connect()
         if await client.is_user_authorized():
-            me = await client.get_me()
-            name = f"@{me.username}" if me.username else me.first_name
-            kind = "bot" if me.bot else "your own account"
-            if input(f"Already logged in as {shown(name)} ({kind}). Use this login? [Y/n] "
-                     ).strip().lower() in ("", "y", "yes"):
-                return client
+            return client, await client.get_me()
     except sqlite3.OperationalError:
         raise VaultError("ModelVault is already running in another window.")
     except errors.RPCError:
@@ -739,21 +740,33 @@ async def reuse_login(app: dict):
     return None
 
 
+def fresh_client(app: dict):
+    """A client with no login. An earlier login on this computer is dropped."""
+    try:
+        for old in HOME.glob("telegram.session*"):
+            old.unlink()
+    except PermissionError:
+        raise VaultError("ModelVault is already running in another window.")
+    return TelegramClient(str(SESSION), app["api_id"], app["api_hash"])
+
+
 async def log_in():
     """Return (client, app), reusing an earlier login where possible."""
     saved = saved_app()
     app = saved or ask_app()
-    if SESSION.with_name(SESSION.name + ".session").exists():
-        if client := await reuse_login(app):
+    if found := await earlier_login(app):
+        client, me = found
+        kind = "bot" if me.bot else "your own account"
+        if input(f"Already logged in as {account_name(me)} ({kind}). Use this login? [Y/n] "
+                 ).strip().lower() in ("", "y", "yes"):
             return client, app
+        await client.disconnect()
     if saved:
         app = ask_app()
     print("\nStep 2. In Telegram, message @BotFather, send /newbot, and copy the token.")
     print("  (Or leave this empty to use your own account instead of a bot.)")
     token = ask_token()
-    for old in HOME.glob("telegram.session*"):
-        old.unlink()
-    client = TelegramClient(str(SESSION), app["api_id"], app["api_hash"])
+    client = fresh_client(app)
     try:
         if token:
             await client.start(bot_token=token)
@@ -790,6 +803,13 @@ async def existing_channels(client):
             yield chat
 
 
+async def create_channel(client) -> tuple[int, str]:
+    result = await client(functions.channels.CreateChannelRequest(
+        title="ModelVault", about="Private model archive. Keep this channel private.", broadcast=True))
+    chat = result.chats[0]
+    return utils.get_peer_id(chat), chat.title
+
+
 async def find_channel(client, me) -> tuple[int, str]:
     """(id, title) of the private channel to use: an earlier one, a new one, or found by a posted code."""
     print("\nStep 3. Choose the private channel that will hold your models.")
@@ -801,10 +821,7 @@ async def find_channel(client, me) -> tuple[int, str]:
                 return utils.get_peer_id(chat), chat.title
     if not me.bot and input("  Create a NEW private channel called ModelVault? [y/N] "
                             ).strip().lower() in ("y", "yes"):
-        result = await client(functions.channels.CreateChannelRequest(
-            title="ModelVault", about="Private model archive. Keep this channel private.", broadcast=True))
-        chat = result.chats[0]
-        return utils.get_peer_id(chat), chat.title
+        return await create_channel(client)
 
     code = "vault-" + secrets.token_hex(3)
     print("  In Telegram, make a New Channel (not a group) and set it to Private.")
@@ -831,16 +848,24 @@ async def find_channel(client, me) -> tuple[int, str]:
                          "so run setup again to retry this step.")
 
 
-async def cmd_setup(_args) -> None:
+async def use_channel(client, app: dict, channel: int) -> None:
+    try:
+        await client.send_message(channel, CONNECTED)
+    except errors.RPCError as e:
+        raise VaultError(f"Can't post in that channel: {e}")
+    save_config({**app, "channel": channel})
+
+
+def cmd_setup(args):
     HOME.mkdir(parents=True, exist_ok=True)
+    return later("mv_setup", "cmd_setup_page")(args) if args.web else setup_in_terminal()
+
+
+async def setup_in_terminal() -> None:
     client, app = await log_in()
     try:
         channel, title = await find_channel(client, await client.get_me())
-        try:
-            await client.send_message(channel, CONNECTED)
-        except errors.RPCError as e:
-            raise VaultError(f"Can't post in that channel: {e}")
-        save_config({**app, "channel": channel})
+        await use_channel(client, app, channel)
         print(f"\nConnected to '{shown(title)}'. Next, run: python modelvault.py selftest")
         print(f"Keep {HOME} private, because it holds your Telegram login.")
     finally:
@@ -1216,7 +1241,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="modelvault", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("setup").set_defaults(run=cmd_setup)
+    s = sub.add_parser("setup")
+    s.add_argument("--web", action="store_true", help="answer the questions on a page in the browser")
+    s.set_defaults(run=cmd_setup)
     s = sub.add_parser("selftest")
     s.add_argument("--mb", type=int, default=100, help="size of the dummy file (default 100)")
     s.set_defaults(run=cmd_selftest)

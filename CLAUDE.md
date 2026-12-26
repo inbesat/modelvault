@@ -53,7 +53,13 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - `web/search.js` asks Hugging Face for models from the browser. `tests/test_hub_search.py` runs it in Node.
 - `web/app.js` serves both pages; `SITE` in it is true on the website. The website may only store, continue,
   verify and look things up. Keep `ACTIONS` in `mv_connect.py` that short.
-- `tests/demo_web.py` shows the local page on fake data, `tests/demo_site.py` the website.
+- On 27 December 2026 the owner approved a Telegram setup page and a Windows setup file. `mv_setup.py` serves
+  `setup-page/` on 127.0.0.1 only. Never put boxes for login details in `web/`, which is public. The owner may type
+  login details there as well as in the terminal, but still never in the chat.
+- `installer/build.py` makes `dist/ModelVault-Setup.exe`. Publishing it needs the owner's go-ahead. After changing
+  `requirements.txt`, update `installer/packages.txt` too. The Python inside ignores `PYTHON...` variables.
+- `tests/demo_web.py` shows the local page on fake data, `tests/demo_site.py` the website,
+  and with `--new` the Telegram setup page.
 - Set up: `python -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements-dev.txt`
 - Test: `.venv\Scripts\python -m pytest`
 - Tests use the fake Telegram and Hugging Face in `tests/fakes.py`, with

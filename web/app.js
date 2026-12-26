@@ -333,17 +333,35 @@ function linkForm() {
   h("button", { class: "main", type: "submit" }, "Show versions"));
 }
 
+function telegramNote() {
+  const status = h("p", { role: "status" });
+  const button = h("button", { type: "button", class: "main", onclick: async () => {
+    try {
+      await api("/api/setup", {});
+      status.textContent = "A setup page is opening in your browser. Come back here when it says Telegram is connected.";
+      const back = () => {
+        if (document.hidden) return;
+        document.removeEventListener("visibilitychange", back);
+        if (status.isConnected) render(false);
+      };
+      document.addEventListener("visibilitychange", back);
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  } }, "Connect Telegram");
+  return h("div", { class: "note" }, h("p", {}, h("strong", {}, "Telegram isn't connected on this PC yet.")),
+    h("div", { class: "next" }, button, status));
+}
+
 async function vaultPage() {
   const v = await api("/api/vault");
   const saved = new Set(v.models.map((m) => m.repo));
   const wanted = Object.keys(v.marks).filter((repo) => !saved.has(repo));
   return [
     h("h1", {}, "Your vault"),
-    v.connected ? linkForm() : h("div", { class: "note problem" },
-      h("p", {}, "Telegram isn't connected yet. Run this in your terminal, then reload this page:"),
-      h("p", {}, h("code", {}, ".venv\\Scripts\\python modelvault.py setup"))),
+    v.connected ? linkForm() : telegramNote(),
     v.models.length === 0
-      ? h("p", { class: "muted" }, "Nothing is stored yet. Paste a link above to choose what to store.")
+      ? h("p", { class: "muted" }, v.connected ? "Nothing is stored yet. Paste a link above to choose what to store." : "Nothing is stored yet.")
       : h("ul", { class: "models" }, v.models.slice().reverse().map((m) => h("li", {},
         h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)), strip(m), facts(m)))),
     wanted.length > 0 && h("section", {}, h("h2", {}, "Marked important, not archived"),

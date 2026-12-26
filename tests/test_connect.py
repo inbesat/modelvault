@@ -61,7 +61,7 @@ def pc(vault, monkeypatch):
     monkeypatch.setattr(mv_connect, "ask_owner", lambda text: vault.shown.append(text) or vault.answer)
     monkeypatch.setattr(mv_connect, "tell_owner", vault.shown.append)
     monkeypatch.setattr(mv_connect, "helper_running", lambda: False)
-    monkeypatch.setattr(mv_connect, "start_helper", lambda: vault.started.append(1))
+    monkeypatch.setattr(mv_web, "start_hidden", lambda *_argv: vault.started.append(1))
     assert vault.run("connect", SITE) == 0
     return vault
 
@@ -341,13 +341,13 @@ def test_a_hidden_helper_starts_and_can_stop_a_transfer(vault, monkeypatch):
     for name, value in {"MODELVAULT_HOME": vault.home, "FAKE_PAUSE": 0.5, "FAKE_SITE_PORT": port}.items():
         monkeypatch.setenv(name, str(value))
     monkeypatch.setattr(mv_connect, "PORT", port)
-    monkeypatch.setattr(mv_connect, "SCRIPT", Path(__file__).parent / "fake_cli.py")
+    monkeypatch.setattr(mv_web, "SCRIPT", Path(__file__).parent / "fake_cli.py")
     assert not mv_connect.helper_running()
-    process = mv_connect.start_helper()
+    process = mv_web.start_hidden("open")
     try:
         end = time.monotonic() + 30
         while not mv_connect.helper_running():
-            assert time.monotonic() < end, (vault.home / "connect.log").read_text("utf-8")
+            assert time.monotonic() < end, (vault.home / "open.log").read_text("utf-8")
             time.sleep(0.1)
         page = object.__new__(SitePage)
         page.port = port

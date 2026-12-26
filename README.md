@@ -17,6 +17,8 @@ python -m venv .venv
 
 `selftest` sends dummy data up and back and compares it. Run `selftest --mb 2000` once before you archive files over 1.8 GB, because that tests a full-size part.
 
+To answer the questions in the browser instead of the terminal, run `setup --web`. That page is served by ModelVault on your own PC, and what you type goes from there straight to Telegram. It is for your own Telegram account. To use a bot, run plain `setup`.
+
 Below, `python` means `.venv\Scripts\python`.
 
 ## The website and its Connect button
@@ -39,6 +41,24 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 - It works on Windows, not on phones. To undo it, run `connect --remove`.
 
 **A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so use `import` to add models stored from the other one.
+
+## The Windows setup file
+
+`ModelVault-Setup.exe` installs all of this on a 64-bit Windows 10 or 11 PC with no Python, terminal or administrator. It sets up the Connect button for one website and then opens the Telegram setup page. Opening a newer setup file updates ModelVault and keeps the Telegram login and the list of models.
+
+To build it, with the address of your website:
+
+```powershell
+winget install JRSoftware.InnoSetup
+.venv\Scripts\python installer\build.py https://name.vercel.app
+```
+
+The file ends up in `dist`. It isn't signed, so Windows may show "Windows protected your PC". **More info**, then **Run anyway** continues.
+
+- It installs to `%LOCALAPPDATA%\Programs\ModelVault`. The Start menu gets **ModelVault**, which is the local page, and **ModelVault Telegram setup**.
+- It never closes a running ModelVault, because that could cut off a transfer. It asks you to disconnect first.
+- Uninstall it in Windows Settings. The Telegram login and list of models stay in `.modelvault` in your user folder.
+- The setup file contains no API details, and it can be used by anyone who gets it, with their own Telegram account.
 
 ## Everyday use
 

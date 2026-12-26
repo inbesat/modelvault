@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Connect Telegram - ModelVault</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/setup.js" defer></script>
+</head>
+<body class="setup">
+  <header><span class="name">ModelVault</span></header>
+  <main>
+    <noscript><p>This page needs JavaScript. You can also run this in the terminal: python modelvault.py setup</p></noscript>
+    <h1 id="title" tabindex="-1">Connect Telegram</h1>
+    <p id="problem" class="bad" role="alert"></p>
+    <p id="wait" class="muted" role="status">Loading...</p>
+
+    <div data-step="known" hidden>
+      <p>This PC is already logged in to Telegram as <strong data-name></strong>.</p>
+      <div class="next"><button type="button" class="main" data-send="use">Use this login</button>
+        <button type="button" id="other">Log in again</button></div>
+    </div>
+
+    <form data-step="login" data-send="login" hidden>
+      <p id="bot" class="note" hidden>This PC is logged in as the bot <strong data-name></strong>. Logging in here replaces that login.</p>
+      <p>Use the account that can post in your ModelVault channel.</p>
+      <div class="field"><label for="api_id">api_id</label>
+        <input type="text" id="api_id" name="api_id" inputmode="numeric" autocomplete="off"></div>
+      <div class="field"><label for="api_hash">api_hash</label>
+        <input type="password" id="api_hash" name="api_hash" autocomplete="off"></div>
+      <details><summary>Where do I find these two?</summary>
+        <p>If someone set up ModelVault before you, ask them for both. Otherwise open
+          <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer">my.telegram.org</a>,
+          log in, choose <strong>API development tools</strong> and create an app.</p></details>
+      <div class="field"><label for="phone">Phone number of the Telegram account</label>
+        <input type="text" id="phone" name="phone" inputmode="tel" autocomplete="tel" placeholder="+91 and the number" required></div>
+      <div class="next"><button class="main">Send me a code</button>
+        <p>Everything you type here goes straight from this PC to Telegram.</p></div>
+    </form>
+
+    <form data-step="code" data-send="code" hidden>
+      <p>Telegram sent a code to your account. Look for a message from <strong>Telegram</strong> in the app.</p>
+      <div class="field"><label for="code">Code</label>
+        <input type="text" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required></div>
+      <p class="muted">Don't send the code to anyone in a Telegram chat. Telegram cancels it if you do.</p>
+      <div class="next"><button class="main">Log in</button>
+        <button type="button" id="again">Ask for a new code</button></div>
+    </form>
+
+    <form data-step="password" data-send="password" hidden>
+      <p>This account has two-step verification, so Telegram also asks for its password.</p>
+      <div class="field"><label for="password">Telegram password</label>
+        <input type="password" id="password" name="password" autocomplete="off" required></div>
+      <div class="next"><button class="main">Log in</button></div>
+    </form>
+
+    <div data-step="channel" hidden>
+      <p>Logged in as <strong data-name></strong>.</p>
+      <div id="found"><p>Models will be stored in this private channel:</p><ul id="channels" class="choices"></ul></div>
+      <div id="none" class="note" hidden>
+        <p><strong>No ModelVault channel was found in this account.</strong></p>
+        <p>If you already have one, open it in Telegram, post <code>ModelVault is connected.</code> there and look again.
+          It has to be a private channel that this account can post in.</p></div>
+      <div class="next"><button type="button" data-send="look">Look again</button></div>
+      <details><summary>I don't have a channel yet</summary>
+        <p>ModelVault can make a new private channel in this account. Don't do this if you already store models in another one.</p>
+        <button type="button" data-send="create">Make a new private channel</button></details>
+    </div>
+
+    <div data-step="done" hidden>
+      <p>Models from this PC will go to <strong id="chosen"></strong>. You can close this page.</p>
+      <p id="site" hidden>Next, open your website and click <strong>Connect to PC</strong>.</p>
+      <div class="next"><a id="site-link" class="button" hidden>Open the website</a></div>
+    </div>
+  </main>
+  <footer><p>This page runs on this PC only.</p></footer>
+</body>
+</html>

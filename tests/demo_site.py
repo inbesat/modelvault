@@ -4,6 +4,7 @@
 
 Windows doesn't learn the modelvault:// link here, so this stands in for it: each time the page
 asks for the link, /demo/open does what clicking it would do, and answers yes to ModelVault's question.
+Add --new to start without Telegram and try the setup page. tests/fake_login.py has the right answers.
 """
 import json
 import os
@@ -21,6 +22,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 import modelvault as mv
 import mv_connect
+import mv_web
 
 PORT = int(os.environ.get("PORT", 8380))
 SITE = f"http://site.localhost:{PORT}"      # browsers send any .localhost name to this computer
@@ -60,9 +62,10 @@ class Site(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    mv.CONFIG.write_text(json.dumps({"api_id": 1, "api_hash": "fake", "channel": -1001}), "utf-8")
+    if "--new" not in sys.argv:
+        mv.CONFIG.write_text(json.dumps({"api_id": 1, "api_hash": "fake", "channel": -1001}), "utf-8")
     mv_connect.save_settings({"site": SITE, "allowed": []})
-    mv_connect.SCRIPT = HERE / "fake_cli.py"
+    mv_web.SCRIPT = HERE / "fake_cli.py"
     mv_connect.ask_owner = lambda text: print(f"[ModelVault would ask]\n{text}\n[answered yes]", flush=True) or True
     print(f"Open {SITE}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), Site).serve_forever()

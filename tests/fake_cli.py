@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
 
 import modelvault as mv
+from fake_login import FakeLogin
 from fakes import FakeHub, FakeTelegram, yield_to_loop
 
 STORE = mv.HOME / "fake-channel.bin"
@@ -73,6 +74,7 @@ def install() -> None:
         return Client(tg)
     real_sleep, real_client = asyncio.sleep, mv.httpx.AsyncClient
     mv.PART_SIZE = 3 * mv.BLOCK
+    mv.TelegramClient = FakeLogin
     mv.connect, mv.HfApi, mv.get_token = connect, lambda: hub, lambda: None
     mv.httpx.AsyncClient = lambda **kw: real_client(transport=mv.httpx.MockTransport(hub.handle), **kw)
     asyncio.sleep = lambda _s: yield_to_loop(0)
@@ -84,6 +86,6 @@ if __name__ == "__main__":
         import mv_connect
         import mv_web
         mv_connect.PORT = int(os.environ["FAKE_SITE_PORT"])
-        mv_connect.SCRIPT = mv_web.SCRIPT = Path(__file__)
+        mv_web.SCRIPT = Path(__file__)
     mv.stop_on_break()
     sys.exit(mv.main())

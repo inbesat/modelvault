@@ -21,3 +21,7 @@ __pycache__/
 .coverage
 htmlcov/
 .serena/
+
+# The Windows setup file and what it is made from
+build/
+dist/

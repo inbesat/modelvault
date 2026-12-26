@@ -25,12 +25,14 @@ import modelvault as mv
 import mv_search
 import mv_watch
 
-HERE = Path(__file__).parent
+HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "modelvault.py"
 FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
 BODY_LIMIT = 100_000
+# As options, because the Python that comes with the Windows setup file ignores PYTHON... variables.
+PYTHON_OPTIONS = ["-u", "-X", "utf8"]
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://huggingface.co; "
                                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -56,9 +58,9 @@ class Job:
         self.log = collections.deque(maxlen=200)
         flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
         self.process = subprocess.Popen(
-            [sys.executable, str(SCRIPT), *argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            [sys.executable, *PYTHON_OPTIONS, str(SCRIPT), *argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", **flags,
-            env={**os.environ, mv.PROGRESS_ENV: "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"})
+            env={**os.environ, mv.PROGRESS_ENV: "1"})
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
 
@@ -91,6 +93,16 @@ class Job:
     def view(self) -> dict:
         return {"title": self.title, "state": self.state, "progress": self.progress,
                 "message": self.message, "log": list(self.log)}
+
+
+def start_hidden(*argv: str) -> subprocess.Popen:
+    """Run a command on its own, without a window."""
+    # python.exe and not pythonw.exe: this gives it a console nobody sees, which stopping a transfer needs.
+    python = Path(sys.executable).with_name("python.exe")
+    with open(mv.HOME / f"{argv[0]}.log", "w", encoding="utf-8") as log:
+        return subprocess.Popen([str(python if python.exists() else sys.executable), *PYTHON_OPTIONS, str(SCRIPT), *argv],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=SCRIPT.parent,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 class Jobs:
@@ -160,10 +172,17 @@ def job_command(db, body: dict) -> tuple[str, list[str]]:
 
 # ---------------------------------------------------------------- answers for the page
 
+def telegram_ready() -> bool:
+    try:
+        return bool(mv.load_config())
+    except mv.VaultError:
+        return False
+
+
 def get_vault(_query) -> dict:
     db = mv.open_db()
     try:
-        return {"connected": mv.CONFIG.exists(), "models": mv.summaries(db), "marks": mv_search.marked(db)}
+        return {"connected": telegram_ready(), "models": mv.summaries(db), "marks": mv_search.marked(db)}
     finally:
         db.close()
 
@@ -247,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version, sys_version = "ModelVault", ""
     timeout = 60
     files, gets = FILES, GETS
+    expired = "This page is from an earlier session. Open the link from the terminal again."
 
     def extra_headers(self) -> dict:
         return {}
@@ -278,7 +298,7 @@ class Handler(BaseHTTPRequestHandler):
     def check_token(self) -> None:
         given = self.headers.get("X-ModelVault-Token", "")
         if not secrets.compare_digest(given.encode("utf-8", "replace"), self.server.token.encode()):
-            raise Refused(401, "This page is from an earlier session. Open the link from the terminal again.")
+            raise Refused(401, self.expired)
 
     def body(self) -> dict:
         if self.headers.get_content_type() != "application/json":
@@ -347,6 +367,9 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         if self.path == "/api/mark":
             return post_mark(body)
+        if self.path == "/api/setup":
+            start_hidden("setup", "--web")
+            return {}
         raise Refused(404, "Nothing here.")
 
 
