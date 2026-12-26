@@ -12,6 +12,9 @@ this computer's disk unless you run `restore`.
     python modelvault.py list                  what is in the vault
     python modelvault.py verify <number>       read it all back and check hashes
     python modelvault.py restore <number> <folder>
+    python modelvault.py check [number]        are the originals still on Hugging Face?
+    python modelvault.py history <number>      everything that happened to a model
+    python modelvault.py repair <number>       upload only the bad parts again
     python modelvault.py import <manifest.json>   rebuild a lost catalogue entry
 """
 from __future__ import annotations
@@ -21,6 +24,7 @@ import asyncio
 import fnmatch
 import getpass
 import hashlib
+import importlib
 import io
 import json
 import math
@@ -109,9 +113,10 @@ class Progress:
             self.peak = max(self.peak, self.proc.memory_info().rss)
         speed = (self.done - self.base) / max(t - self.start, 0.01)
         left = (self.total - self.done) / max(speed, 1)
-        print(f"\r  {self.label} {100 * self.done / self.total:5.1f}%  {human(self.done)}"
-              f" of {human(self.total)}  {human(speed)}/s  {int(left // 60)}m{int(left % 60):02d}s left   ",
-              end="", flush=True)
+        line = (f"  {self.label} {100 * self.done / self.total:5.1f}%  {human(self.done)}"
+                f" of {human(self.total)}  {human(speed)}/s  {int(left // 60)}m{int(left % 60):02d}s left")
+        width = shutil.get_terminal_size().columns - 1     # a wrapped line can't be overwritten
+        print("\r" + line[:width].ljust(min(width, len(line) + 3)), end="", flush=True)
 
     def finish(self) -> None:
         print()
@@ -166,6 +171,9 @@ CREATE TABLE IF NOT EXISTS parts(
   file_id INTEGER NOT NULL REFERENCES files(id), idx INTEGER NOT NULL,
   offset INTEGER NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
   message_id INTEGER NOT NULL, PRIMARY KEY(file_id, idx));
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY, model_id INTEGER NOT NULL REFERENCES models(id),
+  at TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
 """
 
 
@@ -176,6 +184,17 @@ def open_db() -> sqlite3.Connection:
     db.execute("PRAGMA foreign_keys = ON")
     db.executescript(SCHEMA)
     return db
+
+
+def log_event(db, model_id: int, kind: str, detail: str = "") -> None:
+    with db:
+        db.execute("INSERT INTO events(model_id, at, kind, detail) VALUES(?,?,?,?)",
+                   (model_id, now(), kind, detail))
+
+
+def last_check(db, model_id: int):
+    return db.execute("SELECT * FROM events WHERE model_id=? AND kind IN ('live','changed','gone') "
+                      "ORDER BY id DESC", (model_id,)).fetchone()
 
 
 def model_files(db, model_id):
@@ -443,40 +462,45 @@ async def upload_part(client, channel, read, offset, size, name, caption, progre
     return msg.id, sha.hexdigest()
 
 
+async def send_part(client, channel, read, f, idx, label, progress, whole):
+    """Upload one part, trying again after short problems. Returns (message id, sha256, whole)."""
+    plan = split_parts(f["size"], f["part_size"])
+    offset, size = plan[idx]
+    base = PurePosixPath(f["path"]).name
+    name = base if len(plan) == 1 else f"{base}.part{idx + 1:03d}"
+    caption = f"{label}\n{f['path']}\npart {idx + 1} of {len(plan)}"[:1000]
+    for attempt in range(1, TRIES + 1):
+        trial, before = whole.copy(), progress.done
+        try:
+            msg_id, sha = await upload_part(client, channel, read, offset, size,
+                                            name, caption, progress, trial)
+            return msg_id, sha, trial
+        except errors.FloodWaitError as e:
+            raise VaultError(f"Telegram asked for a {e.seconds // 60 + 1} minute break. "
+                             "Run the same command after that and it will continue.")
+        except (OSError, asyncio.TimeoutError, errors.ServerError) as e:
+            progress.done = before
+            if attempt == TRIES:
+                raise VaultError(f"Upload kept failing: {e}. Run the same command to continue.")
+            await asyncio.sleep(min(2 ** attempt, 30))
+
+
 async def upload_file(client, channel, read, f, label, progress, saved, save) -> bool:
     """Upload whatever parts of a file are missing.
 
     `saved` holds finished part numbers and `save` records a new one. Returns
     True if the whole file passed through and its hash matched the original.
     """
-    plan = split_parts(f["size"], f["part_size"])
     whole, fresh = FileHash(f["size"]), not saved
-    base = PurePosixPath(f["path"]).name
-    for idx, (offset, size) in enumerate(plan):
+    for idx, (offset, size) in enumerate(split_parts(f["size"], f["part_size"])):
         if idx in saved:
             continue
-        name = base if len(plan) == 1 else f"{base}.part{idx + 1:03d}"
-        caption = f"{label}\n{f['path']}\npart {idx + 1} of {len(plan)}"[:1000]
-        for attempt in range(1, TRIES + 1):
-            trial, before = whole.copy(), progress.done
-            try:
-                msg_id, sha = await upload_part(client, channel, read, offset, size,
-                                                name, caption, progress, trial)
-                break
-            except errors.FloodWaitError as e:
-                raise VaultError(f"Telegram asked for a {e.seconds // 60 + 1} minute break. "
-                                 "Run the same command after that and it will continue.")
-            except (OSError, asyncio.TimeoutError, errors.ServerError) as e:
-                progress.done = before
-                if attempt == TRIES:
-                    raise VaultError(f"Upload kept failing: {e}. Run the same command to continue.")
-                await asyncio.sleep(min(2 ** attempt, 30))
-        whole = trial
+        msg_id, sha, whole = await send_part(client, channel, read, f, idx, label, progress, whole)
         save(idx, offset, size, sha, msg_id)
     if not fresh:
         return False
     if not whole.matches(f):
-        raise VaultError(f"{f['path']} doesn't match Hugging Face's checksum, so it wasn't kept.")
+        raise VaultError(f"{shown(f['path'])} doesn't match Hugging Face's checksum, so it wasn't kept.")
     return True
 
 
@@ -774,6 +798,33 @@ def make_manifest(db, m) -> dict:
                       for f in model_files(db, m["id"])]}
 
 
+def web_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60, connect=30))
+
+
+def model_label(m) -> str:
+    return f"{m['repo']} @ {m['commit_id'][:12]}"
+
+
+def manifest_name(m) -> str:
+    return re.sub(r"[^\w.\-]+", "_", m["repo"]) + f"-{m['commit_id'][:8]}.modelvault.json"
+
+
+async def post_manifest(client, db, m) -> None:
+    """Save the manifest here and in the channel, and mark the model as stored."""
+    manifest = json.dumps(make_manifest(db, m), indent=1).encode()
+    (HOME / "manifests").mkdir(exist_ok=True)
+    (HOME / "manifests" / manifest_name(m)).write_bytes(manifest)
+    doc = io.BytesIO(manifest)
+    doc.name = manifest_name(m)
+    msg = await client.send_file(m["channel"], doc, force_document=True, parse_mode=None, silent=True,
+                                 caption=f"MANIFEST {model_label(m)}\n"
+                                         "Keep this message. It can rebuild the catalogue.")
+    with db:
+        db.execute("UPDATE models SET status='stored', verified_at=NULL, manifest_message=? WHERE id=?",
+                   (msg.id, m["id"]))
+
+
 async def cmd_archive(args) -> None:
     cfg = load_config()
     repo, revision, only = parse_link(args.link)
@@ -822,7 +873,7 @@ async def cmd_archive(args) -> None:
     already = progress.done
     progress.base = already
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60, connect=30)) as http:
+        async with web_client() as http:
             for f in todo:
                 def save(idx, offset, size, sha, msg_id, fid=f["id"]):
                     with db:
@@ -831,7 +882,7 @@ async def cmd_archive(args) -> None:
                 try:
                     await upload_file(client, cfg["channel"],
                                       hf_source(http, m["repo"], m["commit_id"], f["path"]), f,
-                                      f"{m['repo']} @ {m['commit_id'][:12]}", progress,
+                                      model_label(m), progress,
                                       {p["idx"] for p in file_parts(db, f["id"])}, save)
                 except VaultError as e:
                     if "checksum" in str(e):
@@ -842,17 +893,8 @@ async def cmd_archive(args) -> None:
         parts = [p for f in files for p in file_parts(db, f["id"])]
         await get_part_messages(client, cfg["channel"], parts)
 
-        manifest = json.dumps(make_manifest(db, m), indent=1).encode()
-        name = re.sub(r"[^\w.\-]+", "_", m["repo"]) + f"-{m['commit_id'][:8]}.modelvault.json"
-        (HOME / "manifests").mkdir(exist_ok=True)
-        (HOME / "manifests" / name).write_bytes(manifest)
-        doc = io.BytesIO(manifest)
-        doc.name = name
-        msg = await client.send_file(cfg["channel"], doc, force_document=True, parse_mode=None, silent=True,
-                                     caption=f"MANIFEST {m['repo']} @ {m['commit_id'][:12]}\n"
-                                             "Keep this message. It can rebuild the catalogue.")
-        with db:
-            db.execute("UPDATE models SET status='stored', manifest_message=? WHERE id=?", (msg.id, m["id"]))
+        await post_manifest(client, db, m)
+        log_event(db, m["id"], "archived")
         print(f"\nStored as number {m['id']}: {human(progress.total - already)} sent in this run, "
               "and every part is in the channel at the right size.")
         print(f"For a full check (downloads it all again): python modelvault.py verify {m['id']}")
@@ -869,6 +911,10 @@ def cmd_list(_args) -> None:
         print("The vault is empty.")
     for r in rows:
         print(f"{r['id']:>4}  {r['status']:<10}  {human(r['size']):>9}  {r['repo']} @ {r['commit_id'][:8]}")
+        seen = last_check(db, r["id"])
+        if seen and seen["kind"] != "live":
+            word = "gone or private" if seen["kind"] == "gone" else "changed"
+            print(f"{'':>29}original {word} on {seen['at'][:10]}")
         for f in model_files(db, r["id"]):
             if f["size"] > SMALL_LIMIT:
                 print(f"{'':>29}{shown(f['path'])}")
@@ -894,12 +940,15 @@ async def cmd_verify(args) -> None:
     except DamagedError:
         with db:
             db.execute("UPDATE models SET status='damaged' WHERE id=?", (m["id"],))
+        log_event(db, m["id"], "damaged", "found while verifying")
+        print(f"\nTo upload only the bad parts again: python modelvault.py repair {m['id']}", file=sys.stderr)
         raise
     finally:
         await client.disconnect()
     progress.finish()
     with db:
         db.execute("UPDATE models SET status='verified', verified_at=? WHERE id=?", (now(), m["id"]))
+    log_event(db, m["id"], "verified")
     print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
 
 
@@ -995,6 +1044,7 @@ def cmd_import(args) -> None:
                 db.executemany("INSERT INTO parts VALUES(?,?,?,?,?,?)",
                                [(fid, p["idx"], p["offset"], p["size"], p["sha256"], p["message_id"])
                                 for p in f["parts"]])
+        log_event(db, cur.lastrowid, "imported", "from its manifest")
     except sqlite3.IntegrityError:
         raise VaultError("That model is already in the catalogue.")
     except (OSError, ValueError, KeyError, TypeError, AssertionError):
@@ -1003,6 +1053,11 @@ def cmd_import(args) -> None:
 
 
 # ---------------------------------------------------------------- start
+
+def later(module: str, name: str):
+    """A command kept in its own file, loaded only when it is used."""
+    return lambda args: getattr(importlib.import_module(module), name)(args)
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="modelvault", description=__doc__,
@@ -1027,13 +1082,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("folder")
     s.add_argument("--replace", action="store_true", help="replace files that differ, without asking")
     s.set_defaults(run=cmd_restore)
+    s = sub.add_parser("check")
+    s.add_argument("model", nargs="?", help="one model, or leave out for all")
+    s.set_defaults(run=later("mv_watch", "cmd_check"))
+    s = sub.add_parser("history")
+    s.add_argument("model")
+    s.set_defaults(run=later("mv_watch", "cmd_history"))
+    s = sub.add_parser("repair")
+    s.add_argument("model")
+    s.add_argument("--yes", action="store_true", help="upload without asking")
+    s.set_defaults(run=later("mv_watch", "cmd_repair"))
     s = sub.add_parser("import")
     s.add_argument("manifest")
     s.set_defaults(run=cmd_import)
     return p
 
 
-COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import"}
+COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
+            "check", "history", "repair"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1065,4 +1131,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # The mv_* files import this one by name, so run that same copy and not a second one.
+    sys.exit(importlib.import_module("modelvault").main())

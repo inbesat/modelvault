@@ -37,7 +37,10 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 ## Working on it
 
 - Build phases in order. Each phase: tests, code, full test run, the PDF's "Done when"
-  line, commit. Do not start Phase 1 until the owner's real Telegram test has passed.
+  line, commit.
+- On 26 December 2026 the owner chose to build Phases 1 to 5 before the 2 GB self-test.
+  Passed for real (personal account): setup, a 100 MB self-test, and archive, verify and
+  restore of an 88.8 MB model. Not yet run: `selftest --mb 2000`.
 - Improve `modelvault.py`; do not rewrite it. New features go in small modules beside it.
 - Set up: `python -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements-dev.txt`
 - Test: `.venv\Scripts\python -m pytest`

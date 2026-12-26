@@ -120,6 +120,7 @@ class FakeHub:
         self.cuts = []            # bytes to send before each response breaks
         self.requests = []
         self.offline = False
+        self.fail = {}            # repo -> error to raise when asked about it
         self.ignore_ranges = False
 
     def add(self, repo, files, commit="c" * 40, licence="apache-2.0", gated=False):
@@ -128,6 +129,8 @@ class FakeHub:
     def model_info(self, repo, revision=None, files_metadata=False):
         if self.offline:
             raise httpx2.ConnectError("no internet")   # what huggingface_hub 2.8 really raises
+        if repo in self.fail:
+            raise self.fail[repo]
         r = self.repos.get(repo)
         if not r:
             reply = mv.httpx.Response(401, request=mv.httpx.Request("GET", "https://huggingface.co"))
