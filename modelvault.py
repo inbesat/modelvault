@@ -4,7 +4,7 @@
 The model is streamed through memory in small blocks. It is never written to
 this computer's disk unless you run `restore`.
 
-    pip install telethon huggingface_hub httpx psutil
+    pip install -r requirements.txt
 
     python modelvault.py setup                 connect Telegram (once)
     python modelvault.py selftest              prove the pipeline with dummy data
@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
 
-import httpx
+import httpx2 as httpx           # the client huggingface_hub uses, so its errors are caught too
 from huggingface_hub import HfApi, get_token, hf_hub_url
 from huggingface_hub.errors import (
     GatedRepoError, HfHubHTTPError, RepositoryNotFoundError, RevisionNotFoundError,
@@ -59,6 +59,10 @@ class VaultError(Exception):
     """A problem worth explaining to the user without a traceback."""
 
 
+class DamagedError(VaultError):
+    """What Telegram returned is not what was stored there."""
+
+
 # ---------------------------------------------------------------- small helpers
 
 def human(n: float) -> str:
@@ -71,6 +75,11 @@ def human(n: float) -> str:
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def shown(text) -> str:
+    """Text from a repo, made safe to print: no terminal control characters."""
+    return "".join(c if c.isprintable() else "?" for c in str(text))
 
 
 def split_parts(size: int, part_size: int) -> list[tuple[int, int]]:
@@ -128,6 +137,17 @@ class FileHash:
         if f["sha256"]:
             return self.sha.hexdigest() == f["sha256"]
         return self.git.hexdigest() == f["git_sha1"]
+
+
+def disk_matches(path: Path, f) -> bool:
+    """Whether a file on disk is exactly the archived one."""
+    if not path.is_file() or path.stat().st_size != f["size"]:
+        return False
+    whole = FileHash(f["size"])
+    with open(path, "rb") as src:
+        while data := src.read(BLOCK):
+            whole.update(data)
+    return whole.matches(f)
 
 
 # ---------------------------------------------------------------- catalogue
@@ -348,7 +368,7 @@ def choose_files(info: dict, only: str | None, pattern: str | None, take_all: bo
     if len(choices) > 1 and not yes:
         print("\nThis model comes in several versions:")
         for i, c in enumerate(choices):
-            print(f"  {i + 1:>3}. {human(c['size']):>9}  {c['name']}{'   <- suggested' if i in default else ''}")
+            print(f"  {i + 1:>3}. {human(c['size']):>9}  {shown(c['name'])}{'   <- suggested' if i in default else ''}")
         while True:
             answer = input("Which ones? Numbers like 2,5 or Enter for the suggested: ").strip()
             if not answer:
@@ -471,20 +491,53 @@ async def get_part_messages(client, channel, parts):
     for p in parts:
         m = found.get(p["message_id"])
         if not m or m.document.size != p["size"]:
-            raise VaultError(f"Telegram message {p['message_id']} is missing or damaged.")
+            raise DamagedError(f"Telegram message {p['message_id']} is missing or damaged.")
     return found
 
 
-async def read_part(client, message, part, progress):
-    """Stream one part back, failing if it isn't exactly what was uploaded."""
-    sha = hashlib.sha256()
-    async for data in client.iter_download(message, request_size=BLOCK):
+async def read_part(client, message, part, progress, start=0, sha=None):
+    """Stream one part back, failing if it isn't exactly what was uploaded.
+
+    To continue a part, pass a block-aligned `start` and the hash of what came before it.
+    """
+    sha = sha or hashlib.sha256()
+    # Telethon ignores `offset` when it works out where to stop, so it needs an exact limit.
+    limit = math.ceil((part["size"] - start) / BLOCK)
+    async for data in client.iter_download(message, offset=start, limit=limit, request_size=BLOCK):
         data = bytes(data)
         sha.update(data)
         progress.add(len(data))
         yield data
     if sha.hexdigest() != part["sha256"]:
-        raise VaultError(f"Telegram message {part['message_id']} doesn't match its checksum.")
+        raise DamagedError(f"Telegram message {part['message_id']} doesn't match its checksum.")
+
+
+async def restore_part(client, message, part, out, whole, progress) -> FileHash:
+    """Write one part into `out`, keeping any good bytes an earlier run left there."""
+    have = max(0, min(out.seek(0, os.SEEK_END) - part["offset"], part["size"]))
+    keep = have if have == part["size"] else have - have % BLOCK
+    while True:
+        trial, sha, before = whole.copy(), hashlib.sha256(), progress.done
+        out.seek(part["offset"])
+        left = keep
+        while left and (data := out.read(min(BLOCK, left))):
+            sha.update(data)
+            trial.update(data)
+            progress.add(len(data))
+            left -= len(data)
+        if keep == part["size"] and sha.hexdigest() == part["sha256"]:
+            return trial
+        try:
+            out.seek(part["offset"] + keep)
+            out.truncate()
+            async for data in read_part(client, message, part, progress, keep, sha):
+                out.write(data)
+                trial.update(data)
+            return trial
+        except DamagedError:
+            if not keep:
+                raise
+            keep, progress.done = 0, before     # the leftovers were bad, so start this part over
 
 
 def load_config() -> dict:
@@ -647,10 +700,11 @@ async def cmd_archive(args) -> None:
         print(f"Continuing the unfinished archive of {repo}.")
     else:
         info = await asyncio.to_thread(inspect_repo, repo, revision)
-        print(f"\n{info['repo']}\n  version  {info['commit'][:12]}\n  licence  {info['license'] or 'not stated'}")
+        print(f"\n{info['repo']}\n  version  {info['commit'][:12]}\n  licence  {shown(info['license'] or 'not stated')}")
         if info["gated"]:
             print("  gated    yes, so you must have accepted its terms")
         chosen = choose_files(info, only, args.files, args.all, args.yes)
+        safe_targets(HOME, chosen)     # refuse now rather than fail at restore time
         total = sum(f["size"] for f in chosen)
         seconds = total * 8 / 20e6
         print(f"\n{len(chosen)} files, {human(total)}. That uses about {human(total * 2)} of internet data, "
@@ -717,6 +771,7 @@ async def cmd_archive(args) -> None:
               "and every part is in the channel at the right size.")
         print(f"For a full check (downloads it all again): python modelvault.py verify {m['id']}")
     finally:
+        db.close()
         await client.disconnect()
 
 
@@ -730,7 +785,7 @@ def cmd_list(_args) -> None:
         print(f"{r['id']:>4}  {r['status']:<10}  {human(r['size']):>9}  {r['repo']} @ {r['commit_id'][:8]}")
         for f in model_files(db, r["id"]):
             if f["size"] > SMALL_LIMIT:
-                print(f"{'':>29}{f['path']}")
+                print(f"{'':>29}{shown(f['path'])}")
 
 
 async def cmd_verify(args) -> None:
@@ -749,8 +804,8 @@ async def cmd_verify(args) -> None:
                 async for data in read_part(client, messages[p["message_id"]], p, progress):
                     whole.update(data)
             if not whole.matches(f):
-                raise VaultError(f"{f['path']} doesn't match the original.")
-    except VaultError:
+                raise DamagedError(f"{shown(f['path'])} doesn't match the original.")
+    except DamagedError:
         with db:
             db.execute("UPDATE models SET status='damaged' WHERE id=?", (m["id"],))
         raise
@@ -762,15 +817,32 @@ async def cmd_verify(args) -> None:
     print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
 
 
+DEVICE_NAME = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", re.IGNORECASE)
+
+
 def safe_target(folder: Path, name: str) -> Path:
     """Refuse file names that would land outside the chosen folder."""
     pieces = PurePosixPath(name).parts
     if not pieces or any(p in ("..", "/") or re.search(r'[\\:*?"<>|\x00-\x1f]', p) for p in pieces):
         raise VaultError(f"Unsafe file name in archive: {name!r}")
+    if os.name == "nt" and any(DEVICE_NAME.fullmatch(p) or p[-1] in ". " for p in pieces):
+        raise VaultError(f"Windows can't store a file with this name: {name!r}")
     target = folder.joinpath(*pieces)
     if not target.resolve().is_relative_to(folder.resolve()):
         raise VaultError(f"Unsafe file name in archive: {name!r}")
     return target
+
+
+def safe_targets(folder: Path, files) -> list[tuple]:
+    """(file, path) pairs, refusing names Windows would treat as the same file."""
+    pairs, seen = [], {}
+    for f in files:
+        target = safe_target(folder, f["path"])
+        other = seen.setdefault(f["path"].casefold(), f["path"])
+        if other != f["path"]:
+            raise VaultError(f"Two files have the same name on Windows: {other!r} and {f['path']!r}")
+        pairs.append((f, target))
+    return pairs
 
 
 async def cmd_restore(args) -> None:
@@ -780,35 +852,45 @@ async def cmd_restore(args) -> None:
     if not all(file_complete(db, f) for f in files):
         raise VaultError("This archive isn't finished, so it can't be restored in full.")
     folder = Path(args.folder).expanduser() / re.sub(r"[^\w.\-]+", "_", m["repo"])
-    targets = [(f, safe_target(folder, f["path"])) for f in files]
+    targets = safe_targets(folder, files)
+    if any(t.exists() for _, t in targets):
+        print("Checking the files that are already there...")
+    todo = [(f, t) for f, t in targets if not disk_matches(t, f)]
+    different = [t for _, t in todo if t.exists()]
+    if different and not args.replace:
+        print("These files already exist but are not the archived version:")
+        for t in different:
+            print(f"  {shown(t)}")
+        if input("Replace them? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise VaultError("Nothing was changed. You can restore to another folder instead.")
     folder.mkdir(parents=True, exist_ok=True)
-    todo = [(f, t) for f, t in targets if not (t.exists() and t.stat().st_size == f["size"])]
+    partials = {t: t.with_name(t.name + ".modelvault-partial") for _, t in todo}
     need = sum(f["size"] for f, _ in todo)
-    if need > shutil.disk_usage(folder).free:
-        raise VaultError(f"This needs {human(need)}, and that drive doesn't have enough space.")
+    started = sum(p.stat().st_size for p in partials.values() if p.exists())
+    if need - started > shutil.disk_usage(folder).free:
+        raise VaultError(f"This needs {human(need - started)}, and that drive doesn't have enough space.")
     if len(todo) < len(files):
-        print(f"{len(files) - len(todo)} files of the right size are already there, so they're skipped.")
+        print(f"{len(files) - len(todo)} files are already there and correct, so they're skipped.")
     progress = Progress(need, "Restoring")
     client = await connect(cfg)
     try:
         for f, target in todo:
             target.parent.mkdir(parents=True, exist_ok=True)
-            partial = target.with_name(target.name + ".partial")
-            parts, whole = file_parts(db, f["id"]), FileHash(f["size"])
+            partial, whole = partials[target], FileHash(f["size"])
+            parts = file_parts(db, f["id"])
             messages = await get_part_messages(client, m["channel"], parts)
-            with open(partial, "wb") as out:
+            with open(partial, "r+b" if partial.exists() else "w+b") as out:
                 for p in parts:
-                    async for data in read_part(client, messages[p["message_id"]], p, progress):
-                        out.write(data)
-                        whole.update(data)
+                    whole = await restore_part(client, messages[p["message_id"]], p, out, whole, progress)
+                out.truncate(f["size"])
             if not whole.matches(f):
                 partial.unlink()
-                raise VaultError(f"{f['path']} doesn't match the original, so it was removed.")
+                raise DamagedError(f"{shown(f['path'])} doesn't match the original, so it was removed.")
             os.replace(partial, target)
     finally:
         await client.disconnect()
     progress.finish()
-    print(f"Restored to {folder}. Every restored file matches the original.")
+    print(f"Restored to {folder}. Every file matches the original.")
 
 
 def cmd_import(args) -> None:
@@ -857,6 +939,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("restore")
     s.add_argument("model")
     s.add_argument("folder")
+    s.add_argument("--replace", action="store_true", help="replace files that differ, without asking")
     s.set_defaults(run=cmd_restore)
     s = sub.add_parser("import")
     s.add_argument("manifest")
@@ -869,6 +952,9 @@ COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):     # Windows consoles can't print every file name
+            stream.reconfigure(errors="replace")
     try:
         if not argv:
             argv = ["archive", input("Paste a Hugging Face model link: ")] if CONFIG.exists() else ["setup"]
@@ -885,6 +971,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nTelegram refused that: {e}", file=sys.stderr)
     except (ConnectionError, httpx.HTTPError) as e:
         print(f"\nConnection problem: {e}. Run the same command to continue.", file=sys.stderr)
+    except OSError as e:
+        print(f"\nCouldn't read or write a file: {e}", file=sys.stderr)
     except (KeyboardInterrupt, EOFError):
         print("\nStopped. Finished parts are kept, so the same command continues from there.", file=sys.stderr)
     return 1
