@@ -192,3 +192,140 @@ def test_local_core_has_no_supabase_or_postgrest_dependency():
         text = module.read_text(encoding="utf-8").lower()
         assert "supabase" not in text, module.name
         assert "postgrest" not in text, module.name
+
+
+def valid_verification_payload():
+    return {
+        "client_run_id": "11111111-1111-4111-8111-111111111111",
+        "archive_id": FIXTURE_DOC["archive_id"],
+        "source_kind": "telegram",
+        "result": "failed",
+        "checked_files": 1,
+        "checked_parts": 2,
+        "checked_bytes": 4,
+        "tool_version": mc.TOOL_VERSION,
+        "failure_summary": "part hash mismatch",
+        "started_at": FIXTURE_DOC["created_at"],
+        "finished_at": FIXTURE_DOC["created_at"],
+    }
+
+
+def valid_repair_payload():
+    return {
+        "client_repair_id": "22222222-2222-4222-8222-222222222222",
+        "archive_id": FIXTURE_DOC["archive_id"],
+        "parts_replaced": 2,
+        "tool_version": mc.TOOL_VERSION,
+        "recorded_at": FIXTURE_DOC["created_at"],
+    }
+
+
+def test_static_verification_and_repair_payloads_validate():
+    verification = valid_verification_payload()
+    assert mc.validate_verification_record_payload(verification) == verification
+    passed = {**verification, "result": "passed", "failure_summary": None}
+    assert mc.validate_verification_record_payload(passed) == passed
+    unfinished = {**verification, "finished_at": None}
+    assert mc.validate_verification_record_payload(unfinished) == unfinished
+    repair = valid_repair_payload()
+    assert mc.validate_repair_record_payload(repair) == repair
+
+
+def invalid_verification_payloads():
+    cases = []
+
+    def add(name, change):
+        payload = valid_verification_payload()
+        change(payload)
+        cases.append(pytest.param(payload, id=name))
+
+    add("extra-key", lambda p: p.update(channel=-1001))
+    add("missing-key", lambda p: p.pop("finished_at"))
+    add("bad-run-id", lambda p: p.update(client_run_id="not-a-uuid"))
+    add("bad-archive-id", lambda p: p.update(archive_id="00000000-0000-4000-8000-00000000000A"))
+    add("bad-source-kind", lambda p: p.update(source_kind="drive"))
+    add("bad-result", lambda p: p.update(result="unknown"))
+    add("negative-files", lambda p: p.update(checked_files=-1))
+    add("bool-parts", lambda p: p.update(checked_parts=True))
+    add("bad-bytes", lambda p: p.update(checked_bytes="4"))
+    add("empty-tool-version", lambda p: p.update(tool_version=""))
+    add("long-tool-version", lambda p: p.update(tool_version="x" * 81))
+    add("control-tool-version", lambda p: p.update(tool_version="modelvault\n1.0.0"))
+    add("raw-failure-summary", lambda p: p.update(failure_summary="part missing at C:\\secret id 12"))
+    add("passed-with-summary", lambda p: p.update(result="passed"))
+    add("bad-started-at", lambda p: p.update(started_at="2026-12-27T12:00:00+02:00"))
+    add("bad-finished-at", lambda p: p.update(finished_at="yesterday"))
+    return cases
+
+
+@pytest.mark.parametrize("payload", invalid_verification_payloads())
+def test_verification_record_payload_validation_rejects_unsafe_or_bad_fields(payload):
+    with pytest.raises(mv.VaultError) as caught:
+        mc.validate_verification_record_payload(payload)
+    assert "Traceback" not in str(caught.value)
+
+
+def invalid_repair_payloads():
+    cases = []
+
+    def add(name, change):
+        payload = valid_repair_payload()
+        change(payload)
+        cases.append(pytest.param(payload, id=name))
+
+    add("extra-key", lambda p: p.update(message_id=101))
+    add("missing-key", lambda p: p.pop("recorded_at"))
+    add("bad-repair-id", lambda p: p.update(client_repair_id="nope"))
+    add("bad-archive-id", lambda p: p.update(archive_id="nope"))
+    add("zero-parts", lambda p: p.update(parts_replaced=0))
+    add("bool-parts", lambda p: p.update(parts_replaced=True))
+    add("negative-parts", lambda p: p.update(parts_replaced=-1))
+    add("empty-tool-version", lambda p: p.update(tool_version=""))
+    add("long-tool-version", lambda p: p.update(tool_version="x" * 81))
+    add("bad-recorded-at", lambda p: p.update(recorded_at="2026-12-27T12:00:00+02:00"))
+    return cases
+
+
+@pytest.mark.parametrize("payload", invalid_repair_payloads())
+def test_repair_record_payload_validation_rejects_unsafe_or_bad_fields(payload):
+    with pytest.raises(mv.VaultError) as caught:
+        mc.validate_repair_record_payload(payload)
+    assert "Traceback" not in str(caught.value)
+
+
+def test_repair_outbox_enqueue_is_idempotent_and_allowlisted(archived):
+    db = mv.open_db()
+    snap = mc.snapshot_for_model(db, 1)
+    repair_id = "22222222-2222-4222-8222-222222222222"
+    recorded_at = "2026-12-27T12:34:56+00:00"
+    with db:
+        assert mc.safe_enqueue_repair_record(
+            db, snap["archive_id"], 2, client_repair_id=repair_id,
+            recorded_at=recorded_at) is True
+        assert mc.safe_enqueue_repair_record(
+            db, snap["archive_id"], 2, client_repair_id=repair_id,
+            recorded_at=recorded_at) is False
+    rows = [dict(r) for r in db.execute(
+        "SELECT * FROM sync_outbox WHERE entity_kind='repair'").fetchall()]
+    assert len(rows) == 1
+    row = rows[0]
+    payload = json.loads(row["payload"])
+    assert row["entity_id"] == repair_id
+    assert row["operation"] == "record"
+    assert row["idempotency_key"] == f"repair.record:{repair_id}"
+    assert row["payload"] == mc.canonical_bytes(payload).decode("utf-8")
+    assert row["payload_sha256"] == mc.canonical_sha256(payload)
+    assert row["state"] == "pending" and row["attempts"] == 0
+    assert mc.validate_repair_record_payload(payload) == payload
+    assert payload == {
+        "client_repair_id": repair_id,
+        "archive_id": snap["archive_id"],
+        "parts_replaced": 2,
+        "tool_version": mc.TOOL_VERSION,
+        "recorded_at": recorded_at,
+    }
+    assert {"channel", "message_id", "storage", "location", "folder", "drive",
+            "token", "password"}.isdisjoint({k.lower() for k in walk_keys(payload)})
+    assert all("C:\\" not in s and "hf_" not in s and "Bearer " not in s
+               for s in walk_strings(payload))
+    db.close()

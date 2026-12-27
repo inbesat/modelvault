@@ -340,6 +340,16 @@ def ensure_schema(db_file, baseline_schema: str | None = None) -> sqlite3.Connec
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 TOOL_VERSION = "modelvault 1.0.0"
 EMPTY_FILE_SHA256 = hashlib.sha256(b"").hexdigest()
+VERIFICATION_FAILURE_SUMMARIES = frozenset({
+    "part missing",
+    "part hash mismatch",
+    "file hash mismatch",
+    "archive totals mismatch",
+    "connection failed",
+    "Telegram request failed",
+    "verification could not start",
+    "unexpected verification error",
+})
 _INT64_MIN, _INT64_MAX = -(2 ** 63), 2 ** 63 - 1
 
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -1248,5 +1258,205 @@ def safe_enqueue_archive_record(db, archive_id: str) -> bool:
         return enqueue_outbox(db, entity_kind="archive", operation="record",
                               entity_id=archive_id,
                               idempotency_key=f"archive.record:{archive_id}", payload=payload)
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- verification runs and repair
+
+def _validate_tool_version(value, what: str = "The tool version") -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= 80 \
+            or any(ord(c) < 32 for c in value):
+        raise _vault_error(f"{what} is invalid.")
+    return value
+
+
+def local_device_id(db) -> str:
+    row = db.execute("SELECT value FROM local_identity WHERE key='device_id'").fetchone()
+    if row is None:
+        value = str(uuid.uuid4())
+        db.execute("INSERT INTO local_identity(key, value, created_at) VALUES('device_id', ?, ?)",
+                   (value, _now()))
+        return value
+    return _require_uuid(row["value"], "The local device id")
+
+
+def mark_model_damaged(db, model_id: int) -> str | None:
+    """Mark a model/snapshot damaged and clear both verification caches."""
+    snap = snapshot_for_model(db, model_id)
+    db.execute("UPDATE models SET status='damaged', verified_at=NULL WHERE id=?", (model_id,))
+    if snap is None:
+        return None
+    archive_id = snap["archive_id"]
+    db.execute("UPDATE archive_snapshots SET state='damaged', last_verified_at=NULL "
+               "WHERE archive_id=?", (archive_id,))
+    return archive_id
+
+
+def _check_verification_record_payload(payload) -> dict:
+    _exact_keys(payload, ("client_run_id", "archive_id", "source_kind", "result",
+                          "checked_files", "checked_parts", "checked_bytes",
+                          "tool_version", "failure_summary", "started_at", "finished_at"),
+                "The verification record payload")
+    _require_uuid(payload["client_run_id"], "The verification run id")
+    _require_uuid(payload["archive_id"], "The verification archive id")
+    if payload["source_kind"] != "telegram":
+        raise _vault_error("The verification source kind must be telegram.")
+    result = payload["result"]
+    if result not in ("passed", "failed", "error"):
+        raise _vault_error("The verification result is invalid.")
+    _int_field(payload["checked_files"], "The checked file count", minimum=0)
+    _int_field(payload["checked_parts"], "The checked part count", minimum=0)
+    _int_field(payload["checked_bytes"], "The checked byte count", minimum=0)
+    _validate_tool_version(payload["tool_version"])
+    summary = payload["failure_summary"]
+    if summary is not None:
+        if not isinstance(summary, str) or len(summary) > 500 \
+                or summary not in VERIFICATION_FAILURE_SUMMARIES:
+            raise _vault_error("The verification failure summary is invalid.")
+    if result == "passed" and summary is not None:
+        raise _vault_error("A passed verification cannot have a failure summary.")
+    validate_timestamp(payload["started_at"], "The verification start time")
+    if payload["finished_at"] is not None:
+        validate_timestamp(payload["finished_at"], "The verification finish time")
+    return payload
+
+
+def validate_verification_record_payload(payload) -> dict:
+    return _check_verification_record_payload(payload)
+
+
+def build_verification_record_payload(db, run_id: str) -> dict:
+    run_id = _require_uuid(run_id, "The verification run id")
+    row = db.execute("SELECT * FROM verification_runs WHERE id=?", (run_id,)).fetchone()
+    if row is None:
+        raise _vault_error("This verification run doesn't exist.")
+    return {
+        "client_run_id": row["id"],
+        "archive_id": row["archive_id"],
+        "source_kind": row["source_kind"],
+        "result": row["result"],
+        "checked_files": row["checked_files"],
+        "checked_parts": row["checked_parts"],
+        "checked_bytes": row["checked_bytes"],
+        "tool_version": row["tool_version"],
+        "failure_summary": row["failure_summary"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+def safe_enqueue_verification_record(db, run_id: str) -> bool:
+    """Queue one verification.record row without endangering the local verify."""
+    try:
+        payload = build_verification_record_payload(db, run_id)
+        validate_verification_record_payload(payload)
+        return enqueue_outbox(db, entity_kind="verification", operation="record",
+                              entity_id=run_id,
+                              idempotency_key=f"verification.record:{run_id}",
+                              payload=payload)
+    except Exception:
+        return False
+
+
+def record_verification_run(db, *, run_id: str, archive_id: str, result: str,
+                            checked_files: int, checked_parts: int, checked_bytes: int,
+                            failure_summary, started_at: str, finished_at: str | None,
+                            tool_version: str = TOOL_VERSION) -> dict:
+    """Append one verification run, update caches/state, and enqueue its outbox row."""
+    snap = snapshot_by_id(db, archive_id)
+    if snap is None:
+        raise _vault_error("This archive has no snapshot.")
+    if snap["state"] == "incomplete":
+        raise _vault_error("This archive isn't finished, so it can't be verified.")
+    payload = {
+        "client_run_id": run_id,
+        "archive_id": archive_id,
+        "source_kind": "telegram",
+        "result": result,
+        "checked_files": checked_files,
+        "checked_parts": checked_parts,
+        "checked_bytes": checked_bytes,
+        "tool_version": tool_version,
+        "failure_summary": failure_summary,
+        "started_at": started_at,
+        "finished_at": finished_at,
+    }
+    _check_verification_record_payload(payload)
+    if result == "passed":
+        if (checked_files, checked_parts, checked_bytes) != (
+                snap["file_count"], snap["part_count"], snap["total_bytes"]):
+            raise _vault_error("A passed verification must cover the whole archive.")
+    else:
+        payload["checked_files"] = min(checked_files, snap["file_count"])
+        payload["checked_parts"] = min(checked_parts, snap["part_count"])
+        payload["checked_bytes"] = min(checked_bytes, snap["total_bytes"])
+    recorded = _now()
+    with db:
+        device_id = local_device_id(db)
+        db.execute(
+            "INSERT INTO verification_runs(id, archive_id, device_id, source_kind, result, "
+            "checked_files, checked_parts, checked_bytes, tool_version, failure_summary, "
+            "started_at, finished_at, recorded_at) "
+            "VALUES(?,?,?,'telegram',?,?,?,?,?,?,?,?,?)",
+            (run_id, archive_id, device_id, result, payload["checked_files"],
+             payload["checked_parts"], payload["checked_bytes"], payload["tool_version"],
+             payload["failure_summary"], payload["started_at"], payload["finished_at"],
+             recorded))
+        if result == "passed":
+            db.execute("UPDATE archive_snapshots SET state='verified', last_verified_at=? "
+                       "WHERE archive_id=?", (recorded, archive_id))
+            db.execute("UPDATE models SET status='verified', verified_at=? WHERE id=?",
+                       (recorded, snap["model_id"]))
+        elif result == "failed":
+            db.execute("UPDATE archive_snapshots SET state='damaged', last_verified_at=NULL "
+                       "WHERE archive_id=?", (archive_id,))
+            db.execute("UPDATE models SET status='damaged', verified_at=NULL WHERE id=?",
+                       (snap["model_id"],))
+        safe_enqueue_verification_record(db, run_id)
+    return payload
+
+
+def build_repair_record_payload(archive_id: str, parts_replaced: int, *,
+                                client_repair_id: str | None = None,
+                                recorded_at: str | None = None,
+                                tool_version: str = TOOL_VERSION) -> dict:
+    return {
+        "client_repair_id": client_repair_id or str(uuid.uuid4()),
+        "archive_id": archive_id,
+        "parts_replaced": parts_replaced,
+        "tool_version": tool_version,
+        "recorded_at": recorded_at or _now(),
+    }
+
+
+def _check_repair_record_payload(payload) -> dict:
+    _exact_keys(payload, ("client_repair_id", "archive_id", "parts_replaced",
+                          "tool_version", "recorded_at"), "The repair record payload")
+    _require_uuid(payload["client_repair_id"], "The repair id")
+    _require_uuid(payload["archive_id"], "The repair archive id")
+    _int_field(payload["parts_replaced"], "The repaired part count", minimum=1)
+    _validate_tool_version(payload["tool_version"])
+    validate_timestamp(payload["recorded_at"], "The repair time")
+    return payload
+
+
+def validate_repair_record_payload(payload) -> dict:
+    return _check_repair_record_payload(payload)
+
+
+def safe_enqueue_repair_record(db, archive_id: str, parts_replaced: int, *,
+                               client_repair_id: str | None = None,
+                               recorded_at: str | None = None) -> bool:
+    """Queue one repair.record row without endangering the local repair."""
+    try:
+        payload = build_repair_record_payload(
+            archive_id, parts_replaced, client_repair_id=client_repair_id,
+            recorded_at=recorded_at)
+        validate_repair_record_payload(payload)
+        return enqueue_outbox(db, entity_kind="repair", operation="record",
+                              entity_id=payload["client_repair_id"],
+                              idempotency_key=f"repair.record:{payload['client_repair_id']}",
+                              payload=payload)
     except Exception:
         return False

@@ -7,6 +7,7 @@ from huggingface_hub.errors import (
 )
 
 import modelvault as mv
+import mv_catalogue as mc
 import mv_copies
 
 # A public repo that should always exist. If it seems missing too, the network is lying.
@@ -145,39 +146,52 @@ async def repair_part(sources, client, db, m, f, part, progress) -> None:
 
 
 async def cmd_repair(args) -> None:
-    cfg, db = mv.load_config(), mv.open_db()
-    m = mv.find_model(db, args.model)
-    files = mv.model_files(db, m["id"])
-    if not all(mv.file_complete(db, f) for f in files):
-        raise mv.VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
-    client = await mv.connect(cfg)
+    db = mv.open_db()
     try:
-        scan = mv.Progress(sum(f["size"] for f in files), "Looking for damage")
-        bad = [(f, p) for f in files
-               for p in await bad_parts(client, m["channel"], mv.file_parts(db, f["id"]), scan)]
-        scan.finish()
-        if not bad:
-            print("Nothing needs repairing. Every part is there and matches its checksum.")
-            return
-        with db:
-            db.execute("UPDATE models SET status='damaged' WHERE id=?", (m["id"],))
-        size = sum(p["size"] for _, p in bad)
-        for f, p in bad:
-            print(f"  bad: {mv.shown(f['path'])}, part {p['idx'] + 1}")
-        if not args.yes and input(f"Upload {len(bad)} parts again ({mv.human(size)})? [Y/n] "
-                                  ).strip().lower() not in ("", "y", "yes"):
-            print("Nothing was uploaded.")
-            return
-        progress = mv.Progress(size, "Repairing")
-        async with mv_copies.Sources(db, m, skip=("telegram",)) as sources:
+        m = mv.find_model(db, args.model)
+        files = mv.model_files(db, m["id"])
+        if not all(mv.file_complete(db, f) for f in files):
+            raise mv.VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
+        snap = mc.snapshot_for_model(db, m["id"])
+        if snap is None:
+            raise mv.VaultError("This archive has no catalogue snapshot.")
+        if snap["state"] == "incomplete":
+            raise mv.VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
+        archive_id = snap["archive_id"]
+        cfg = mv.load_config()
+        client = await mv.connect(cfg)
+        try:
+            scan = mv.Progress(sum(f["size"] for f in files), "Looking for damage")
+            bad = [(f, p) for f in files
+                   for p in await bad_parts(client, m["channel"], mv.file_parts(db, f["id"]), scan)]
+            scan.finish()
+            if not bad:
+                print("Nothing needs repairing. Every part is there and matches its checksum.")
+                return
+            with db:
+                mc.mark_model_damaged(db, m["id"])
+                db.execute("INSERT INTO events(model_id, at, kind, detail) VALUES(?,?,?,?)",
+                           (m["id"], mv.now(), "damaged", "found while repairing"))
+            size = sum(p["size"] for _, p in bad)
             for f, p in bad:
-                await repair_part(sources, client, db, m, f, p, progress)
-        progress.finish()
-        await mv.post_manifest(client, db, m)
-        mv.log_event(db, m["id"], "repaired", f"{len(bad)} parts uploaded again")
-        print(f"Repaired {len(bad)} parts. The damaged messages are still in the channel, and "
-              "you can delete them yourself.")
-        print(f"To confirm the whole model: python modelvault.py verify {m['id']}")
+                print(f"  bad: {mv.shown(f['path'])}, part {p['idx'] + 1}")
+            if not args.yes and input(f"Upload {len(bad)} parts again ({mv.human(size)})? [Y/n] "
+                                      ).strip().lower() not in ("", "y", "yes"):
+                print("Nothing was uploaded.")
+                return
+            progress = mv.Progress(size, "Repairing")
+            async with mv_copies.Sources(db, m, skip=("telegram",)) as sources:
+                for f, p in bad:
+                    await repair_part(sources, client, db, m, f, p, progress)
+            progress.finish()
+            await mv.post_manifest(client, db, m)
+            mv.log_event(db, m["id"], "repaired", f"{len(bad)} parts uploaded again")
+            with db:
+                mc.safe_enqueue_repair_record(db, archive_id, len(bad))
+            print(f"Repaired {len(bad)} parts. The damaged messages are still in the channel, and "
+                  "you can delete them yourself.")
+            print(f"To confirm the whole model: python modelvault.py verify {m['id']}")
+        finally:
+            await client.disconnect()
     finally:
         db.close()
-        await client.disconnect()

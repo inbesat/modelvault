@@ -46,6 +46,7 @@ import signal
 import sqlite3
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
@@ -1213,36 +1214,94 @@ def cmd_list(_args) -> None:
             print(f"{'':>29}{path}")
 
 
+def verification_error_summary(exc: Exception) -> str:
+    """A small, sanitized category for a verification error run."""
+    if isinstance(exc, VaultError):
+        return "verification could not start"
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError, httpx.HTTPError)):
+        return "connection failed"
+    if isinstance(exc, errors.RPCError):
+        return "Telegram request failed"
+    return "unexpected verification error"
+
+
 async def cmd_verify(args) -> None:
-    cfg, db = load_config(), open_db()
+    db = open_db()
     m = find_model(db, args.model)
     files = model_files(db, m["id"])
     if not all(file_complete(db, f) for f in files):
         raise VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
+    snap = mc.snapshot_for_model(db, m["id"])
+    if snap is None:
+        raise VaultError("This archive has no catalogue snapshot.")
+    if snap["state"] == "incomplete":
+        raise VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
+    archive_id = snap["archive_id"]
+    started_at = now()
+    run_id = str(uuid.uuid4())
     progress = Progress(sum(f["size"] for f in files), "Checking")
-    client = await connect(cfg)
+    checked_files = checked_parts = checked_bytes = 0
+    result = "error"
+    failure_summary = None
+    error = None
+    client = None
     try:
+        cfg = load_config()
+        client = await connect(cfg)
         for f in files:
             parts, whole = file_parts(db, f["id"]), FileHash(f["size"])
-            messages = await get_part_messages(client, m["channel"], parts)
+            try:
+                messages = await get_part_messages(client, m["channel"], parts)
+            except DamagedError:
+                failure_summary = "part missing"
+                raise
             for p in parts:
-                async for data in read_part(client, messages[p["message_id"]], p, progress):
-                    whole.update(data)
+                try:
+                    async for data in read_part(client, messages[p["message_id"]], p, progress):
+                        whole.update(data)
+                except DamagedError:
+                    failure_summary = "part hash mismatch"
+                    raise
+                checked_parts += 1
+                checked_bytes += p["size"]
             if not whole.matches(f):
+                failure_summary = "file hash mismatch"
                 raise DamagedError(f"{shown(f['path'])} doesn't match the original.")
-    except DamagedError:
-        with db:
-            db.execute("UPDATE models SET status='damaged' WHERE id=?", (m["id"],))
+            checked_files += 1
+        if (checked_files, checked_parts, checked_bytes) != (
+                snap["file_count"], snap["part_count"], snap["total_bytes"]):
+            failure_summary = "archive totals mismatch"
+            raise DamagedError("The archive's saved totals don't match its files.")
+        result = "passed"
+    except DamagedError as e:
+        result = "failed"
+        failure_summary = failure_summary or "file hash mismatch"
+        error = e
+    except Exception as e:
+        result = "error"
+        failure_summary = verification_error_summary(e)
+        error = e
+    finally:
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+    finished_at = now()
+    mc.record_verification_run(
+        db, run_id=run_id, archive_id=archive_id, result=result,
+        checked_files=checked_files, checked_parts=checked_parts,
+        checked_bytes=checked_bytes, failure_summary=failure_summary,
+        started_at=started_at, finished_at=finished_at)
+    if result == "passed":
+        progress.finish()
+        log_event(db, m["id"], "verified")
+        print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
+        return
+    if result == "failed":
         log_event(db, m["id"], "damaged", "found while verifying")
         print(f"\nTo upload only the bad parts again: python modelvault.py repair {m['id']}", file=sys.stderr)
-        raise
-    finally:
-        await client.disconnect()
-    progress.finish()
-    with db:
-        db.execute("UPDATE models SET status='verified', verified_at=? WHERE id=?", (now(), m["id"]))
-    log_event(db, m["id"], "verified")
-    print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
+    raise error
 
 
 DEVICE_NAME = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", re.IGNORECASE)
