@@ -203,11 +203,8 @@ CREATE TABLE IF NOT EXISTS marks(repo TEXT PRIMARY KEY, at TEXT NOT NULL);
 
 def open_db() -> sqlite3.Connection:
     HOME.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DB_FILE)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    db.executescript(SCHEMA)
-    return db
+    import mv_catalogue
+    return mv_catalogue.ensure_schema(DB_FILE, SCHEMA)
 
 
 def log_event(db, model_id: int, kind: str, detail: str = "") -> None:
@@ -232,6 +229,13 @@ def file_parts(db, file_id):
 
 def file_complete(db, f) -> bool:
     return len(file_parts(db, f["id"])) == len(split_parts(f["size"], f["part_size"]))
+
+
+def same_selection(db, model_id: int, files) -> bool:
+    """Whether a model already holds exactly this selected file set."""
+    def key(f):
+        return f["path"], f["size"], f["sha256"], f["git_sha1"]
+    return {key(f) for f in model_files(db, model_id)} == {key(f) for f in files}
 
 
 def find_model(db, key: str):
@@ -988,14 +992,22 @@ async def cmd_archive(args) -> None:
         if not args.yes and input("Archive it? [Y/n] ").strip().lower() not in ("", "y", "yes"):
             print("Nothing was archived.")
             return
+        existing = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=? ORDER BY id",
+                              (info["repo"], info["commit"], cfg["channel"])).fetchall()
+        duplicate = next((row for row in existing
+                          if row["status"] != "incomplete"
+                          and same_selection(db, row["id"], chosen)
+                          and all(file_complete(db, f) for f in model_files(db, row["id"]))), None)
+        if duplicate is not None:
+            print(f"Already in the vault as number {duplicate['id']}.")
+            return
         with db:
-            db.execute("INSERT OR IGNORE INTO models(repo, commit_id, license, channel, created, status) "
-                       "VALUES(?,?,?,?,?,'incomplete')",
-                       (info["repo"], info["commit"], info["license"], cfg["channel"], now()))
-            m = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=?",
-                           (info["repo"], info["commit"], cfg["channel"])).fetchone()
+            cur = db.execute("INSERT INTO models(repo, commit_id, license, channel, created, status) "
+                             "VALUES(?,?,?,?,?,'incomplete')",
+                             (info["repo"], info["commit"], info["license"], cfg["channel"], now()))
+            m = db.execute("SELECT * FROM models WHERE id=?", (cur.lastrowid,)).fetchone()
             for f in chosen:
-                db.execute("INSERT OR IGNORE INTO files(model_id, path, size, sha256, git_sha1, part_size) "
+                db.execute("INSERT INTO files(model_id, path, size, sha256, git_sha1, part_size) "
                            "VALUES(?,?,?,?,?,?)",
                            (m["id"], f["path"], f["size"], f["sha256"], f["git_sha1"], PART_SIZE))
     files = model_files(db, m["id"])
@@ -1212,6 +1224,9 @@ def cmd_import(args) -> None:
         assert d["modelvault"] == 1
         db = open_db()
         with db:
+            if db.execute("SELECT 1 FROM models WHERE repo=? AND commit_id=? AND channel=?",
+                          (d["repo"], d["commit"], d["channel"])).fetchone():
+                raise VaultError("That model is already in the catalogue.")
             cur = db.execute("INSERT INTO models(repo, commit_id, license, channel, created, status) "
                              "VALUES(?,?,?,?,?,'stored')",
                              (d["repo"], d["commit"], d["license"], d["channel"], d["created"]))
