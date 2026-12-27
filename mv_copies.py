@@ -201,7 +201,9 @@ async def cmd_export(args) -> None:
     if bad := [f["path"] for f in files if not mv.disk_matches(mv.safe_target(folder, f["path"]), f)]:
         raise mv.VaultError(f"The drive didn't keep these files correctly: {mv.shown(', '.join(bad))}. "
                             "It may be failing, so don't rely on this copy.")
-    (folder / mv.manifest_name(m)).write_text(json.dumps(mv.make_manifest(db, m), indent=1), "utf-8")
+    manifest = mv.make_manifest(db, m)
+    (folder / mv.manifest_name(db, m)).write_text(
+        json.dumps(manifest, indent=1, ensure_ascii=False), "utf-8")
     save_copy(db, m, "drive", str(folder.resolve()), m["commit_id"], "ready")
     mv.log_event(db, m["id"], "copied", f"to {folder.resolve()}")
     print("This drive now holds a checked second copy. Restore and repair will use it if Telegram can't.")
@@ -247,8 +249,20 @@ def compare_mirror(files, repo: str, commit: str) -> tuple[str, list[str]]:
             info = mv.inspect_repo(repo, revision)
         except mv.VaultError:
             continue
-        have = {f["path"]: (f["sha256"], f["git_sha1"]) for f in info["files"]}
-        missing = [f["path"] for f in files if have.get(f["path"]) != (f["sha256"], f["git_sha1"])]
+        have = {f["path"]: f for f in info["files"]}
+        missing = []
+        for f in files:
+            copy = have.get(f["path"])
+            if copy is None:
+                missing.append(f["path"])
+            elif copy["sha256"] is not None:
+                # LFS files carry a SHA-256 on the hub; compare that.
+                if f["sha256"] != copy["sha256"]:
+                    missing.append(f["path"])
+            elif f["git_sha1"] != copy["git_sha1"]:
+                # Small non-LFS files only expose a git blob SHA-1 on the hub;
+                # archived files also have a computed SHA-256 now.
+                missing.append(f["path"])
         if best is None or len(missing) < len(best[1]):
             best = info["commit"], missing
     if best is None:

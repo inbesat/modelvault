@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import unicodedata
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -332,3 +333,920 @@ def ensure_schema(db_file, baseline_schema: str | None = None) -> sqlite3.Connec
     except BaseException:
         db.close()
         raise
+
+
+# ---------------------------------------------------------------- manifest validation
+
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+TOOL_VERSION = "modelvault 1.0.0"
+EMPTY_FILE_SHA256 = hashlib.sha256(b"").hexdigest()
+_INT64_MIN, _INT64_MAX = -(2 ** 63), 2 ** 63 - 1
+
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_SHA1_RE = re.compile(r"[0-9a-f]{40}")
+_REPO_RE = re.compile(r"[\w.\-]+(?:/[\w.\-]+)?")
+_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")
+_BAD_PATH_CHARS = re.compile(r'[:*?"<>|\\]')
+_DEVICE_NAME = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", re.IGNORECASE)
+_RESERVED_REPOS = {"datasets", "spaces", "collections", "papers", "docs", "blog", "models"}
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _int_field(value, what: str, *, minimum=None, maximum=_INT64_MAX) -> int:
+    if not _is_int(value):
+        raise _vault_error(f"{what} must be a whole number.")
+    if minimum is not None and value < minimum:
+        raise _vault_error(f"{what} is out of range.")
+    if value > maximum:
+        raise _vault_error(f"{what} is out of range.")
+    return value
+
+
+def _require_sha256(value, what: str) -> str:
+    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+        raise _vault_error(f"{what} must be 64 lowercase hexadecimal characters.")
+    return value
+
+
+def _require_sha1(value, what: str) -> str:
+    if not isinstance(value, str) or not _SHA1_RE.fullmatch(value):
+        raise _vault_error(f"{what} must be 40 lowercase hexadecimal characters.")
+    return value
+
+
+def _require_uuid(value, what: str) -> str:
+    if not isinstance(value, str) or not _UUID_RE.fullmatch(value):
+        raise _vault_error(f"{what} must be a lowercase UUID.")
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        raise _vault_error(f"{what} must be a lowercase UUID.") from None
+    return value
+
+
+def repo_key(repo: str) -> str:
+    """Frozen shared normalization for repository names: trim + ASCII case-fold."""
+    return repo.strip().translate(_ASCII_LOWER)
+
+
+def validate_repo(repo, what: str = "The repository name") -> str:
+    if not isinstance(repo, str) or not 1 <= len(repo) <= 256 or not _REPO_RE.fullmatch(repo):
+        raise _vault_error(f"{what} isn't a valid Hugging Face repository name.")
+    parts = repo.split("/")
+    if any(part in (".", "..") for part in parts) or parts[0] in _RESERVED_REPOS:
+        raise _vault_error(f"{what} isn't a valid Hugging Face repository name.")
+    return repo
+
+
+def validate_source_path(path, what: str = "A manifest file path") -> str:
+    if not isinstance(path, str) or not path or len(path) > 4096:
+        raise _vault_error(f"{what} isn't a safe relative path.")
+    if path.startswith("/") or _BAD_PATH_CHARS.search(path) or any(unicodedata.category(c) == "Cc" for c in path):
+        raise _vault_error(f"{what} isn't a safe relative path.")
+    for segment in path.split("/"):
+        if segment in ("", ".", "..") or segment[-1] in ". " or _DEVICE_NAME.fullmatch(segment):
+            raise _vault_error(f"{what} isn't a safe relative path.")
+    return path
+
+
+def validate_timestamp(value, what: str = "The timestamp") -> str:
+    if not isinstance(value, str) or not _TS_RE.fullmatch(value):
+        raise _vault_error(f"{what} isn't an RFC 3339 UTC timestamp.")
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        raise _vault_error(f"{what} isn't an RFC 3339 UTC timestamp.") from None
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise _vault_error(f"{what} isn't an RFC 3339 UTC timestamp.")
+    return value
+
+
+def _exact_keys(value, keys, what: str) -> None:
+    if not isinstance(value, dict) or set(value.keys()) != set(keys):
+        raise _vault_error(f"{what} has missing or unexpected fields.")
+
+
+def _part_count(size: int, part_size: int) -> int:
+    return 0 if size == 0 else (size + part_size - 1) // part_size
+
+
+def _validate_source(source) -> dict:
+    _exact_keys(source, ("provider", "repo", "revision", "license", "gated"), "The manifest source")
+    if source["provider"] != "huggingface":
+        raise _vault_error("The manifest source provider must be huggingface.")
+    repo = validate_repo(source["repo"])
+    revision = _require_sha1(source["revision"], "The manifest revision")
+    license_ = source["license"]
+    if license_ is not None and not isinstance(license_, str):
+        raise _vault_error("The manifest license must be text or null.")
+    if not isinstance(source["gated"], bool):
+        raise _vault_error("The manifest gated flag must be true or false.")
+    return {"provider": "huggingface", "repo": repo, "revision": revision,
+            "license": license_, "gated": source["gated"]}
+
+
+def _validate_part_list(path: str, size: int, part_size: int, parts, *, message_ids: bool) -> list:
+    if not isinstance(parts, list):
+        raise _vault_error(f"The parts of {path!r} must be a list.")
+    expected = _part_count(size, part_size)
+    if len(parts) != expected:
+        raise _vault_error(f"{path!r} has the wrong number of parts.")
+    keys = ("idx", "offset", "size", "sha256", "message_id") if message_ids else \
+           ("idx", "offset", "size", "sha256")
+    normalized = []
+    for i, part in enumerate(parts):
+        _exact_keys(part, keys, f"A part of {path!r}")
+        idx = _int_field(part["idx"], f"The part number of {path!r}", minimum=0)
+        if idx != i:
+            raise _vault_error(f"The parts of {path!r} aren't numbered in order.")
+        offset = _int_field(part["offset"], f"A part offset of {path!r}", minimum=0)
+        length = _int_field(part["size"], f"A part size of {path!r}", minimum=0)
+        want_offset = i * part_size
+        want_length = min(part_size, size - want_offset)
+        if offset != want_offset or length != want_length:
+            raise _vault_error(f"The parts of {path!r} don't cover the file exactly.")
+        item = {"idx": idx, "offset": offset, "size": length,
+                "sha256": _require_sha256(part["sha256"], f"A part hash of {path!r}")}
+        if message_ids:
+            item["message_id"] = _int_field(part["message_id"], f"A part message id of {path!r}",
+                                            minimum=1)
+        normalized.append(item)
+    return normalized
+
+
+def _validate_v1_file(file) -> dict:
+    _exact_keys(file, ("path", "size", "sha256", "git_sha1", "part_size", "parts"),
+                "A manifest file")
+    path = validate_source_path(file["path"])
+    size = _int_field(file["size"], f"The size of {path!r}", minimum=0)
+    sha256 = file["sha256"]
+    if sha256 is not None:
+        _require_sha256(sha256, f"The SHA-256 of {path!r}")
+    git_sha1 = file["git_sha1"]
+    if git_sha1 is not None:
+        _require_sha1(git_sha1, f"The git hash of {path!r}")
+    if sha256 is None and git_sha1 is None:
+        raise _vault_error(f"{path!r} has neither a SHA-256 nor a git hash.")
+    part_size = _int_field(file["part_size"], f"The part size of {path!r}", minimum=1)
+    parts = _validate_part_list(path, size, part_size, file["parts"], message_ids=True)
+    return {"path": path, "size": size, "sha256": sha256, "git_sha1": git_sha1,
+            "part_size": part_size, "part_count": len(parts),
+            "parts_sha256": parts_digest(parts), "parts": parts}
+
+
+def _validate_v2_file(file) -> dict:
+    _exact_keys(file, ("path", "size", "sha256", "git_sha1", "part_size", "part_count",
+                       "parts_sha256", "parts"), "A manifest file")
+    path = validate_source_path(file["path"])
+    size = _int_field(file["size"], f"The size of {path!r}", minimum=0)
+    sha256 = _require_sha256(file["sha256"], f"The SHA-256 of {path!r}")
+    git_sha1 = file["git_sha1"]
+    if git_sha1 is not None:
+        _require_sha1(git_sha1, f"The git hash of {path!r}")
+    part_size = _int_field(file["part_size"], f"The part size of {path!r}", minimum=1)
+    part_count = _int_field(file["part_count"], f"The part count of {path!r}", minimum=0)
+    parts_sha256 = _require_sha256(file["parts_sha256"], f"The parts hash of {path!r}")
+    parts = _validate_part_list(path, size, part_size, file["parts"], message_ids=False)
+    if part_count != len(parts) or part_count != _part_count(size, part_size):
+        raise _vault_error(f"The part count of {path!r} doesn't match its size.")
+    if parts_digest(parts) != parts_sha256:
+        raise _vault_error(f"The parts hash of {path!r} doesn't match its parts.")
+    return {"path": path, "size": size, "sha256": sha256, "git_sha1": git_sha1,
+            "part_size": part_size, "part_count": part_count,
+            "parts_sha256": parts_sha256, "parts": parts}
+
+
+def _validate_unique_paths(files, *, require_sorted: bool) -> None:
+    seen = set()
+    paths = []
+    for f in files:
+        key = path_key(f["path"])
+        if key in seen:
+            raise _vault_error(f"Two files have the same name on Windows: {f['path']!r}.")
+        seen.add(key)
+        paths.append(f["path"])
+    if require_sorted and paths != sorted(paths):
+        raise _vault_error("The manifest files aren't sorted by path.")
+
+
+def _validate_v1(doc) -> dict:
+    _exact_keys(doc, ("modelvault", "repo", "commit", "license", "channel", "created", "files"),
+                "The manifest")
+    if not _is_int(doc["modelvault"]) or doc["modelvault"] != 1:
+        raise _vault_error("That isn't a ModelVault manifest file.")
+    repo = validate_repo(doc["repo"])
+    revision = _require_sha1(doc["commit"], "The manifest revision")
+    license_ = doc["license"]
+    if license_ is not None and not isinstance(license_, str):
+        raise _vault_error("The manifest license must be text or null.")
+    channel = _int_field(doc["channel"], "The manifest channel", minimum=_INT64_MIN)
+    created = validate_timestamp(doc["created"], "The manifest created time")
+    raw_files = doc["files"]
+    if not isinstance(raw_files, list) or not raw_files:
+        raise _vault_error("The manifest has no files.")
+    files = [_validate_v1_file(f) for f in raw_files]
+    _validate_unique_paths(files, require_sorted=False)
+    part_count = sum(f["part_count"] for f in files)
+    total_bytes = sum(f["size"] for f in files)
+    _int_field(total_bytes, "The manifest total size", minimum=0)
+    _int_field(part_count, "The manifest part count", minimum=0)
+    return {"manifest_version": 1, "archive_id": None, "inventory_sha256": None,
+            "manifest_sha256": None, "created_at": created, "repo": repo,
+            "revision": revision, "license": license_, "gated": None, "channel": channel,
+            "files": files, "file_count": len(files), "part_count": part_count,
+            "total_bytes": total_bytes, "storage": None}
+
+
+def _validate_v2(doc) -> dict:
+    required = {"manifest_version", "archive_id", "inventory_sha256", "created_at", "source",
+                "files", "storage"}
+    if set(doc.keys()) not in (required, required | {"repo"}):
+        raise _vault_error("The manifest has missing or unexpected fields.")
+    if not _is_int(doc["manifest_version"]) or doc["manifest_version"] != 2:
+        raise _vault_error("That isn't a ModelVault manifest file.")
+    archive_id = _require_uuid(doc["archive_id"], "The manifest archive id")
+    created = validate_timestamp(doc["created_at"], "The manifest created time")
+    source = _validate_source(doc["source"])
+    raw_files = doc["files"]
+    if not isinstance(raw_files, list) or not raw_files:
+        raise _vault_error("The manifest has no files.")
+    files = [_validate_v2_file(f) for f in raw_files]
+    _validate_unique_paths(files, require_sorted=True)
+    inventory = _require_sha256(doc["inventory_sha256"], "The manifest inventory hash")
+    computed = inventory_sha256_for(archive_id, created, source, files)
+    if computed != inventory:
+        raise _vault_error("The manifest's inventory hash doesn't match its contents.")
+    if "repo" in doc:
+        if not isinstance(doc["repo"], str) or doc["repo"] != source["repo"]:
+            raise _vault_error("The manifest's repo name doesn't match its source.")
+    storage = _validate_storage(doc["storage"], files)
+    manifest_sha = canonical_sha256({k: v for k, v in doc.items() if k != "repo"})
+    part_count = sum(f["part_count"] for f in files)
+    total_bytes = sum(f["size"] for f in files)
+    _int_field(total_bytes, "The manifest total size", minimum=0)
+    _int_field(part_count, "The manifest part count", minimum=0)
+    return {"manifest_version": 2, "archive_id": archive_id, "inventory_sha256": inventory,
+            "manifest_sha256": manifest_sha, "created_at": created, "source": source,
+            "repo": source["repo"], "revision": source["revision"],
+            "license": source["license"], "gated": source["gated"],
+            "channel": storage["channel"], "files": files, "file_count": len(files),
+            "part_count": part_count, "total_bytes": total_bytes, "storage": storage}
+
+
+def _validate_storage(storage, files) -> dict:
+    _exact_keys(storage, ("kind", "channel", "binding_revision",
+                          "supersedes_manifest_sha256", "part_messages"),
+                "The manifest storage binding")
+    if storage["kind"] != "telegram":
+        raise _vault_error("The manifest storage kind must be telegram.")
+    channel = _int_field(storage["channel"], "The manifest channel", minimum=_INT64_MIN)
+    revision = _int_field(storage["binding_revision"], "The manifest binding revision", minimum=1)
+    supersedes = storage["supersedes_manifest_sha256"]
+    if revision == 1:
+        if supersedes is not None:
+            raise _vault_error("A first manifest binding cannot supersede another manifest.")
+    else:
+        _require_sha256(supersedes, "The superseded manifest hash")
+    raw_messages = storage["part_messages"]
+    if not isinstance(raw_messages, list):
+        raise _vault_error("The manifest part messages must be a list.")
+    messages = []
+    for item in raw_messages:
+        _exact_keys(item, ("path", "idx", "message_id"), "A manifest part message")
+        if not isinstance(item["path"], str):
+            raise _vault_error("A manifest part message has an invalid path.")
+        idx = _int_field(item["idx"], "A manifest part number", minimum=0)
+        message_id = _int_field(item["message_id"], "A manifest message id", minimum=1)
+        messages.append({"path": item["path"], "idx": idx, "message_id": message_id})
+    expected = [(f["path"], i) for f in files for i in range(f["part_count"])]
+    got = [(m["path"], m["idx"]) for m in messages]
+    if got != expected:
+        raise _vault_error("The manifest's part messages don't cover its parts exactly.")
+    return {"kind": "telegram", "channel": channel, "binding_revision": revision,
+            "supersedes_manifest_sha256": supersedes, "part_messages": messages}
+
+
+def parse_manifest_bytes(raw: bytes):
+    """Parse an untrusted manifest without executing or decoding anything unusual."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise _vault_error("That isn't a ModelVault manifest file.")
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise _vault_error("That manifest is too large to be a ModelVault manifest.")
+
+    def no_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    def no_constants(_value):
+        raise ValueError("non-finite number")
+
+    try:
+        text = bytes(raw).decode("utf-8")
+        parsed = json.loads(text, object_pairs_hook=no_duplicates, parse_constant=no_constants)
+    except (UnicodeDecodeError, ValueError, TypeError) as e:
+        raise _vault_error("That isn't a ModelVault manifest file.") from e
+    if not isinstance(parsed, dict):
+        raise _vault_error("That isn't a ModelVault manifest file.")
+    return parsed
+
+
+def validate_manifest(doc) -> dict:
+    """Validate a v1 or v2 manifest and return its normalized fields and hashes."""
+    if not isinstance(doc, dict):
+        raise _vault_error("That isn't a ModelVault manifest file.")
+    if "modelvault" in doc:
+        if not _is_int(doc["modelvault"]) or doc["modelvault"] != 1:
+            raise _vault_error("That isn't a ModelVault manifest file.")
+        return _validate_v1(doc)
+    if "manifest_version" in doc:
+        if not _is_int(doc["manifest_version"]) or doc["manifest_version"] != 2:
+            raise _vault_error("That isn't a ModelVault manifest file.")
+        return _validate_v2(doc)
+    raise _vault_error("That isn't a ModelVault manifest file.")
+
+
+validate_manifest_v1 = _validate_v1
+validate_manifest_v2 = _validate_v2
+
+
+# ---------------------------------------------------------------- manifest v2 building
+
+def inventory_sha256_for(archive_id: str, created_at: str, source: dict, files: list) -> str:
+    logical = {
+        "manifest_version": 2,
+        "archive_id": archive_id,
+        "created_at": created_at,
+        "source": {k: source[k] for k in ("provider", "repo", "revision", "license", "gated")},
+        "files": [{k: f[k] for k in ("path", "size", "sha256", "git_sha1", "part_size",
+                                     "part_count", "parts_sha256", "parts")} for f in files],
+    }
+    return canonical_sha256(logical)
+
+
+def make_v2_file(path, size, sha256, git_sha1, part_size, parts) -> dict:
+    """Validate and normalize one v2 file object from DB rows or a manifest."""
+    path = validate_source_path(path)
+    size = _int_field(size, f"The size of {path!r}", minimum=0)
+    sha256 = _require_sha256(sha256, f"The SHA-256 of {path!r}")
+    if git_sha1 is not None:
+        _require_sha1(git_sha1, f"The git hash of {path!r}")
+    part_size = _int_field(part_size, f"The part size of {path!r}", minimum=1)
+    raw = []
+    try:
+        for part in parts:
+            raw.append({"idx": part["idx"], "offset": part["offset"],
+                        "size": part["size"], "sha256": part["sha256"]})
+    except (KeyError, IndexError, TypeError) as e:
+        raise _vault_error(f"A part of {path!r} is missing a field.") from e
+    try:
+        raw.sort(key=lambda p: p["idx"])
+    except TypeError as e:
+        raise _vault_error(f"The part numbers of {path!r} must be whole numbers.") from e
+    normalized_parts = _validate_part_list(path, size, part_size, raw, message_ids=False)
+    return {"path": path, "size": size, "sha256": sha256, "git_sha1": git_sha1,
+            "part_size": part_size, "part_count": len(normalized_parts),
+            "parts_sha256": parts_digest(normalized_parts), "parts": normalized_parts}
+
+
+def make_storage(channel, binding_revision, supersedes_manifest_sha256, part_messages) -> dict:
+    entries = []
+    try:
+        for message in part_messages:
+            entries.append({"path": message["path"], "idx": message["idx"],
+                            "message_id": message["message_id"]})
+    except (KeyError, IndexError, TypeError) as e:
+        raise _vault_error("A part message is missing a field.") from e
+    try:
+        entries.sort(key=lambda m: (m["path"], m["idx"]))
+    except TypeError as e:
+        raise _vault_error("The part message paths and numbers must be sortable.") from e
+    return {"kind": "telegram", "channel": channel, "binding_revision": binding_revision,
+            "supersedes_manifest_sha256": supersedes_manifest_sha256, "part_messages": entries}
+
+
+def build_v2_manifest(archive_id, created_at, source, files, storage, *, repo_alias: bool = True) -> dict:
+    archive_id = _require_uuid(archive_id, "The archive id")
+    created_at = validate_timestamp(created_at, "The archive creation time")
+    source = _validate_source(source)
+    if not isinstance(files, list) or not files:
+        raise _vault_error("The manifest has no files.")
+    normalized_files = [_validate_v2_file(f) for f in files]
+    normalized_files.sort(key=lambda f: f["path"])
+    _validate_unique_paths(normalized_files, require_sorted=True)
+    storage = _validate_storage(storage, normalized_files)
+    inventory = inventory_sha256_for(archive_id, created_at, source, normalized_files)
+    doc = {"manifest_version": 2, "archive_id": archive_id, "inventory_sha256": inventory,
+           "created_at": created_at, "source": source, "files": normalized_files,
+           "storage": storage}
+    if repo_alias:
+        doc["repo"] = source["repo"]
+    return doc
+
+
+def manifest_sha256_of(doc: dict) -> str:
+    """Hash the complete v2 document without the optional top-level repo alias."""
+    return canonical_sha256({k: v for k, v in doc.items() if k != "repo"})
+
+
+# ---------------------------------------------------------------- snapshots and bindings
+
+def snapshot_for_model(db, model_id: int):
+    return db.execute("SELECT * FROM archive_snapshots WHERE model_id=?", (model_id,)).fetchone()
+
+
+def snapshot_by_id(db, archive_id: str):
+    return db.execute("SELECT * FROM archive_snapshots WHERE archive_id=?", (archive_id,)).fetchone()
+
+
+def snapshot_files(db, archive_id: str) -> list:
+    rows = db.execute("SELECT * FROM archive_snapshot_files WHERE archive_id=?", (archive_id,)).fetchall()
+    return sorted(rows, key=lambda r: r["path"])
+
+
+def latest_binding(db, archive_id: str):
+    return db.execute("SELECT * FROM archive_storage_bindings WHERE archive_id=? "
+                      "ORDER BY binding_revision DESC LIMIT 1", (archive_id,)).fetchone()
+
+
+def next_binding_revision(db, archive_id: str) -> int:
+    row = db.execute("SELECT COALESCE(MAX(binding_revision), 0) FROM archive_storage_bindings "
+                     "WHERE archive_id=?", (archive_id,)).fetchone()
+    return int(row[0]) + 1
+
+
+def create_draft_snapshot(db, model_id: int, repo: str, commit_id: str, license,
+                          gated, files, created_at: str, archive_id: str | None = None) -> str:
+    """Insert an incomplete local draft snapshot with its durable archive UUID."""
+    archive_id = _require_uuid(archive_id or str(uuid.uuid4()), "The archive id")
+    repo = validate_repo(repo)
+    commit_id = _require_sha1(commit_id, "The archive revision")
+    if license is not None and not isinstance(license, str):
+        raise _vault_error("The archive license must be text or null.")
+    created_at = validate_timestamp(created_at, "The archive creation time")
+    if gated is not None:
+        if isinstance(gated, bool):
+            gated = 1 if gated else 0
+        elif not (_is_int(gated) and gated in (0, 1)):
+            raise _vault_error("The archive gated flag is invalid.")
+    normalized = []
+    planned_parts = 0
+    total_bytes = 0
+    seen = set()
+    try:
+        entries = list(files)
+    except TypeError:
+        raise _vault_error("The archive files are invalid.") from None
+    for f in entries:
+        path = validate_source_path(f["path"])
+        key = path_key(path)
+        if key in seen:
+            raise _vault_error(f"Two files have the same name on Windows: {path!r}.")
+        seen.add(key)
+        size = _int_field(f["size"], f"The size of {path!r}", minimum=0)
+        part_size = _int_field(f["part_size"], f"The part size of {path!r}", minimum=1)
+        sha256 = f["sha256"]
+        if sha256 is not None:
+            _require_sha256(sha256, f"The SHA-256 of {path!r}")
+        git_sha1 = f["git_sha1"]
+        if git_sha1 is not None:
+            _require_sha1(git_sha1, f"The git hash of {path!r}")
+        if sha256 is None and git_sha1 is None:
+            raise _vault_error(f"{path!r} has neither a SHA-256 nor a git hash.")
+        planned_parts += _part_count(size, part_size)
+        total_bytes += size
+        normalized.append((path, key, size, sha256, git_sha1, part_size))
+    if not normalized:
+        raise _vault_error("The archive has no files.")
+    _int_field(planned_parts, "The archive part count", minimum=0)
+    _int_field(total_bytes, "The archive total size", minimum=0)
+    db.execute(
+        "INSERT INTO archive_snapshots(archive_id, model_id, repo, commit_id, license, "
+        "source_provider, gated, created_at, manifest_version, manifest_sha256, "
+        "inventory_sha256, file_count, part_count, total_bytes, state, last_verified_at, "
+        "recorded_at) VALUES(?,?,?,?,?,'huggingface',?,?,2,NULL,NULL,?,?,?,'incomplete',NULL,?)",
+        (archive_id, model_id, repo, commit_id, license, gated, created_at, len(normalized),
+         planned_parts, total_bytes, created_at))
+    for path, key, size, sha256, git_sha1, part_size in normalized:
+        db.execute(
+            "INSERT INTO archive_snapshot_files(archive_id, path, path_key, size, sha256, "
+            "git_sha1, part_size, part_count, parts_sha256) VALUES(?,?,?,?,?,?,?,0,NULL)",
+            (archive_id, path, key, size, sha256, git_sha1, part_size))
+    return archive_id
+
+
+def seal_snapshot(db, model_id: int) -> dict:
+    """Compute all file/part hashes, freeze the inventory, and upgrade drafts to v2."""
+    snap = snapshot_for_model(db, model_id)
+    if snap is None:
+        raise _vault_error("This archive has no catalogue snapshot to seal.")
+    if snap["state"] != "incomplete":
+        raise _vault_error("That archive is already finished.")
+    archive_id = _require_uuid(snap["archive_id"], "The archive id")
+    repo = validate_repo(snap["repo"])
+    revision = _require_sha1(snap["commit_id"], "The archive revision")
+    license_ = snap["license"]
+    if license_ is not None and not isinstance(license_, str):
+        raise _vault_error("The archive license must be text or null.")
+    gated = bool(snap["gated"]) if snap["gated"] is not None else False
+    created = validate_timestamp(snap["created_at"], "The archive creation time")
+    rows = db.execute("SELECT * FROM files WHERE model_id=?", (model_id,)).fetchall()
+    if not rows:
+        raise _vault_error("This archive has no files to seal.")
+    manifest_files = []
+    seen = set()
+    for f in sorted(rows, key=lambda r: r["path"]):
+        path = validate_source_path(f["path"])
+        key = path_key(path)
+        if key in seen:
+            raise _vault_error(f"Two files have the same name on Windows: {path!r}.")
+        seen.add(key)
+        if not isinstance(f["size"], int) or f["size"] < 0:
+            raise _vault_error(f"The stored size of {path!r} is invalid.")
+        if not isinstance(f["part_size"], int) or f["part_size"] <= 0:
+            raise _vault_error(f"The stored part size of {path!r} is invalid.")
+        if f["sha256"] is None:
+            raise _vault_error(f"Can't finish archiving {path!r}: its SHA-256 is not known.")
+        parts_rows = db.execute("SELECT * FROM parts WHERE file_id=? ORDER BY idx",
+                                (f["id"],)).fetchall()
+        if len(parts_rows) != _part_count(f["size"], f["part_size"]):
+            raise _vault_error(f"Can't finish archiving: {path!r} is missing parts.")
+        raw_parts = []
+        try:
+            for p in parts_rows:
+                raw_parts.append({"idx": p["idx"], "offset": p["offset"], "size": p["size"],
+                                  "sha256": p["sha256"], "message_id": p["message_id"]})
+        except (KeyError, IndexError, TypeError):
+            raise _vault_error(f"Can't finish archiving {path!r}: its parts are incomplete.") from None
+        try:
+            checked = _validate_part_list(path, f["size"], f["part_size"], raw_parts,
+                                          message_ids=True)
+        except Exception:
+            raise _vault_error(f"Can't finish archiving {path!r}: its parts are incomplete.") from None
+        file_doc = make_v2_file(path, f["size"], f["sha256"], f["git_sha1"], f["part_size"], checked)
+        manifest_files.append(file_doc)
+    source = _validate_source({"provider": "huggingface", "repo": repo, "revision": revision,
+                               "license": license_, "gated": gated})
+    inventory = inventory_sha256_for(archive_id, created, source, manifest_files)
+    db.execute("DELETE FROM archive_snapshot_files WHERE archive_id=?", (archive_id,))
+    for f in manifest_files:
+        db.execute(
+            "INSERT INTO archive_snapshot_files(archive_id, path, path_key, size, sha256, "
+            "git_sha1, part_size, part_count, parts_sha256) VALUES(?,?,?,?,?,?,?,?,?)",
+            (archive_id, f["path"], path_key(f["path"]), f["size"], f["sha256"],
+             f["git_sha1"], f["part_size"], f["part_count"], f["parts_sha256"]))
+    part_count = sum(f["part_count"] for f in manifest_files)
+    total_bytes = sum(f["size"] for f in manifest_files)
+    _int_field(part_count, "The archive part count", minimum=0)
+    _int_field(total_bytes, "The archive total size", minimum=0)
+    db.execute(
+        "UPDATE archive_snapshots SET repo=?, commit_id=?, license=?, gated=?, created_at=?, "
+        "manifest_version=2, manifest_sha256=NULL, inventory_sha256=?, file_count=?, "
+        "part_count=?, total_bytes=? WHERE archive_id=?",
+        (repo, revision, license_, 1 if gated else 0, created, inventory,
+         len(manifest_files), part_count, total_bytes, archive_id))
+    return {"archive_id": archive_id, "inventory_sha256": inventory, "source": source,
+            "files": manifest_files, "created_at": created}
+
+
+def _snapshot_source(snap) -> dict:
+    return _validate_source({
+        "provider": snap["source_provider"], "repo": snap["repo"],
+        "revision": snap["commit_id"], "license": snap["license"],
+        "gated": bool(snap["gated"]) if snap["gated"] is not None else False,
+    })
+
+
+def build_v2_manifest_for_snapshot(db, model_id: int, channel: int, binding_revision: int,
+                                   supersedes_manifest_sha256, *, repo_alias: bool = True) -> dict:
+    snap = snapshot_for_model(db, model_id)
+    if snap is None or snap["manifest_version"] != 2 or snap["inventory_sha256"] is None:
+        raise _vault_error("This archive has no sealed v2 snapshot.")
+    archive_id = _require_uuid(snap["archive_id"], "The archive id")
+    created = validate_timestamp(snap["created_at"], "The archive creation time")
+    source = _snapshot_source(snap)
+    sf_rows = snapshot_files(db, archive_id)
+    if not sf_rows:
+        raise _vault_error("This archive snapshot has no files.")
+    manifest_files = []
+    part_messages = []
+    for sf in sf_rows:
+        path = validate_source_path(sf["path"])
+        f = db.execute("SELECT * FROM files WHERE model_id=? AND path=?",
+                       (model_id, path)).fetchone()
+        if f is None:
+            raise _vault_error(f"The archive is missing {path!r}.")
+        if (f["size"] != sf["size"] or f["part_size"] != sf["part_size"]
+                or f["sha256"] != sf["sha256"] or f["git_sha1"] != sf["git_sha1"]):
+            raise _vault_error("The stored archive doesn't match its sealed snapshot.")
+        parts_rows = db.execute("SELECT * FROM parts WHERE file_id=? ORDER BY idx",
+                                (f["id"],)).fetchall()
+        raw_parts = []
+        try:
+            for p in parts_rows:
+                raw_parts.append({"idx": p["idx"], "offset": p["offset"], "size": p["size"],
+                                  "sha256": p["sha256"], "message_id": p["message_id"]})
+        except (KeyError, IndexError, TypeError):
+            raise _vault_error("The stored archive parts are incomplete.") from None
+        try:
+            checked = _validate_part_list(path, sf["size"], sf["part_size"], raw_parts,
+                                          message_ids=True)
+        except Exception:
+            raise _vault_error("The stored archive parts don't match its sealed snapshot.") from None
+        parts_no_msg = [{k: p[k] for k in ("idx", "offset", "size", "sha256")} for p in checked]
+        if parts_digest(parts_no_msg) != sf["parts_sha256"]:
+            raise _vault_error("The stored archive parts don't match its sealed snapshot.")
+        file_doc = make_v2_file(path, sf["size"], sf["sha256"], sf["git_sha1"],
+                                sf["part_size"], parts_no_msg)
+        if file_doc["part_count"] != sf["part_count"] or \
+                file_doc["parts_sha256"] != sf["parts_sha256"]:
+            raise _vault_error("The stored archive parts don't match its sealed snapshot.")
+        manifest_files.append(file_doc)
+        for p in checked:
+            part_messages.append({"path": path, "idx": p["idx"],
+                                  "message_id": p["message_id"]})
+    storage = make_storage(channel, binding_revision, supersedes_manifest_sha256, part_messages)
+    doc = build_v2_manifest(archive_id, created, source, manifest_files, storage,
+                            repo_alias=repo_alias)
+    if doc["inventory_sha256"] != snap["inventory_sha256"]:
+        raise _vault_error("The sealed snapshot's inventory hash doesn't match its files.")
+    return doc
+
+
+def record_binding(db, archive_id: str, channel: int, binding_revision: int,
+                   manifest_sha256: str, manifest_message_id, supersedes_manifest_sha256,
+                   created_at: str | None = None) -> int:
+    archive_id = _require_uuid(archive_id, "The archive id")
+    channel = _int_field(channel, "The channel", minimum=_INT64_MIN)
+    revision = _int_field(binding_revision, "The binding revision", minimum=1)
+    manifest_sha256 = _require_sha256(manifest_sha256, "The manifest hash")
+    if manifest_message_id is not None:
+        manifest_message_id = _int_field(manifest_message_id, "The manifest message id", minimum=1)
+    if revision == 1:
+        if supersedes_manifest_sha256 is not None:
+            raise _vault_error("The first binding cannot supersede another manifest.")
+    else:
+        _require_sha256(supersedes_manifest_sha256, "The superseded manifest hash")
+    created_at = validate_timestamp(created_at or _now(), "The binding time")
+    cur = db.execute(
+        "INSERT INTO archive_storage_bindings(archive_id, binding_revision, storage_kind, "
+        "channel, manifest_message_id, manifest_sha256, supersedes_manifest_sha256, created_at) "
+        "VALUES(?,?,'telegram',?,?,?,?,?)",
+        (archive_id, revision, channel, manifest_message_id, manifest_sha256,
+         supersedes_manifest_sha256, created_at))
+    return cur.lastrowid
+
+
+def mark_snapshot_stored(db, archive_id: str, manifest_sha256: str, when: str | None = None) -> None:
+    archive_id = _require_uuid(archive_id, "The archive id")
+    manifest_sha256 = _require_sha256(manifest_sha256, "The manifest hash")
+    when = validate_timestamp(when or _now(), "The snapshot time")
+    db.execute("UPDATE archive_snapshots SET manifest_version=2, manifest_sha256=?, state='stored', "
+               "last_verified_at=NULL, recorded_at=? WHERE archive_id=?",
+               (manifest_sha256, when, archive_id))
+
+
+# ---------------------------------------------------------------- manifest import
+
+def _insert_manifest_rows(db, model_id: int, files: list, message_ids: dict) -> None:
+    for f in files:
+        cur = db.execute(
+            "INSERT INTO files(model_id, path, size, sha256, git_sha1, part_size) "
+            "VALUES(?,?,?,?,?,?)",
+            (model_id, f["path"], f["size"], f["sha256"], f["git_sha1"], f["part_size"]))
+        file_id = cur.lastrowid
+        for p in f["parts"]:
+            message_id = message_ids.get((f["path"], p["idx"]))
+            if message_id is None:
+                raise _vault_error("The manifest is missing a part message.")
+            db.execute("INSERT INTO parts VALUES(?,?,?,?,?,?)",
+                       (file_id, p["idx"], p["offset"], p["size"], p["sha256"], message_id))
+
+
+def _insert_snapshot(db, *, model_id: int, archive_id: str, repo: str, commit_id: str,
+                     license, gated, created_at: str, manifest_version: int,
+                     manifest_sha256, inventory_sha256, state: str, recorded_at: str,
+                     files: list) -> None:
+    file_count = len(files)
+    part_count = sum(f["part_count"] for f in files)
+    total_bytes = sum(f["size"] for f in files)
+    _int_field(part_count, "The archive part count", minimum=0)
+    _int_field(total_bytes, "The archive total size", minimum=0)
+    db.execute(
+        "INSERT INTO archive_snapshots(archive_id, model_id, repo, commit_id, license, "
+        "source_provider, gated, created_at, manifest_version, manifest_sha256, "
+        "inventory_sha256, file_count, part_count, total_bytes, state, last_verified_at, "
+        "recorded_at) VALUES(?,?,?,?,?,'huggingface',?,?,?,?,?,?,?,?,?,NULL,?)",
+        (archive_id, model_id, repo, commit_id, license, gated, created_at, manifest_version,
+         manifest_sha256, inventory_sha256, file_count, part_count, total_bytes, state,
+         recorded_at))
+    for f in files:
+        db.execute(
+            "INSERT INTO archive_snapshot_files(archive_id, path, path_key, size, sha256, "
+            "git_sha1, part_size, part_count, parts_sha256) VALUES(?,?,?,?,?,?,?,?,?)",
+            (archive_id, f["path"], path_key(f["path"]), f["size"], f["sha256"],
+             f["git_sha1"], f["part_size"], f["part_count"], f["parts_sha256"]))
+
+
+def import_v1_manifest(db, info: dict) -> int:
+    if info.get("manifest_version") != 1:
+        raise _vault_error("That isn't a version 1 manifest.")
+    repo, revision, license_, channel = info["repo"], info["revision"], info["license"], info["channel"]
+    created = info["created_at"]
+    if db.execute("SELECT 1 FROM models WHERE repo=? AND commit_id=? AND channel=?",
+                  (repo, revision, channel)).fetchone():
+        raise _vault_error("That model is already in the catalogue.")
+    cur = db.execute(
+        "INSERT INTO models(repo, commit_id, license, channel, created, status) "
+        "VALUES(?,?,?,?,?,'stored')", (repo, revision, license_, channel, created))
+    model_id = cur.lastrowid
+    messages = {(f["path"], p["idx"]): p["message_id"]
+                for f in info["files"] for p in f["parts"]}
+    _insert_manifest_rows(db, model_id, info["files"], messages)
+    archive_id = str(uuid.uuid4())
+    _insert_snapshot(db, model_id=model_id, archive_id=archive_id, repo=repo,
+                     commit_id=revision, license=license_, gated=None, created_at=created,
+                     manifest_version=1, manifest_sha256=None, inventory_sha256=None,
+                     state="stored", recorded_at=_now(), files=info["files"])
+    return model_id
+
+
+def import_v2_manifest(db, info: dict) -> int:
+    if info.get("manifest_version") != 2:
+        raise _vault_error("That isn't a version 2 manifest.")
+    archive_id = info["archive_id"]
+    manifest_sha = info["manifest_sha256"]
+    inventory = info["inventory_sha256"]
+    existing = snapshot_by_id(db, archive_id)
+    if existing is not None:
+        latest = latest_binding(db, archive_id)
+        existing_hash = existing["manifest_sha256"]
+        if existing_hash is None and latest is not None:
+            existing_hash = latest["manifest_sha256"]
+        if existing_hash == manifest_sha and existing["inventory_sha256"] == inventory:
+            raise _vault_error("That model is already in the catalogue.")
+        raise _vault_error("That manifest conflicts with an archive already in the catalogue.")
+    repo, revision = info["repo"], info["revision"]
+    license_, channel = info["license"], info["channel"]
+    created = info["created_at"]
+    gated = 1 if info["gated"] else 0
+    cur = db.execute(
+        "INSERT INTO models(repo, commit_id, license, channel, created, status) "
+        "VALUES(?,?,?,?,?,'stored')", (repo, revision, license_, channel, created))
+    model_id = cur.lastrowid
+    messages = {(m["path"], m["idx"]): m["message_id"]
+                for m in info["storage"]["part_messages"]}
+    _insert_manifest_rows(db, model_id, info["files"], messages)
+    recorded = _now()
+    _insert_snapshot(db, model_id=model_id, archive_id=archive_id, repo=repo,
+                     commit_id=revision, license=license_, gated=gated, created_at=created,
+                     manifest_version=2, manifest_sha256=manifest_sha,
+                     inventory_sha256=inventory, state="stored", recorded_at=recorded,
+                     files=info["files"])
+    record_binding(db, archive_id=archive_id, channel=channel,
+                   binding_revision=info["storage"]["binding_revision"],
+                   manifest_sha256=manifest_sha, manifest_message_id=None,
+                   supersedes_manifest_sha256=info["storage"]["supersedes_manifest_sha256"],
+                   created_at=recorded)
+    return model_id
+
+
+# ---------------------------------------------------------------- sync outbox (local only)
+
+def enqueue_outbox(db, *, entity_kind: str, operation: str, entity_id: str,
+                   idempotency_key: str, payload: dict) -> bool:
+    """Insert one canonical allowlisted payload; repeated keys are no-ops."""
+    payload_bytes = canonical_bytes(payload)
+    payload_text = payload_bytes.decode("utf-8")
+    payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+    stamp = _now()
+    cur = db.execute(
+        "INSERT OR IGNORE INTO sync_outbox(id, entity_kind, entity_id, operation, "
+        "idempotency_key, payload, payload_sha256, state, attempts, next_attempt_at, "
+        "last_error, created_at, updated_at, published_at) "
+        "VALUES(?,?,?,?,?,?,?,'pending',0,NULL,NULL,?,?,NULL)",
+        (str(uuid.uuid4()), entity_kind, entity_id, operation, idempotency_key,
+         payload_text, payload_sha, stamp, stamp))
+    return cur.rowcount > 0
+
+
+def build_archive_record_payload(db, archive_id: str) -> dict:
+    archive_id = _require_uuid(archive_id, "The archive id")
+    snap = snapshot_by_id(db, archive_id)
+    if snap is None:
+        raise _vault_error("This archive has no snapshot.")
+    if snap["state"] == "incomplete" or snap["manifest_version"] != 2 \
+            or snap["inventory_sha256"] is None:
+        raise _vault_error("Only a complete v2 archive can be published.")
+    source = _snapshot_source(snap)
+    files = snapshot_files(db, archive_id)
+    payload = {
+        "archive_id": archive_id,
+        "source": {
+            "provider": "huggingface",
+            "repo": source["repo"],
+            "repo_key": repo_key(source["repo"]),
+            "revision": source["revision"],
+            "license": source["license"],
+            "gated": source["gated"],
+        },
+        "manifest_version": 2,
+        "created_at": snap["created_at"],
+        "inventory_sha256": snap["inventory_sha256"],
+        "file_count": snap["file_count"],
+        "part_count": snap["part_count"],
+        "total_bytes": snap["total_bytes"],
+        "files": [
+            {
+                "path": f["path"],
+                "path_key": f["path_key"],
+                "size_bytes": f["size"],
+                "sha256": f["sha256"],
+                "git_sha1": f["git_sha1"],
+                "part_size": f["part_size"],
+                "part_count": f["part_count"],
+                "parts_sha256": f["parts_sha256"],
+            }
+            for f in files
+        ],
+    }
+    return payload
+
+
+def validate_archive_record_payload(payload) -> dict:
+    _exact_keys(payload, ("archive_id", "source", "manifest_version", "created_at",
+                          "inventory_sha256", "file_count", "part_count", "total_bytes",
+                          "files"), "The archive record payload")
+    _require_uuid(payload["archive_id"], "The payload archive id")
+    source = payload["source"]
+    _exact_keys(source, ("provider", "repo", "repo_key", "revision", "license", "gated"),
+                "The payload source")
+    if source["provider"] != "huggingface":
+        raise _vault_error("The payload provider must be huggingface.")
+    repo = validate_repo(source["repo"])
+    if not isinstance(source["repo_key"], str) or source["repo_key"] != repo_key(repo):
+        raise _vault_error("The payload repository key is invalid.")
+    _require_sha1(source["revision"], "The payload revision")
+    if source["license"] is not None and not isinstance(source["license"], str):
+        raise _vault_error("The payload license is invalid.")
+    if not isinstance(source["gated"], bool):
+        raise _vault_error("The payload gated flag is invalid.")
+    if not _is_int(payload["manifest_version"]) or payload["manifest_version"] != 2:
+        raise _vault_error("The payload manifest version is invalid.")
+    validate_timestamp(payload["created_at"], "The payload creation time")
+    _require_sha256(payload["inventory_sha256"], "The payload inventory hash")
+    file_count = _int_field(payload["file_count"], "The payload file count", minimum=0)
+    part_count = _int_field(payload["part_count"], "The payload part count", minimum=0)
+    total_bytes = _int_field(payload["total_bytes"], "The payload total size", minimum=0)
+    raw_files = payload["files"]
+    if not isinstance(raw_files, list) or not raw_files:
+        raise _vault_error("The payload has no files.")
+    files = []
+    seen = set()
+    for f in raw_files:
+        _exact_keys(f, ("path", "path_key", "size_bytes", "sha256", "git_sha1",
+                        "part_size", "part_count", "parts_sha256"), "A payload file")
+        path = validate_source_path(f["path"])
+        key = path_key(path)
+        if key in seen:
+            raise _vault_error("The payload lists two files with the same Windows name.")
+        seen.add(key)
+        if not isinstance(f["path_key"], str) or f["path_key"] != key:
+            raise _vault_error("The payload path key is invalid.")
+        size = _int_field(f["size_bytes"], f"The payload size of {path!r}", minimum=0)
+        _require_sha256(f["sha256"], f"The payload SHA-256 of {path!r}")
+        if f["git_sha1"] is not None:
+            _require_sha1(f["git_sha1"], f"The payload git hash of {path!r}")
+        part_size = _int_field(f["part_size"], f"The payload part size of {path!r}", minimum=1)
+        parts = _int_field(f["part_count"], f"The payload part count of {path!r}", minimum=0)
+        if parts != _part_count(size, part_size):
+            raise _vault_error(f"The payload part count of {path!r} doesn't match its size.")
+        _require_sha256(f["parts_sha256"], f"The payload parts hash of {path!r}")
+        files.append(f)
+    paths = [f["path"] for f in files]
+    if paths != sorted(paths):
+        raise _vault_error("The payload files aren't sorted by path.")
+    if file_count != len(files) or part_count != sum(int(f["part_count"]) for f in files) \
+            or total_bytes != sum(int(f["size_bytes"]) for f in files):
+        raise _vault_error("The payload totals don't match its files.")
+    return payload
+
+
+def safe_enqueue_archive_record(db, archive_id: str) -> bool:
+    """Queue one archive.record row; an unsafe/failed payload never blocks local work."""
+    try:
+        payload = build_archive_record_payload(db, archive_id)
+        validate_archive_record_payload(payload)
+        return enqueue_outbox(db, entity_kind="archive", operation="record",
+                              entity_id=archive_id,
+                              idempotency_key=f"archive.record:{archive_id}", payload=payload)
+    except Exception:
+        return False
