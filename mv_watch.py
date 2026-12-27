@@ -14,7 +14,7 @@ KNOWN_REPO = "openai-community/gpt2"
 
 WORDS = {"live": "live", "changed": "changed", "gone": "gone or private", "unknown": "unknown",
          "archived": "archived", "verified": "verified", "damaged": "damaged", "repaired": "repaired",
-         "copied": "second copy", "imported": "imported"}
+         "copied": "second copy", "imported": "imported", "synced": "synced"}
 
 SENTENCES = {"live": "is still online and unchanged", "changed": "has changed since you archived it",
              "gone": "is gone or private", "unknown": "couldn't be checked just now"}

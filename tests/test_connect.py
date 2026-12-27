@@ -263,7 +263,7 @@ def test_a_pasted_link_ends_up_in_the_channel(helper):
     assert helper.get("/api/vault")[1]["models"][0]["status"] == "verified"
 
 
-@pytest.mark.parametrize("action", ["restore", "export", "repair", "copies", "check", "mirror", "setup", "", None])
+@pytest.mark.parametrize("action", ["export", "repair", "copies", "check", "mirror", "setup", "", None])
 def test_the_site_cannot_run_anything_else(helper, tmp_path, action):
     db = mv.open_db()
     with db:
@@ -272,6 +272,139 @@ def test_the_site_cannot_run_anything_else(helper, tmp_path, action):
     status, reply = helper.post("/api/jobs", {"action": action, "id": 1, "folder": str(tmp_path), "replace": True})
     assert status == 403 and "website" in reply["error"]
     assert helper.get("/api/job")[1]["job"] is None
+
+
+def test_the_site_can_sync(helper):
+    assert helper.post("/api/jobs", ARCHIVE)[0] == 200
+    helper.wait()
+    mv.DB_FILE.unlink()
+    assert helper.post("/api/jobs", {"action": "sync"})[0] == 200
+    assert "Added 1 model" in helper.wait()["message"]
+    assert helper.get("/api/vault")[1]["models"][0]["repo"] == "owner/tiny-abliterated"
+
+
+# ---------------------------------------------------------------- downloading a stored model
+
+@pytest.fixture
+def downloads(helper, tmp_path, monkeypatch):
+    """The helper with one stored model, and a stand-in for this computer's Downloads folder."""
+    folder = tmp_path / "Downloads"
+    folder.mkdir()
+    monkeypatch.setattr(mv_connect, "downloads_folder", lambda: folder)
+    assert helper.post("/api/jobs", ARCHIVE)[0] == 200
+    assert helper.wait()["state"] == "done"
+    helper.folder = folder
+    helper.vault.shown.clear()
+    return helper
+
+
+DOWNLOAD = {"action": "restore", "id": 1}
+
+
+def test_a_stored_model_is_downloaded_to_this_computer(downloads):
+    assert downloads.post("/api/jobs", DOWNLOAD)[0] == 200
+    job = downloads.wait()
+    target = downloads.folder / "ModelVault" / "owner_tiny-abliterated"
+    assert job["state"] == "done" and str(target) in job["message"] and "Downloading" in job["title"]
+    files = downloads.vault.hub.repos["owner/tiny-abliterated"].files
+    for name in ("config.json", "README.md", "tiny-Q4_K_M.gguf"):
+        assert (target / name).read_bytes() == files[name]
+
+
+def test_the_owner_sees_what_is_downloaded_and_where(downloads):
+    downloads.post("/api/jobs", DOWNLOAD)
+    [asked] = downloads.vault.shown
+    assert "owner/tiny-abliterated" in asked and "8.0 MB" in asked and str(downloads.folder) in asked
+    assert "free" in asked
+    downloads.wait()
+    downloads.post("/api/jobs", DOWNLOAD)
+    assert len(downloads.vault.shown) == 2, "every download asks again"
+
+
+def test_saying_no_downloads_nothing(downloads):
+    downloads.vault.answer = False
+    status, reply = downloads.post("/api/jobs", DOWNLOAD)
+    assert status == 409 and "nothing was downloaded" in reply["error"]
+    assert list(downloads.folder.iterdir()) == []
+
+
+def test_the_site_cannot_choose_the_folder_or_replace_files(downloads, tmp_path):
+    evil = tmp_path / "Startup"
+    body = {**DOWNLOAD, "folder": str(evil), "replace": True, "from": "original"}
+    assert downloads.post("/api/jobs", body)[0] == 200
+    assert downloads.wait()["state"] == "done" and not evil.exists()
+    mine = downloads.folder / "ModelVault" / "owner_tiny-abliterated" / "config.json"
+    mine.write_text("my own changes", "utf-8")
+    assert downloads.post("/api/jobs", body)[0] == 200
+    job = downloads.wait()
+    assert job["state"] == "failed" and "nothing was changed" in job["message"].lower()
+    assert mine.read_text("utf-8") == "my own changes"
+
+
+@pytest.mark.parametrize("number", [99, "1", None, True, "../x"])
+def test_only_models_in_the_vault_can_be_downloaded(downloads, number):
+    assert downloads.post("/api/jobs", {"action": "restore", "id": number})[0] == 400
+    assert downloads.vault.shown == []
+
+
+def test_an_unfinished_model_is_not_offered(downloads):
+    db = mv.open_db()
+    with db:
+        db.execute("UPDATE models SET status='incomplete'")
+    db.close()
+    status, reply = downloads.post("/api/jobs", DOWNLOAD)
+    assert status == 400 and "finished" in reply["error"] and downloads.vault.shown == []
+
+
+def test_only_one_question_at_a_time(downloads, monkeypatch):
+    asked, answer = threading.Event(), threading.Event()
+
+    def slow(text):
+        downloads.vault.shown.append(text)
+        asked.set()
+        return answer.wait(20)
+    monkeypatch.setattr(mv_connect, "ask_owner", slow)
+    replies = []
+    first = threading.Thread(target=lambda: replies.append(downloads.post("/api/jobs", DOWNLOAD)))
+    first.start()
+    assert asked.wait(10)
+    status, reply = downloads.post("/api/jobs", DOWNLOAD)
+    assert status == 409 and "question" in reply["error"]
+    assert downloads.get("/api/vault")[0] == 200, "the page keeps working while the question is open"
+    monkeypatch.setattr(mv_connect, "IDLE_SECONDS", 0)
+    time.sleep(0.3)
+    assert downloads.thread.is_alive(), "an open question isn't idle"
+    monkeypatch.setattr(mv_connect, "IDLE_SECONDS", 900)
+    answer.set()
+    first.join(10)
+    assert replies[0][0] == 200 and len(downloads.vault.shown) == 1
+    assert downloads.wait()["state"] == "done"
+
+
+def test_a_running_transfer_is_not_interrupted_by_a_question(downloads, monkeypatch):
+    monkeypatch.setenv("FAKE_PAUSE", "2")
+    downloads.post("/api/jobs", {**ARCHIVE, "picks": ["tiny-Q8_0.gguf"]})
+    assert downloads.post("/api/jobs", DOWNLOAD)[0] == 409
+    assert downloads.vault.shown == []
+    downloads.post("/api/job/stop", {})
+    downloads.wait()
+
+
+def test_two_versions_of_a_model_get_their_own_folders(downloads):
+    db = mv.open_db()
+    with db:
+        db.execute("INSERT INTO models VALUES(2,'owner/tiny-abliterated',?,NULL,-1,'2026-12-01','stored',NULL,NULL)",
+                   ("d" * 40,))
+    db.close()
+    downloads.post("/api/jobs", DOWNLOAD)
+    assert downloads.wait()["state"] == "done"
+    assert (downloads.folder / "ModelVault" / "cccccccc" / "owner_tiny-abliterated" / "config.json").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_windows_says_where_downloads_go():
+    folder = mv_connect.downloads_folder()
+    assert folder.is_absolute() and folder.parent.is_dir()
 
 
 @pytest.mark.parametrize("method, path", [("GET", "/"), ("GET", "/app.js"), ("GET", "/api/nothing"),

@@ -31,6 +31,7 @@ FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
 BODY_LIMIT = 100_000
+FEATURES = ["sync", "download"]      # the website may be newer than the ModelVault on this computer
 # As options, because the Python that comes with the Windows setup file ignores PYTHON... variables.
 PYTHON_OPTIONS = ["-u", "-X", "utf8"]
 HEADERS = {
@@ -155,6 +156,8 @@ def job_command(db, body: dict) -> tuple[str, list[str]]:
              "Choose which files to archive.")
         return f"Storing {repo}", ["archive", f"https://huggingface.co/{repo}/tree/{commit}", "--yes",
                                      *(f"--pick={p}" for p in picks)]
+    if action == "sync":
+        return "Reading the channel", ["sync"]
     need(action in ("continue", "verify", "check", "repair", "copies", "restore", "export"), "Unknown action.")
     m = known_model(db, body)
     name, number = m["repo"], str(m["id"])
@@ -182,7 +185,7 @@ def telegram_ready() -> bool:
 def get_vault(_query) -> dict:
     db = mv.open_db()
     try:
-        return {"connected": telegram_ready(), "models": mv.summaries(db), "marks": mv_search.marked(db)}
+        return {"features": FEATURES, "connected": telegram_ready(), "models": mv.summaries(db), "marks": mv_search.marked(db)}
     finally:
         db.close()
 

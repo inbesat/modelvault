@@ -22,6 +22,7 @@ this computer's disk unless you run `restore`.
     python modelvault.py mark <link>           mark as important (also: unmark, marks)
     python modelvault.py web                   the same things on a local web page
     python modelvault.py schedule              check the originals every day (asks first)
+    python modelvault.py sync                  add models other computers stored in the channel
     python modelvault.py import <manifest.json>   rebuild a lost catalogue entry
 """
 from __future__ import annotations
@@ -1165,8 +1166,14 @@ def plan_restore(folder: Path, files, replace: bool) -> list[tuple]:
         print("These files already exist but are not the archived version:")
         for t in different:
             print(f"  {shown(t)}")
-        if input("Replace them? [y/N] ").strip().lower() not in ("y", "yes"):
-            raise VaultError("Nothing was changed. You can restore to another folder instead.")
+        try:
+            answer = input("Replace them? [y/N] ")
+        except EOFError:      # started from a web page, where nobody can type
+            answer = ""
+            print()
+        if answer.strip().lower() not in ("y", "yes"):
+            raise VaultError("Files with the same names but other contents are already there, so nothing was changed. "
+                             f"Move them out of {folder}, or restore to another folder.")
     folder.mkdir(parents=True, exist_ok=True)
     need = sum(f["size"] for f, _, _ in todo)
     started = sum(p.stat().st_size for _, _, p in todo if p.exists())
@@ -1317,6 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
                    metavar="HH:MM", help="when to check each day (default 12:00)")
     s.add_argument("--remove", action="store_true", help="remove the daily check")
     s.set_defaults(run=later("mv_schedule", "cmd_schedule"))
+    sub.add_parser("sync").set_defaults(run=later("mv_sync", "cmd_sync"))
     s = sub.add_parser("import")
     s.add_argument("manifest")
     s.set_defaults(run=cmd_import)
@@ -1325,7 +1333,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
             "check", "history", "repair", "search", "mark", "unmark", "marks",
-            "export", "mirror", "copies", "web", "connect", "open", "schedule"}
+            "export", "mirror", "copies", "web", "connect", "open", "schedule", "sync"}
 
 
 def main(argv: list[str] | None = None) -> int:

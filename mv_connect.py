@@ -2,7 +2,8 @@
 
 A website can't start programs, so `connect` teaches Windows the modelvault:// link once.
 The site's button opens that link, the owner allows it, and a small server with no window
-answers on 127.0.0.1. It only answers that site, and only to store, verify and look things up.
+answers on 127.0.0.1. It only answers that site, and only to store, verify, sync and look things up.
+It can also save a stored model to the Downloads folder, but asks on this computer every time.
 """
 from __future__ import annotations
 
@@ -11,9 +12,11 @@ import http.client
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -28,7 +31,7 @@ except ImportError:
 PORT = 8391                      # web/app.js and web/vercel.json name it too
 IDLE_SECONDS = 15 * 60           # an open page asks more often than this
 KEY = r"Software\Classes\modelvault"
-ACTIONS = ("archive", "continue", "verify")
+ACTIONS = ("archive", "continue", "verify", "sync")      # "restore" is separate, because it asks first
 
 
 def on_windows() -> bool:
@@ -101,7 +104,8 @@ def cmd_connect(args) -> None:
             for name, value in values.items():
                 winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
     print(f"Ready. Open {site} on this computer and click Connect to PC.\n"
-          "Only that website can use ModelVault here, and it can't delete, replace or restore anything.\n"
+          "Only that website can use ModelVault here. It can't delete or replace anything, and ModelVault asks you "
+          "before it saves a model on this computer.\n"
           "To undo this: python modelvault.py connect --remove")
     if not mv.CONFIG.exists():
         print("Telegram isn't connected on this computer yet. Run: python modelvault.py setup")
@@ -121,6 +125,30 @@ def ask_owner(text: str) -> bool:
 
 def tell_owner(text: str) -> None:
     message_box(text, 0x40)
+
+
+def downloads_folder() -> Path:
+    """Where Windows keeps this person's downloads, which may be on another drive."""
+    usual = Path.home() / "Downloads"
+    if not on_windows():
+        return usual
+    import ctypes
+    from ctypes import wintypes
+    ask = ctypes.windll.shell32.SHGetKnownFolderPath
+    ask.argtypes = [ctypes.c_char_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)]
+    found = ctypes.c_wchar_p()
+    failed = ask(uuid.UUID("374de290-123f-4565-9164-39c4925e467b").bytes_le, 0, None, ctypes.byref(found))
+    try:
+        return usual if failed or not found.value else Path(found.value)
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(found)
+
+
+def download_folder(db, m) -> Path:
+    """The folder to hand to `restore`. Two versions of one model must not share it."""
+    folder = downloads_folder() / "ModelVault"
+    versions = db.execute("SELECT COUNT(DISTINCT commit_id) FROM models WHERE repo=?", (m["repo"],)).fetchone()[0]
+    return folder / m["commit_id"][:8] if versions > 1 else folder
 
 
 def helper_running() -> bool:
@@ -150,7 +178,8 @@ def cmd_open(args) -> int:
     if code not in now["allowed"]:
         if not ask_owner(f"Allow {now['site']} to use ModelVault on this computer?\n\n"
                          "It can store Hugging Face models in your Telegram channel, verify them and list them. "
-                         "It can't delete, replace or restore anything.\n\n"
+                         "It can't delete or replace anything, and ModelVault asks you again before it saves a "
+                         "model on this computer.\n\n"
                          "Choose No if you didn't just click Connect to PC."):
             return 1
         save_settings({**now, "allowed": [*now["allowed"], code][-10:]})
@@ -198,11 +227,39 @@ class SiteHandler(mv_web.Handler):
             self.send_header(name, value)
         self.end_headers()
 
+    def download(self, body: dict) -> None:
+        """Save a stored model on this computer. The site only names it: the folder is chosen here."""
+        if self.server.jobs.busy():
+            raise mv_web.Refused(409, "Something is already running. Wait for it to finish, or stop it first.")
+        db = mv.open_db()
+        try:
+            m = mv_web.known_model(db, body)
+            mv_web.need(m["status"] != "incomplete", "This model isn't finished yet, so it can't be downloaded.")
+            size, folder = sum(f["size"] for f in mv.model_files(db, m["id"])), download_folder(db, m)
+        finally:
+            db.close()
+        if not self.server.asking.acquire(blocking=False):
+            raise mv_web.Refused(409, "ModelVault is already showing a question on this PC. Answer that one first.")
+        try:
+            drive = folder.anchor
+            free = f" ({drive} has {mv.human(shutil.disk_usage(drive).free)} free)" if os.path.exists(drive) else ""
+            if not ask_owner(f"Download {m['repo']} to this computer?\n\n"
+                             f"Size: {mv.human(size)}{free}\nFolder: {mv.restore_folder(str(folder), m)}\n\n"
+                             "Choose No if you didn't just click Download on the website."):
+                raise mv_web.Refused(409, "You chose No on this PC, so nothing was downloaded.")
+            self.server.jobs.start(f"Downloading {m['repo']}", ["restore", str(m["id"]), str(folder)])
+        finally:
+            self.server.last_used = time.monotonic()
+            self.server.asking.release()
+
     def act(self, body: dict) -> dict:
         if self.path == "/api/disconnect":
             if self.server.jobs.busy():
                 raise mv_web.Refused(409, "A transfer is running. Wait for it to finish, or stop it first.")
             self.server.close_soon()
+            return {}
+        if self.path == "/api/jobs" and body.get("action") == "restore":
+            self.download(body)
             return {}
         if self.path == "/api/jobs" and body.get("action") not in ACTIONS:
             raise mv_web.Refused(403, "The website can't do that. Use the terminal on this computer.")
@@ -215,6 +272,7 @@ class SiteServer(mv_web.Server):
     def __init__(self, port: int):
         super().__init__(port, SiteHandler)
         self.last_used, self.closing = time.monotonic(), False
+        self.asking = threading.Lock()      # held while a question is on the screen
 
     def close_soon(self) -> None:
         if not self.closing:
@@ -222,7 +280,7 @@ class SiteServer(mv_web.Server):
             threading.Thread(target=self.shutdown, daemon=True).start()
 
     def service_actions(self) -> None:
-        if self.jobs.busy():
+        if self.jobs.busy() or self.asking.locked():
             self.last_used = time.monotonic()
         elif time.monotonic() - self.last_used > IDLE_SECONDS:
             self.close_soon()

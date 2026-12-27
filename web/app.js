@@ -174,10 +174,11 @@ async function followJob() {
   }
 }
 
-async function start(body, errorBox) {
-  errorBox.replaceChildren();
+async function start(body, errorBox, waiting) {
+  errorBox.replaceChildren(...(waiting ? [h("p", {}, waiting)] : []));
   try {
     await api("/api/jobs", body);
+    errorBox.replaceChildren();
     dismissed = false;
     await followJob();
     byId("job").scrollIntoView({ block: "start" });
@@ -186,10 +187,17 @@ async function start(body, errorBox) {
   }
 }
 
-function starter(text, body, errorBox, main) {
+function starter(text, body, errorBox, main, waiting) {
   return h("button", { type: "button", class: main && "main", "data-starts": "1",
     disabled: Boolean(job && job.state === "running"),
-    onclick: () => start(typeof body === "function" ? body() : body, errorBox) }, text);
+    onclick: () => start(typeof body === "function" ? body() : body, errorBox, waiting) }, text);
+}
+
+function downloader(m, errorBox, main) {
+  const button = starter(main ? `Download ${human(m.size)} to this PC` : "Download", { action: "restore", id: m.id }, errorBox, main,
+    "ModelVault is asking you on this PC. Choose Yes there to start the download.");
+  if (!main) button.setAttribute("aria-label", `Download ${m.repo} to this PC`);
+  return button;
 }
 
 byId("job-stop").addEventListener("click", async (e) => {
@@ -213,6 +221,7 @@ byId("job-close").addEventListener("click", () => {
 // ---------------------------------------------------------------- connecting the website to this PC
 
 let connected = !SITE;
+let features = [];     // what the ModelVault on this PC can do. Versions before Sync don't say.
 const onFind = () => location.hash.startsWith("#/find");
 
 function showConnection() {
@@ -237,7 +246,7 @@ function lost() {
 async function tryConnection() {
   if (!token) return false;
   try {
-    await api("/api/vault");
+    features = (await api("/api/vault")).features || [];
   } catch (e) {
     if (e instanceof NotConnected) return false;
     throw e;
@@ -359,17 +368,34 @@ function telegramNote() {
     h("div", { class: "next" }, button, status));
 }
 
+function updateNote() {
+  return h("div", { class: "note" }, h("p", {}, h("strong", {}, "Update ModelVault on this PC to sync and download models.")),
+    h("p", {}, "Click Disconnect above, then open the new setup file. It keeps your Telegram login and your list of models."),
+    h("a", { class: "button plain", href: DOWNLOAD }, "Download the update"));
+}
+
 async function vaultPage() {
   const v = await api("/api/vault");
   const saved = new Set(v.models.map((m) => m.repo));
   const wanted = Object.keys(v.marks).filter((repo) => !saved.has(repo));
+  const errors = h("div", { role: "alert" });
+  const canSync = features.includes("sync") || !SITE;
+  const row = (m) => {
+    const problem = h("div", { role: "alert" });
+    return h("li", {}, h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)), strip(m), facts(m),
+      SITE && features.includes("download") && m.status !== "incomplete" && h("div", { class: "actions" }, downloader(m, problem)), problem);
+  };
   return [
     h("h1", {}, "Your vault"),
     v.connected ? linkForm() : telegramNote(),
+    !canSync && updateNote(),
+    v.connected && canSync && h("div", { class: "next" }, starter("Sync", { action: "sync" }, errors),
+      h("p", { class: "muted" }, "Adds models that another PC stored in your channel.")),
+    errors,
     v.models.length === 0
-      ? h("p", { class: "muted" }, v.connected ? "Nothing is stored yet. Paste a link above to choose what to store." : "Nothing is stored yet.")
-      : h("ul", { class: "models" }, v.models.slice().reverse().map((m) => h("li", {},
-        h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)), strip(m), facts(m)))),
+      ? h("p", { class: "muted" }, v.connected ? "No models are on this PC's list yet. Paste a link above to store one, or click Sync if another PC already has."
+        : "No models are on this PC's list yet.")
+      : h("ul", { class: "models" }, v.models.slice().reverse().map(row)),
     wanted.length > 0 && h("section", {}, h("h2", {}, "Marked important, not archived"),
       h("ul", { class: "models" }, wanted.map((repo) => h("li", {}, h("a", { href: addLink(repo) }, repo))))),
   ];
@@ -459,6 +485,15 @@ function restoreSection(m, errors) {
     h("p", { class: "muted" }, "A second copy, such as one on an external drive, is read back to check the drive and remembered for later restores and repairs."));
 }
 
+function downloadSection(m) {
+  const problem = h("div", { role: "alert" });
+  return h("section", {}, h("h2", {}, "Download"),
+    features.includes("download")
+      ? [h("p", {}, "Saves the model to the ModelVault folder in your Downloads and checks every file. ModelVault asks you on this PC first."),
+        h("div", { class: "actions" }, downloader(m, problem, true)), problem]
+      : updateNote());
+}
+
 async function modelPage(query) {
   const m = await api(`/api/model?id=${encodeURIComponent(query.get("id") || "")}`);
   const errors = h("div", { role: "alert" });
@@ -472,9 +507,7 @@ async function modelPage(query) {
   } }, m.important ? "Remove the important mark" : "Mark as important");
   return [
     h("h1", {}, m.repo), facts(m), strip(m, true), nextStep(m, errors), errors,
-    SITE && m.status !== "incomplete" && h("section", {}, h("h2", {}, "Restore"),
-      h("p", {}, "This website can only store and check models. To get this one back, run this in the terminal on this PC:"),
-      h("p", {}, h("code", {}, `.venv\\Scripts\\python modelvault.py restore ${m.id} E:\\restored`))),
+    SITE && m.status !== "incomplete" && downloadSection(m),
     !SITE && m.status !== "incomplete" && restoreSection(m, errors),
     !SITE && m.status !== "incomplete" && h("section", {}, h("h2", {}, "Second copies"),
       m.copies.length === 0 ? h("p", {}, "None yet. To make one on a drive, use the restore section above.")

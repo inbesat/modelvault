@@ -39,12 +39,12 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - Build phases in order. Each phase: tests, code, full test run, the PDF's "Done when"
   line, commit.
 - On 26 December 2026 the owner chose to build Phases 1 to 5 before the 2 GB self-test.
-  Passed for real (personal account): setup, a 100 MB self-test, and archive, verify and
-  restore of an 88.8 MB model. Not yet run: `selftest --mb 2000`.
+  Passed for real (personal account): setup, self-tests of 100 MB and 2 GB, and archive, verify and
+  restore of an 88.8 MB model.
 - Improve `modelvault.py`; do not rewrite it. New features go in small modules beside it.
   `mv_watch` check, history, repair; `mv_search` search and marks; `mv_copies` mirror, export and
   reading from any copy; `mv_web` + `web/` local page; `mv_schedule` daily check;
-  `mv_connect` the website's Connect button.
+  `mv_connect` the website's Connect button; `mv_sync` adds models other PCs stored in the channel.
 - On 27 December 2026 the owner approved a public website, listed under "Not now" in the PDF. It is `web/`
   as static files. All work happens on the visitor's own PC through `mv_connect`. Putting it online still
   needs the owner's go-ahead. Remote workers are still "Not now".
@@ -52,7 +52,9 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - The web page starts the same commands as separate processes. Don't reimplement them there.
 - `web/search.js` asks Hugging Face for models from the browser. `tests/test_hub_search.py` runs it in Node.
 - `web/app.js` serves both pages; `SITE` in it is true on the website. The website may only store, continue,
-  verify and look things up. Keep `ACTIONS` in `mv_connect.py` that short.
+  verify, sync and look things up. Keep `ACTIONS` in `mv_connect.py` that short.
+- On 27 December 2026 the owner approved downloading a stored model from the website. The helper asks on the PC every
+  time and picks the folder itself. Never let the website choose the folder or replace files.
 - On 27 December 2026 the owner approved a Telegram setup page and a Windows setup file. `mv_setup.py` serves
   `setup-page/` on 127.0.0.1 only. Never put boxes for login details in `web/`, which is public. The owner may type
   login details there as well as in the terminal, but still never in the chat.

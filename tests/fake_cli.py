@@ -9,6 +9,7 @@ import os
 import pickle
 import random
 import sys
+import time
 from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
@@ -87,5 +88,8 @@ if __name__ == "__main__":
         import mv_web
         mv_connect.PORT = int(os.environ["FAKE_SITE_PORT"])
         mv_web.SCRIPT = Path(__file__)
+        # A demo must not write to the real Downloads folder or put a real question on the screen.
+        mv_connect.downloads_folder = lambda: mv.HOME / "Downloads"
+        mv_connect.ask_owner = lambda text: print(f"[would ask]\n{text}", flush=True) or time.sleep(3) or True
     mv.stop_on_break()
     sys.exit(mv.main())

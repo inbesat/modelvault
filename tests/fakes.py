@@ -83,12 +83,18 @@ class FakeClient:
             data, name = file.read(), file.name
             size = len(data)
         mid = max(tg.messages, default=100) + 1
-        tg.messages[mid] = SimpleNamespace(id=mid, name=name, caption=caption, data=data,
+        tg.messages[mid] = SimpleNamespace(id=mid, name=name, caption=caption, raw_text=caption, data=data,
                                            document=SimpleNamespace(size=size))
         return tg.messages[mid]
 
     async def get_messages(self, channel, ids):
         return [self.tg.messages.get(i) for i in ids]
+
+    async def iter_messages(self, channel, *, search):
+        """Newest first, and whole words only, like Telegram's search."""
+        for m in sorted(self.tg.messages.values(), key=lambda m: -m.id):
+            if search.lower() in re.findall(r"\w+", m.raw_text.lower()):
+                yield m
 
     async def iter_download(self, message, *, offset=0, limit=None, request_size=mv.BLOCK):
         assert offset % 4096 == 0

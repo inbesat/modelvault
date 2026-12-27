@@ -1,12 +1,14 @@
 """Runs the transfer code through the real Telethon library, with a pretend server
 below it. Catches wrong use of Telethon; says nothing about the real Telegram."""
 import asyncio
+import json
 from datetime import datetime, timezone
 
 from telethon import TelegramClient, functions, types, utils
 from telethon.sessions import MemorySession
 
 import modelvault as mv
+import mv_sync
 from conftest import blob
 
 CHANNEL_ID = 12345
@@ -15,7 +17,7 @@ PEER = utils.get_peer_id(types.PeerChannel(CHANNEL_ID))
 
 class Server:
     def __init__(self):
-        self.blocks, self.documents, self.past_end = {}, {}, 0
+        self.blocks, self.documents, self.past_end, self.captions = {}, {}, 0, {}
 
     async def call(self, _sender, request, ordered=False, flood_sleep_threshold=None):
         if isinstance(request, list):
@@ -37,6 +39,11 @@ class Server:
             found = [self.message(i.id) if i.id in self.documents else types.MessageEmpty(i.id)
                      for i in request.id]
             return types.messages.ChannelMessages(1, len(found), found, [], [], [])
+        if isinstance(request, functions.messages.SearchRequest):
+            assert request.q == "MANIFEST"
+            ids = [i for i in sorted(self.documents, reverse=True) if not request.offset_id or i < request.offset_id]
+            found = [self.message(i, self.captions.get(i, "")) for i in ids[:request.limit]]
+            return types.messages.ChannelMessages(1, len(self.documents), found, [], [], [])
         if isinstance(request, functions.upload.GetFileRequest):
             data = self.documents[request.location.id]
             self.past_end += request.offset >= len(data)
@@ -116,4 +123,20 @@ def test_continuing_a_download_never_reads_past_the_end(tmp_path):
                                   part, out, mv.FileHash(len(data)), progress)
         assert target.read_bytes() == data
         assert server.past_end == 0
+    run(job)
+
+
+def test_manifests_are_found_through_real_telethon():
+    manifest = {"modelvault": 1, "repo": "owner/tiny", "commit": "c" * 40, "license": None, "channel": PEER,
+                "created": "2026-12-27T10:00:00+00:00",
+                "files": [{"path": "a.txt", "size": 3, "sha256": "a" * 64, "git_sha1": None, "part_size": mv.BLOCK,
+                           "parts": [{"idx": 0, "offset": 0, "size": 3, "sha256": "a" * 64, "message_id": 7}]}]}
+
+    async def job(client, server):
+        server.documents = {i: b"weights" for i in range(1, 251)}      # more than one page of results
+        for mid in (3, 240):
+            server.documents[mid] = json.dumps({**manifest, "license": str(mid)}).encode()
+            server.captions[mid] = "MANIFEST owner/tiny @ cccccccccccc\nKeep this message."
+        found, skipped = await mv_sync.channel_manifests(client, PEER)
+        assert [(mid, d["license"]) for mid, d in found] == [(3, "3"), (240, "240")] and skipped == 0
     run(job)

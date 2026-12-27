@@ -35,12 +35,14 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 **Find models** searches every public model on Hugging Face, on the website and on the local page. The icon beside a model copies its link, and **Store** opens its versions. Searching works before you connect, and on a phone.
 
-- The website can store, continue, verify, list and search. It can't delete, replace, repair or restore anything.
+- The website can store, continue, verify, sync, list and search. It can't delete, replace or repair anything.
+- **Sync** adds models that another PC stored in the channel to this PC's list. It only reads the channel. Models that are still uploading appear after they finish.
+- **Download** saves a stored model to `ModelVault` in this PC's Downloads folder and checks every file. ModelVault asks on the PC each time and shows the size, the free space and the folder. The website can't choose the folder or replace files that are already there. To use another folder, open the local page or run `restore`.
 - ModelVault runs in the background with no window. It closes when you click **Disconnect**, or after 15 minutes without use. It never closes during a transfer.
 - You can close the page during a transfer, but the PC has to stay on and awake.
 - It works on Windows, not on phones. To undo it, run `connect --remove`.
 
-**A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so use `import` to add models stored from the other one.
+**A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so click **Sync** or run `sync` to add models stored from the other one.
 
 ## The Windows setup file
 
@@ -82,6 +84,7 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 | `python modelvault.py mirror <number>` | Makes a private second copy on Hugging Face. Shows the size and asks |
 | `python modelvault.py copies <number>` | Checks the second copies |
 | `python modelvault.py schedule` | Adds a daily `check` to Windows Task Scheduler. Asks first |
+| `python modelvault.py sync` | Adds models that another PC stored in the channel |
 | `python modelvault.py import <manifest>` | Adds a model back to the catalogue |
 | `python modelvault.py setup` | Connects Telegram |
 | `python modelvault.py selftest` | Tests the connection with dummy data |
@@ -96,11 +99,11 @@ If a transfer stops, run the same command again. Finished parts are kept.
 
 **`verify` says a model is damaged.** Run `repair`. It needs one other working copy of the damaged part.
 
-**This computer is lost.** Install ModelVault on the new one and run `setup` with the same Telegram account. Press Enter when it offers your old channel. If it doesn't find it, answer `n` to a new channel and post the code it shows in the old one. In that channel, search for `MANIFEST`, download the newest manifest file of each model, and run `import` on each one. After that, `restore` works as before.
+**This computer is lost.** Install ModelVault on the new one and run `setup` with the same Telegram account. Press Enter when it offers your old channel. If it doesn't find it, answer `n` to a new channel and post the code it shows in the old one. Then run `sync`, which rebuilds the list from the channel. With a bot login, `sync` can't search, so search the channel for `MANIFEST` yourself, download the manifest files and run `import` on each one. After that, `restore` works as before.
 
 **Telegram is lost.** Only second copies can help then. A folder made by `export` holds the ordinary model files, so you can use it without ModelVault. Make one for every model you can't afford to lose.
 
-Your settings and catalogue are in the `.modelvault` folder in your user folder. Deleting it doesn't delete the archive, but you would have to import every manifest again.
+Your settings and catalogue are in the `.modelvault` folder in your user folder. Deleting it doesn't delete the archive, and `sync` can rebuild the catalogue after you log in again.
 
 ## Limits and risks
 
