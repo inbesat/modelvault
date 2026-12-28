@@ -131,3 +131,17 @@ def test_both_pages_may_ask_hugging_face_and_nobody_else():
     for policy in (mv_web.HEADERS["Content-Security-Policy"], rule["headers"][0]["value"]):
         [allowed] = re.findall(r"connect-src ([^;]+)", policy)
         assert set(allowed.split()) - {"'self'", "http://127.0.0.1:8391"} == {"https://huggingface.co"}
+
+
+def test_the_website_asks_for_an_update_when_modelvault_on_the_pc_is_too_old():
+    api = re.search(r"^async function api\(.*?^}", (WEB / "app.js").read_text("utf-8"), re.S | re.M)[0]
+    said = js("""
+      class Problem extends Error {} class NotConnected extends Problem {}
+      const PC = "", token = "", fetch = async () => ({ ok: false, status: 404, json: async () => ({ error: given.error }) });
+      const said = [];
+      for (const SITE of [true, false]) {
+        """ + api + """
+        await api("/api/publishing").catch((e) => said.push(e.message));
+      }
+      return said;""", error="Nothing here.")
+    assert "newest setup file" in said[0] and said[1] == "Nothing here."

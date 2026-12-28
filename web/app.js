@@ -53,6 +53,9 @@ async function api(path, body) {
   }
   const data = await reply.json();
   if (SITE && (reply.status === 401 || reply.status === 403) && !body) throw new NotConnected(data.error);
+  if (SITE && reply.status === 404 && data.error === "Nothing here.") {
+    throw new Problem("ModelVault on this PC is too old for this. Choose Disconnect, then download and open the newest setup file.");
+  }
   if (!reply.ok) throw new Problem(data.error);
   return data;
 }
