@@ -132,6 +132,26 @@ function timeLeft(p) {
   return ` at ${human(p.speed)}/s, about ${left} left`;
 }
 
+function numbers(p) {
+  return `${Math.min(100, (100 * p.done) / p.total).toFixed(1)}%, ${human(p.done)} of ${human(p.total)}${timeLeft(p)}`;
+}
+
+// Stands beside buttons that wait for the running command. `own` is the title of the command those buttons start.
+function busyNote(own) {
+  const note = h("p", { class: "busy", "data-own": own });
+  tellBusy(note);
+  return note;
+}
+
+function tellBusy(note) {
+  note.hidden = !job || job.state !== "running";
+  if (note.hidden) return;
+  const p = job.progress;
+  note.textContent = job.title === note.dataset.own
+    ? (p ? `Uploading: ${numbers(p)}. Keep this PC on and awake.` : "Starting the upload...")
+    : `Busy now: ${job.title}${p ? `, ${numbers(p)}` : ""}. ModelVault does one thing at a time, so wait for this to finish or stop it at the top of the page.`;
+}
+
 function showJob() {
   const box = byId("job");
   box.hidden = !job || dismissed;
@@ -145,8 +165,7 @@ function showJob() {
   byId("job-bar").hidden = !p || !(running || job.state === "done");
   byId("job-bar").setAttribute("aria-valuenow", percent.toFixed(0));
   byId("job-fill").style.width = `${percent}%`;
-  byId("job-numbers").textContent = !running || !p ? "" :
-    `${percent.toFixed(1)}%, ${human(p.done)} of ${human(p.total)}${timeLeft(p)}`;
+  byId("job-numbers").textContent = !running || !p ? "" : numbers(p);
   const state = byId("job-state");
   const text = running ? (p ? "" : "Working...") :
     { done: job.message || "Finished.", stopped: "Stopped. Finished parts are kept.", failed: job.message }[job.state];
@@ -175,6 +194,7 @@ async function followJob() {
   for (const b of document.querySelectorAll("[data-starts]")) {
     b.disabled = b.dataset.off === "1" || Boolean(job && job.state === "running");
   }
+  for (const note of document.querySelectorAll(".busy")) tellBusy(note);
 }
 
 async function start(body, errorBox, waiting) {
@@ -495,7 +515,7 @@ function downloadSection(m) {
   return h("section", {}, h("h2", {}, "Download"),
     features.includes("download")
       ? [h("p", {}, "Saves the model to the ModelVault folder in your Downloads and checks every file. ModelVault asks you on this PC first."),
-        h("div", { class: "actions" }, downloader(m, problem, true)), problem]
+        h("div", { class: "actions" }, downloader(m, problem, true)), busyNote(""), problem]
       : updateNote());
 }
 
@@ -546,7 +566,7 @@ function publishSection(m) {
     return undefined;
   }
   fill();
-  return h("section", {}, h("h2", {}, "Public download"), box, problem);
+  return h("section", {}, h("h2", {}, "Public download"), box, busyNote(`Making ${m.repo} public`), problem);
 }
 
 // Asked separately, because GitHub can be slow and the vault should show without it.

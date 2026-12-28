@@ -145,3 +145,34 @@ def test_the_website_asks_for_an_update_when_modelvault_on_the_pc_is_too_old():
       }
       return said;""", error="Nothing here.")
     assert "newest setup file" in said[0] and said[1] == "Nothing here."
+
+
+def note(job, own="Making owner/tiny public"):
+    """What stands under a model's Public download heading while this command runs."""
+    page = (WEB / "app.js").read_text("utf-8")
+    parts = "\n".join(re.search(rf"^function {name}\(.*?^}}", page, re.S | re.M)[0]
+                      for name in ("human", "timeLeft", "numbers", "tellBusy"))
+    return js(parts + """
+      const job = given.job, note = { dataset: { own: given.own } };
+      tellBusy(note);
+      return [note.hidden, note.textContent || ""];""", job=job, own=own)
+
+
+HALF = {"done": 50_000_000, "total": 100_000_000, "speed": 1_000_000, "left": 50}
+
+
+def test_a_model_page_shows_how_far_its_upload_is():
+    hidden, text = note({"state": "running", "title": "Making owner/tiny public", "progress": HALF})
+    assert not hidden and text.startswith("Uploading") and "50.0%" in text and "about 1 min left" in text
+    assert "Starting" in note({"state": "running", "title": "Making owner/tiny public", "progress": None})[1]
+
+
+def test_a_model_page_says_what_it_is_waiting_for():
+    hidden, text = note({"state": "running", "title": "Verifying big/model", "progress": {**HALF, "left": 3600}})
+    assert not hidden and "Verifying big/model" in text and "about 60 min left" in text and "one thing at a time" in text
+    assert "Verifying big/model" in note({"state": "running", "title": "Verifying big/model", "progress": None})[1]
+
+
+@pytest.mark.parametrize("job", [None, {"state": "done", "title": "Verifying big/model", "progress": HALF}])
+def test_a_model_page_shows_no_note_when_nothing_runs(job):
+    assert note(job)[0]
