@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 
 import mv_connect
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 PYTHON = "3.14.2"
 PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON}/python-{PYTHON}-embed-amd64.zip"
 PYTHON_HASH = "f05e28d161c6b15af64a7cb7f08b4a22b3a6b03eee71baee24ea557b3bdd5798"
