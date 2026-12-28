@@ -11,6 +11,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -337,7 +338,25 @@ def same(asset: dict | None, part: dict) -> bool:
 
 # ---------------------------------------------------------------- publishing
 
-async def from_telegram(client, m, p, progress):
+class _QuietDownloadTimeouts(logging.Filter):
+    """Telethon warns on every timeout retry; publishing summarizes them once at the end."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "Got two timeouts in a row while downloading file" not in record.getMessage()
+
+
+@contextlib.contextmanager
+def quiet_download_timeouts():
+    logger = logging.getLogger("telethon.client.downloads")
+    filt = _QuietDownloadTimeouts()
+    logger.addFilter(filt)
+    try:
+        yield
+    finally:
+        logger.removeFilter(filt)
+
+
+async def from_telegram(client, m, p, progress, on_retry=None):
     """Stream one part out of the channel, carrying on after a lost connection.
 
     GitHub can't continue half an upload, so a short break here must not end it.
@@ -362,6 +381,8 @@ async def from_telegram(client, m, p, progress):
             if failures >= mv.TRIES:
                 raise mv.VaultError(f"Lost the connection to Telegram: {str(e) or type(e).__name__}. "
                                     "Run the same command to continue.")
+            if on_retry:
+                on_retry()
             await asyncio.sleep(min(2 ** failures, 30))
 
 
@@ -371,31 +392,40 @@ async def send_files(github, release, db, m, entry) -> None:
     rows = {f["path"]: f for f in mv.model_files(db, m["id"])}
     progress = mv.Progress(entry["size"], "Publishing")
     progress.base = sum(p["size"] for f in entry["files"] for p in f["parts"] if same(there.get(p["name"]), p))
-    client = None
-    try:
-        for f in sorted(entry["files"], key=lambda f: f["size"]):
-            whole, complete = mv.FileHash(f["size"]), True
-            for part, p in zip(f["parts"], mv.file_parts(db, rows[f["path"]]["id"])):
-                if same(there.get(part["name"]), part) or (part["name"] in there and await github.stored(release, part)):
-                    progress.add(part["size"])
-                    complete = False
-                    continue
-                client = client or await mv.connect(mv.load_config())
-                trials = []
+    retries, client = 0, None
 
-                async def read(p=p, whole=whole):
-                    trials.append(whole.copy())
-                    async for data in from_telegram(client, m, p, progress):
-                        trials[-1].update(data)
-                        yield data
-                await github.upload(release, part, read, progress)
-                whole = trials[-1]
-            if complete and whole.sha.hexdigest() != f["sha256"]:
-                raise mv.DamagedError(f"{mv.shown(f['path'])} doesn't match the original, so nothing was made public.")
+    def count_retry():
+        nonlocal retries
+        retries += 1
+
+    try:
+        with quiet_download_timeouts():
+            for f in sorted(entry["files"], key=lambda f: f["size"]):
+                whole, complete = mv.FileHash(f["size"]), True
+                for part, p in zip(f["parts"], mv.file_parts(db, rows[f["path"]]["id"])):
+                    if same(there.get(part["name"]), part) or (part["name"] in there and await github.stored(release, part)):
+                        progress.add(part["size"])
+                        complete = False
+                        continue
+                    client = client or await mv.connect(mv.load_config())
+                    trials = []
+
+                    async def read(p=p, whole=whole):
+                        trials.append(whole.copy())
+                        async for data in from_telegram(client, m, p, progress, count_retry):
+                            trials[-1].update(data)
+                            yield data
+                    await github.upload(release, part, read, progress)
+                    whole = trials[-1]
+                if complete and whole.sha.hexdigest() != f["sha256"]:
+                    raise mv.DamagedError(f"{mv.shown(f['path'])} doesn't match the original, so nothing was made public.")
     finally:
         if client:
             await client.disconnect()
     progress.finish()
+    if retries:
+        times = "once" if retries == 1 else f"{retries} times"
+        print(f"Telegram was slow {times}, retried, nothing lost.")
 
 
 def agreed(args, question: str) -> bool:
