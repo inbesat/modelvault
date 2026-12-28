@@ -47,6 +47,7 @@ import signal
 import sqlite3
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
@@ -57,6 +58,8 @@ from huggingface_hub.errors import (
     GatedRepoError, HfHubHTTPError, RepositoryNotFoundError, RevisionNotFoundError,
 )
 from telethon import TelegramClient, errors, events, functions, types, utils
+
+import mv_catalogue as mc
 
 HOME = Path(os.environ.get("MODELVAULT_HOME", Path.home() / ".modelvault"))
 CONFIG = HOME / "config.json"
@@ -142,6 +145,15 @@ class Progress:
         print()
 
 
+class SilentProgress:
+    """A progress sink for background read-back that has no bar of its own."""
+    def __init__(self, total: int = 0, label: str = ""):
+        self.total, self.label, self.done = total, label, 0
+
+    def add(self, n: int) -> None:
+        self.done += n
+
+
 class FileHash:
     """Whole-file SHA-256, plus the git hash Hugging Face gives for small files."""
 
@@ -204,11 +216,8 @@ CREATE TABLE IF NOT EXISTS marks(repo TEXT PRIMARY KEY, at TEXT NOT NULL);
 
 def open_db() -> sqlite3.Connection:
     HOME.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DB_FILE)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    db.executescript(SCHEMA)
-    return db
+    import mv_catalogue
+    return mv_catalogue.ensure_schema(DB_FILE, SCHEMA)
 
 
 def log_event(db, model_id: int, kind: str, detail: str = "") -> None:
@@ -233,6 +242,30 @@ def file_parts(db, file_id):
 
 def file_complete(db, f) -> bool:
     return len(file_parts(db, f["id"])) == len(split_parts(f["size"], f["part_size"]))
+
+
+def same_selection(db, model_id: int, files) -> bool:
+    """Whether a model already holds exactly this selected file set.
+
+    A source listing has no SHA-256 for small non-LFS files, while an archived
+    copy learns its real SHA-256 during upload. Prefer the candidate's SHA-256
+    when present, otherwise compare git SHA-1 so the computed hash does not hide
+    a duplicate.
+    """
+    stored = {f["path"]: f for f in model_files(db, model_id)}
+    chosen = {f["path"]: f for f in files}
+    if set(stored) != set(chosen):
+        return False
+    for path, cand in chosen.items():
+        have = stored[path]
+        if have["size"] != cand["size"]:
+            return False
+        if cand["sha256"] is not None:
+            if have["sha256"] != cand["sha256"]:
+                return False
+        elif have["git_sha1"] != cand["git_sha1"]:
+            return False
+    return True
 
 
 def find_model(db, key: str):
@@ -521,11 +554,13 @@ async def send_part(client, channel, read, f, idx, label, progress, whole):
             await asyncio.sleep(min(2 ** attempt, 30))
 
 
-async def upload_file(client, channel, read, f, label, progress, saved, save) -> bool:
+async def upload_file(client, channel, read, f, label, progress, saved, save) -> FileHash | bool:
     """Upload whatever parts of a file are missing.
 
     `saved` holds finished part numbers and `save` records a new one. Returns
-    True if the whole file passed through and its hash matched the original.
+    the whole-file hash when every part was sent in this run and matched the
+    original, or False when an earlier run had already sent some parts (the
+    caller can compute the hash by reading the stored parts back).
     """
     whole, fresh = FileHash(f["size"]), not saved
     for idx, (offset, size) in enumerate(split_parts(f["size"], f["part_size"])):
@@ -537,7 +572,7 @@ async def upload_file(client, channel, read, f, label, progress, saved, save) ->
         return False
     if not whole.matches(f):
         raise VaultError(f"{shown(f['path'])} doesn't match Hugging Face's checksum, so it wasn't kept.")
-    return True
+    return whole
 
 
 async def get_part_messages(client, channel, parts):
@@ -930,6 +965,21 @@ async def cmd_selftest(args) -> None:
 
 
 def make_manifest(db, m) -> dict:
+    snap = mc.snapshot_for_model(db, m["id"])
+    if snap is not None and snap["manifest_version"] == 2:
+        if snap["inventory_sha256"] is None:
+            raise VaultError("This archive isn't finished, so it has no manifest yet.")
+        latest = mc.latest_binding(db, snap["archive_id"])
+        if latest is not None:
+            revision, supersedes = latest["binding_revision"], latest["supersedes_manifest_sha256"]
+            channel = latest["channel"]
+        else:
+            revision, supersedes, channel = 1, None, m["channel"]
+        doc = mc.build_v2_manifest_for_snapshot(db, m["id"], channel, revision, supersedes,
+                                                repo_alias=True)
+        if latest is not None and mc.manifest_sha256_of(doc) != latest["manifest_sha256"]:
+            raise VaultError("This archive's stored files don't match its latest manifest binding.")
+        return doc
     return {"modelvault": 1, "repo": m["repo"], "commit": m["commit_id"], "license": m["license"],
             "channel": m["channel"], "created": m["created"],
             "files": [{**{k: f[k] for k in ("path", "size", "sha256", "git_sha1", "part_size")},
@@ -946,23 +996,66 @@ def model_label(m) -> str:
     return f"{m['repo']} @ {m['commit_id'][:12]}"
 
 
-def manifest_name(m) -> str:
-    return re.sub(r"[^\w.\-]+", "_", m["repo"]) + f"-{m['commit_id'][:8]}.modelvault.json"
+def manifest_name(db, m) -> str:
+    safe_repo = re.sub(r"[^\w.\-]+", "_", m["repo"])
+    snap = mc.snapshot_for_model(db, m["id"])
+    if snap is not None and snap["manifest_version"] == 2:
+        return f"{safe_repo}-{snap['archive_id']}.modelvault.json"
+    return f"{safe_repo}-{m['commit_id'][:8]}.modelvault.json"
 
 
 async def post_manifest(client, db, m) -> None:
-    """Save the manifest here and in the channel, and mark the model as stored."""
-    manifest = json.dumps(make_manifest(db, m), indent=1).encode()
+    """Save the manifest here and in the channel, and mark the model as stored.
+
+    A sealed v2 snapshot gets the next storage binding revision (superseding the
+    previous manifest hash) and its first binding also queues archive.record.
+    Legacy v1 snapshots and snapshot-less legacy rows keep the v1 manifest and
+    filename without fabricating v2 hashes.
+    """
+    snap = mc.snapshot_for_model(db, m["id"])
     (HOME / "manifests").mkdir(exist_ok=True)
-    (HOME / "manifests" / manifest_name(m)).write_bytes(manifest)
+    name = manifest_name(db, m)
+    if snap is not None and snap["manifest_version"] == 2:
+        archive_id = snap["archive_id"]
+        latest = mc.latest_binding(db, archive_id)
+        revision = (latest["binding_revision"] + 1) if latest is not None else 1
+        supersedes = latest["manifest_sha256"] if latest is not None else None
+        manifest_doc = mc.build_v2_manifest_for_snapshot(
+            db, m["id"], m["channel"], revision, supersedes, repo_alias=True)
+        checked = mc.validate_manifest_v2(manifest_doc)
+        manifest_sha = checked["manifest_sha256"]
+        manifest = json.dumps(manifest_doc, indent=1, ensure_ascii=False).encode("utf-8")
+        (HOME / "manifests" / name).write_bytes(manifest)
+        doc = io.BytesIO(manifest)
+        doc.name = name
+        msg = await client.send_file(
+            m["channel"], doc, force_document=True, parse_mode=None, silent=True,
+            caption=f"MANIFEST {model_label(m)}\nArchive {archive_id}\n"
+                    "Keep this message. It can rebuild the catalogue.")
+        stamp = now()
+        with db:
+            mc.record_binding(db, archive_id, m["channel"], revision, manifest_sha, msg.id,
+                              supersedes, created_at=stamp)
+            mc.mark_snapshot_stored(db, archive_id, manifest_sha, when=stamp)
+            db.execute("UPDATE models SET status='stored', verified_at=NULL, manifest_message=? WHERE id=?",
+                       (msg.id, m["id"]))
+            if revision == 1:
+                mc.safe_enqueue_archive_record(db, archive_id)
+        return
+    manifest = json.dumps(make_manifest(db, m), indent=1).encode("utf-8")
+    (HOME / "manifests" / name).write_bytes(manifest)
     doc = io.BytesIO(manifest)
-    doc.name = manifest_name(m)
+    doc.name = name
     msg = await client.send_file(m["channel"], doc, force_document=True, parse_mode=None, silent=True,
                                  caption=f"MANIFEST {model_label(m)}\n"
                                          "Keep this message. It can rebuild the catalogue.")
+    stamp = now()
     with db:
         db.execute("UPDATE models SET status='stored', verified_at=NULL, manifest_message=? WHERE id=?",
                    (msg.id, m["id"]))
+        if snap is not None:
+            db.execute("UPDATE archive_snapshots SET state='stored', last_verified_at=NULL, recorded_at=? "
+                       "WHERE archive_id=?", (stamp, snap["archive_id"]))
 
 
 async def cmd_archive(args) -> None:
@@ -989,17 +1082,38 @@ async def cmd_archive(args) -> None:
         if not args.yes and input("Archive it? [Y/n] ").strip().lower() not in ("", "y", "yes"):
             print("Nothing was archived.")
             return
+        existing = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=? ORDER BY id",
+                              (info["repo"], info["commit"], cfg["channel"])).fetchall()
+        duplicate = next((row for row in existing
+                          if row["status"] != "incomplete"
+                          and same_selection(db, row["id"], chosen)
+                          and all(file_complete(db, f) for f in model_files(db, row["id"]))), None)
+        if duplicate is not None:
+            print(f"Already in the vault as number {duplicate['id']}.")
+            return
+        stamp = now()
         with db:
-            db.execute("INSERT OR IGNORE INTO models(repo, commit_id, license, channel, created, status) "
-                       "VALUES(?,?,?,?,?,'incomplete')",
-                       (info["repo"], info["commit"], info["license"], cfg["channel"], now()))
-            m = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=?",
-                           (info["repo"], info["commit"], cfg["channel"])).fetchone()
+            cur = db.execute("INSERT INTO models(repo, commit_id, license, channel, created, status) "
+                             "VALUES(?,?,?,?,?,'incomplete')",
+                             (info["repo"], info["commit"], info["license"], cfg["channel"], stamp))
+            m = db.execute("SELECT * FROM models WHERE id=?", (cur.lastrowid,)).fetchone()
             for f in chosen:
-                db.execute("INSERT OR IGNORE INTO files(model_id, path, size, sha256, git_sha1, part_size) "
+                db.execute("INSERT INTO files(model_id, path, size, sha256, git_sha1, part_size) "
                            "VALUES(?,?,?,?,?,?)",
                            (m["id"], f["path"], f["size"], f["sha256"], f["git_sha1"], PART_SIZE))
+            mc.create_draft_snapshot(
+                db, m["id"], info["repo"], info["commit"], info["license"], info["gated"],
+                [{"path": f["path"], "size": f["size"], "sha256": f["sha256"],
+                  "git_sha1": f["git_sha1"], "part_size": PART_SIZE} for f in chosen],
+                created_at=stamp)
     files = model_files(db, m["id"])
+    if mc.snapshot_for_model(db, m["id"]) is None:
+        with db:
+            mc.create_draft_snapshot(
+                db, m["id"], m["repo"], m["commit_id"], m["license"], None,
+                [{"path": f["path"], "size": f["size"], "sha256": f["sha256"],
+                  "git_sha1": f["git_sha1"], "part_size": f["part_size"]} for f in files],
+                created_at=m["created"])
     todo = [f for f in files if not file_complete(db, f)]
     if not todo and m["status"] != "incomplete":
         print(f"Already in the vault as number {m['id']}.")
@@ -1020,19 +1134,42 @@ async def cmd_archive(args) -> None:
                         db.execute("INSERT INTO parts VALUES(?,?,?,?,?,?)",
                                    (fid, idx, offset, size, sha, msg_id))
                 try:
-                    await upload_file(client, cfg["channel"],
-                                      hf_source(http, m["repo"], m["commit_id"], f["path"]), f,
-                                      model_label(m), progress,
-                                      {p["idx"] for p in file_parts(db, f["id"])}, save)
+                    whole = await upload_file(
+                        client, cfg["channel"],
+                        hf_source(http, m["repo"], m["commit_id"], f["path"]), f,
+                        model_label(m), progress,
+                        {p["idx"] for p in file_parts(db, f["id"])}, save)
                 except VaultError as e:
                     if "checksum" in str(e):
                         with db:
                             db.execute("DELETE FROM parts WHERE file_id=?", (f["id"],))
                     raise
+                if isinstance(whole, FileHash):
+                    with db:
+                        db.execute("UPDATE files SET sha256=? WHERE id=?",
+                                   (whole.sha.hexdigest(), f["id"]))
         progress.finish()
+        files = model_files(db, m["id"])
         parts = [p for f in files for p in file_parts(db, f["id"])]
-        await get_part_messages(client, cfg["channel"], parts)
-
+        messages = await get_part_messages(client, cfg["channel"], parts)
+        for f in files:
+            if f["sha256"] is not None:
+                continue
+            if f["size"] == 0:
+                digest = mc.EMPTY_FILE_SHA256
+            else:
+                check = FileHash(f["size"])
+                for p in file_parts(db, f["id"]):
+                    async for data in read_part(client, messages[p["message_id"]], p, SilentProgress()):
+                        check.update(data)
+                if f["git_sha1"] is not None and check.git.hexdigest() != f["git_sha1"]:
+                    raise VaultError(f"{shown(f['path'])} doesn't match Hugging Face's checksum, "
+                                     "so it wasn't kept.")
+                digest = check.sha.hexdigest()
+            with db:
+                db.execute("UPDATE files SET sha256=? WHERE id=?", (digest, f["id"]))
+        with db:
+            mc.seal_snapshot(db, m["id"])
         await post_manifest(client, db, m)
         log_event(db, m["id"], "archived")
         print(f"\nStored as number {m['id']}: {human(progress.total - already)} sent in this run, "
@@ -1078,36 +1215,94 @@ def cmd_list(_args) -> None:
             print(f"{'':>29}{path}")
 
 
+def verification_error_summary(exc: Exception) -> str:
+    """A small, sanitized category for a verification error run."""
+    if isinstance(exc, VaultError):
+        return "verification could not start"
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError, httpx.HTTPError)):
+        return "connection failed"
+    if isinstance(exc, errors.RPCError):
+        return "Telegram request failed"
+    return "unexpected verification error"
+
+
 async def cmd_verify(args) -> None:
-    cfg, db = load_config(), open_db()
+    db = open_db()
     m = find_model(db, args.model)
     files = model_files(db, m["id"])
     if not all(file_complete(db, f) for f in files):
         raise VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
+    snap = mc.snapshot_for_model(db, m["id"])
+    if snap is None:
+        raise VaultError("This archive has no catalogue snapshot.")
+    if snap["state"] == "incomplete":
+        raise VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
+    archive_id = snap["archive_id"]
+    started_at = now()
+    run_id = str(uuid.uuid4())
     progress = Progress(sum(f["size"] for f in files), "Checking")
-    client = await connect(cfg)
+    checked_files = checked_parts = checked_bytes = 0
+    result = "error"
+    failure_summary = None
+    error = None
+    client = None
     try:
+        cfg = load_config()
+        client = await connect(cfg)
         for f in files:
             parts, whole = file_parts(db, f["id"]), FileHash(f["size"])
-            messages = await get_part_messages(client, m["channel"], parts)
+            try:
+                messages = await get_part_messages(client, m["channel"], parts)
+            except DamagedError:
+                failure_summary = "part missing"
+                raise
             for p in parts:
-                async for data in read_part(client, messages[p["message_id"]], p, progress):
-                    whole.update(data)
+                try:
+                    async for data in read_part(client, messages[p["message_id"]], p, progress):
+                        whole.update(data)
+                except DamagedError:
+                    failure_summary = "part hash mismatch"
+                    raise
+                checked_parts += 1
+                checked_bytes += p["size"]
             if not whole.matches(f):
+                failure_summary = "file hash mismatch"
                 raise DamagedError(f"{shown(f['path'])} doesn't match the original.")
-    except DamagedError:
-        with db:
-            db.execute("UPDATE models SET status='damaged' WHERE id=?", (m["id"],))
+            checked_files += 1
+        if (checked_files, checked_parts, checked_bytes) != (
+                snap["file_count"], snap["part_count"], snap["total_bytes"]):
+            failure_summary = "archive totals mismatch"
+            raise DamagedError("The archive's saved totals don't match its files.")
+        result = "passed"
+    except DamagedError as e:
+        result = "failed"
+        failure_summary = failure_summary or "file hash mismatch"
+        error = e
+    except Exception as e:
+        result = "error"
+        failure_summary = verification_error_summary(e)
+        error = e
+    finally:
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+    finished_at = now()
+    mc.record_verification_run(
+        db, run_id=run_id, archive_id=archive_id, result=result,
+        checked_files=checked_files, checked_parts=checked_parts,
+        checked_bytes=checked_bytes, failure_summary=failure_summary,
+        started_at=started_at, finished_at=finished_at)
+    if result == "passed":
+        progress.finish()
+        log_event(db, m["id"], "verified")
+        print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
+        return
+    if result == "failed":
         log_event(db, m["id"], "damaged", "found while verifying")
         print(f"\nTo upload only the bad parts again: python modelvault.py repair {m['id']}", file=sys.stderr)
-        raise
-    finally:
-        await client.disconnect()
-    progress.finish()
-    with db:
-        db.execute("UPDATE models SET status='verified', verified_at=? WHERE id=?", (now(), m["id"]))
-    log_event(db, m["id"], "verified")
-    print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
+    raise error
 
 
 DEVICE_NAME = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", re.IGNORECASE)
@@ -1215,26 +1410,25 @@ async def cmd_restore(args) -> None:
 
 def cmd_import(args) -> None:
     try:
-        d = json.loads(Path(args.manifest).read_text("utf-8"))
-        assert d["modelvault"] == 1
+        source = Path(args.manifest)
+        if source.stat().st_size > mc.MAX_MANIFEST_BYTES:
+            raise VaultError("That manifest is too large to be a ModelVault manifest.")
+        doc = mc.parse_manifest_bytes(source.read_bytes())
+        info = mc.validate_manifest(doc)
         db = open_db()
         with db:
-            cur = db.execute("INSERT INTO models(repo, commit_id, license, channel, created, status) "
-                             "VALUES(?,?,?,?,?,'stored')",
-                             (d["repo"], d["commit"], d["license"], d["channel"], d["created"]))
-            for f in d["files"]:
-                fid = db.execute("INSERT INTO files(model_id, path, size, sha256, git_sha1, part_size) "
-                                 "VALUES(?,?,?,?,?,?)", (cur.lastrowid, f["path"], f["size"], f["sha256"],
-                                                         f["git_sha1"], f["part_size"])).lastrowid
-                db.executemany("INSERT INTO parts VALUES(?,?,?,?,?,?)",
-                               [(fid, p["idx"], p["offset"], p["size"], p["sha256"], p["message_id"])
-                                for p in f["parts"]])
-        log_event(db, cur.lastrowid, "imported", "from its manifest")
+            if info["manifest_version"] == 1:
+                model_id = mc.import_v1_manifest(db, info)
+            else:
+                model_id = mc.import_v2_manifest(db, info)
+                mc.safe_enqueue_archive_record(db, info["archive_id"])
+        log_event(db, model_id, "imported", "from its manifest")
+        db.close()
     except sqlite3.IntegrityError:
         raise VaultError("That model is already in the catalogue.")
     except (OSError, ValueError, KeyError, TypeError, AssertionError):
         raise VaultError("That isn't a ModelVault manifest file.")
-    print(f"Added {d['repo']} as number {cur.lastrowid}.")
+    print(f"Added {info['repo']} as number {model_id}.")
 
 
 # ---------------------------------------------------------------- start
