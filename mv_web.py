@@ -22,6 +22,7 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qs, urlsplit
 
 import modelvault as mv
+import mv_catalogue as mc
 import mv_publish
 import mv_search
 import mv_watch
@@ -31,6 +32,24 @@ SCRIPT = HERE / "modelvault.py"
 FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
+# Private desktop UI assets served exclusively on `modelvault.py web` (never exposed via mv_connect.py).
+LOCAL_FILES = {
+    "/": ("local-web", "index.html", "text/html"),
+    "/icon.svg": ("local-web", "icon.svg", "image/svg+xml"),
+    "/search.js": ("web", "search.js", "text/javascript"),
+    "/styles/tokens.css": ("local-web", "styles/tokens.css", "text/css"),
+    "/styles/app.css": ("local-web", "styles/app.css", "text/css"),
+    "/src/app.js": ("local-web", "src/app.js", "text/javascript"),
+    "/src/api.js": ("local-web", "src/api.js", "text/javascript"),
+    "/src/components/ui.js": ("local-web", "src/components/ui.js", "text/javascript"),
+    "/src/views/vault.js": ("local-web", "src/views/vault.js", "text/javascript"),
+    "/src/views/find.js": ("local-web", "src/views/find.js", "text/javascript"),
+    "/src/views/add.js": ("local-web", "src/views/add.js", "text/javascript"),
+    "/src/views/localModel.js": ("local-web", "src/views/localModel.js", "text/javascript"),
+    "/src/views/sharedCatalogue.js": ("local-web", "src/views/sharedCatalogue.js", "text/javascript"),
+    "/src/views/syncDashboard.js": ("local-web", "src/views/syncDashboard.js", "text/javascript"),
+    "/src/views/onboarding.js": ("local-web", "src/views/onboarding.js", "text/javascript"),
+}
 BODY_LIMIT = 100_000
 FEATURES = ["sync", "download", "publish"]      # the website may be newer than the ModelVault on this computer
 # As options, because the Python that comes with the Windows setup file ignores PYTHON... variables.
@@ -259,6 +278,169 @@ GETS = {"/api/vault": get_vault, "/api/model": get_model, "/api/inspect": get_in
         "/api/evidence": get_evidence, "/api/card": get_card, "/api/publishing": get_publishing}
 
 
+def _snapshot_meta(db, model_id: int) -> dict:
+    snap = mc.snapshot_for_model(db, model_id)
+    if snap is None:
+        return {"archive_id": None, "manifest_version": None, "inventory_sha256": None,
+                "manifest_sha256": None, "gated": None, "binding_revision": None,
+                "file_count": None, "part_count": None, "outbox_state": None}
+    binding = mc.latest_binding(db, snap["archive_id"])
+    row = db.execute(
+        "SELECT state FROM sync_outbox WHERE entity_kind='archive' AND operation='record' AND entity_id=? LIMIT 1",
+        (snap["archive_id"],),
+    ).fetchone()
+    if snap["manifest_version"] == 1:
+        outbox_state = "legacy_v1"
+    elif row is not None:
+        outbox_state = row["state"]
+    else:
+        outbox_state = None
+    return {
+        "archive_id": snap["archive_id"],
+        "manifest_version": snap["manifest_version"],
+        "inventory_sha256": snap["inventory_sha256"],
+        "manifest_sha256": snap["manifest_sha256"],
+        "gated": bool(snap["gated"]) if snap["gated"] is not None else None,
+        "binding_revision": binding["binding_revision"] if binding is not None else None,
+        "file_count": snap["file_count"],
+        "part_count": snap["part_count"],
+        "outbox_state": outbox_state,
+    }
+
+
+def _outbox_counts(db) -> dict:
+    rows = db.execute("SELECT state, COUNT(*) AS n FROM sync_outbox GROUP BY state").fetchall()
+    counts = {"pending": 0, "in_flight": 0, "done": 0, "dead": 0}
+    for r in rows:
+        if r["state"] in counts:
+            counts[r["state"]] = int(r["n"])
+    legacy_v1 = db.execute("SELECT COUNT(*) FROM archive_snapshots WHERE manifest_version = 1").fetchone()[0]
+    v2_count = db.execute("SELECT COUNT(*) FROM archive_snapshots WHERE manifest_version = 2").fetchone()[0]
+    counts["legacy_v1_archives"] = int(legacy_v1)
+    counts["v2_archives"] = int(v2_count)
+    return counts
+
+
+def get_local_vault(_query) -> dict:
+    """Rich local-only vault state for the private desktop UI; never inherited by mv_connect.py."""
+    db = mv.open_db()
+    try:
+        summaries = mv.summaries(db)
+        models = [{**s, **_snapshot_meta(db, s["id"])} for s in summaries]
+        return {
+            "features": FEATURES,
+            "connected": telegram_ready(),
+            "publishing_ready": mv_publish.settings_file().exists(),
+            "local_device_id": mc.local_device_id(db),
+            "tool_version": mc.TOOL_VERSION,
+            "outbox_summary": _outbox_counts(db),
+            "models": models,
+            "marks": mv_search.marked(db),
+        }
+    finally:
+        db.close()
+
+
+def get_local_model(query) -> dict:
+    """Detailed local archive view including verification_runs and outbox status."""
+    db = mv.open_db()
+    try:
+        number = query.get("id", "")
+        need(number.isdigit(), "Which model?")
+        m = mv.find_model(db, number)
+        [summary] = [s for s in mv.summaries(db) if s["id"] == m["id"]]
+        files = [{"path": mv.shown(f["path"]), "size": f["size"], "sha256": f["sha256"],
+                  "git_sha1": f["git_sha1"], "hash": f["sha256"] or f["git_sha1"],
+                  "part_size": f["part_size"], "parts": len(mv.file_parts(db, f["id"])),
+                  "needed": len(mv.split_parts(f["size"], f["part_size"]))}
+                 for f in mv.model_files(db, m["id"])]
+        events = [{**e, "word": mv_watch.WORDS.get(e["kind"], e["kind"])} for e in mv_watch.timeline(db, m)]
+        meta = _snapshot_meta(db, m["id"])
+        runs = []
+        outbox_rows = []
+        if meta["archive_id"]:
+            run_rows = db.execute(
+                "SELECT id, result, checked_files, checked_parts, checked_bytes, tool_version, "
+                "failure_summary, started_at, finished_at, recorded_at "
+                "FROM verification_runs WHERE archive_id=? ORDER BY recorded_at DESC, rowid DESC",
+                (meta["archive_id"],),
+            ).fetchall()
+            runs = [dict(r) for r in run_rows]
+            run_ids = {r["id"] for r in runs}
+            candidates = db.execute(
+                "SELECT id, entity_kind, entity_id, operation, idempotency_key, state, attempts, "
+                "last_error, created_at, updated_at, published_at "
+                "FROM sync_outbox ORDER BY created_at DESC LIMIT 200"
+            ).fetchall()
+            for r in candidates:
+                if r["entity_id"] == meta["archive_id"] or r["entity_id"] in run_ids:
+                    outbox_rows.append(dict(r))
+        return {**summary, **meta, "files": files, "timeline": events,
+                "verification_runs": runs, "outbox_rows": outbox_rows}
+    finally:
+        db.close()
+
+
+def get_local_outbox(_query) -> dict:
+    """Read-only local outbox and device identity summary (pending cloud sync milestones E1-E6)."""
+    db = mv.open_db()
+    try:
+        archive_refs = {
+            r["archive_id"]: (r["model_id"], r["repo"], r["commit_id"], r["manifest_version"])
+            for r in db.execute(
+                "SELECT archive_id, model_id, repo, commit_id, manifest_version FROM archive_snapshots"
+            ).fetchall()
+        }
+        run_archive = {
+            r["id"]: r["archive_id"]
+            for r in db.execute("SELECT id, archive_id FROM verification_runs").fetchall()
+        }
+        raw_rows = db.execute(
+            "SELECT id, entity_kind, entity_id, operation, idempotency_key, state, attempts, "
+            "last_error, payload, created_at, updated_at, published_at "
+            "FROM sync_outbox ORDER BY created_at DESC LIMIT 200"
+        ).fetchall()
+        rows = []
+        for r in raw_rows:
+            item = {k: r[k] for k in r.keys() if k != "payload"}
+            if item["entity_kind"] == "archive":
+                arch_id = item["entity_id"]
+            elif item["entity_kind"] == "verification":
+                arch_id = run_archive.get(item["entity_id"])
+            else:
+                try:
+                    arch_id = json.loads(r["payload"]).get("archive_id")
+                except (ValueError, TypeError, AttributeError):
+                    arch_id = None
+            ref = archive_refs.get(arch_id) if arch_id else None
+            item["local_model_id"] = ref[0] if ref else None
+            item["repo"] = ref[1] if ref else None
+            item["commit_short"] = ref[2][:8] if ref else None
+            item["manifest_version"] = ref[3] if ref else None
+            rows.append(item)
+        return {
+            "local_device_id": mc.local_device_id(db),
+            "telegram_connected": telegram_ready(),
+            "cloud_sync": {
+                "available": False,
+                "enabled": False,
+                "status_label": "Pending Milestones E1-E6 (E0 draft in docs/architecture/SYNC_CONTRACT.md)",
+            },
+            "counts": _outbox_counts(db),
+            "rows": rows,
+        }
+    finally:
+        db.close()
+
+
+LOCAL_GETS = {
+    **GETS,
+    "/api/local/vault": get_local_vault,
+    "/api/local/model": get_local_model,
+    "/api/local/outbox": get_local_outbox,
+}
+
+
 # ---------------------------------------------------------------- server
 
 class Server(ThreadingHTTPServer):
@@ -280,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version, sys_version = "ModelVault", ""
     timeout = 60
-    files, gets = FILES, GETS
+    files, gets = LOCAL_FILES, LOCAL_GETS
     expired = "This page is from an earlier session. Open the link from the terminal again."
 
     def extra_headers(self) -> dict:
@@ -348,9 +530,21 @@ class Handler(BaseHTTPRequestHandler):
         def work():
             self.check_sender(changes=False)
             url = urlsplit(self.path)
-            if self.path in self.files:
-                name, kind = self.files[self.path]
-                return (HERE / "web" / name).read_bytes(), kind
+            if url.path in self.files:
+                entry = self.files[url.path]
+                if len(entry) == 3:
+                    folder, name, kind = entry
+                    root = (HERE / folder).resolve()
+                    target = (root / name).resolve()
+                else:
+                    name, kind = entry
+                    web_root = (HERE / "web").resolve()
+                    setup_root = (HERE / "setup-page").resolve()
+                    target = (web_root / name).resolve()
+                    root = setup_root if target.is_relative_to(setup_root) else web_root
+                if not target.is_relative_to(root) or not target.is_file():
+                    raise Refused(404, "Nothing here.")
+                return target.read_bytes(), kind
             if not url.path.startswith("/api/"):
                 raise Refused(404, "Nothing here.")
             self.check_token()

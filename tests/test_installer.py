@@ -28,13 +28,20 @@ def test_every_page_file_is_included():
     import mv_setup
     import mv_setup_github
     import mv_web
+    all_names = names()
     for name, _ in (*mv_web.FILES.values(), *mv_setup.FILES.values(), *mv_setup_github.FILES.values()):
-        assert (ROOT / "web" / name).resolve().relative_to(ROOT).as_posix() in names()
+        assert (ROOT / "web" / name).resolve().relative_to(ROOT).as_posix() in all_names
+    for entry in mv_web.LOCAL_FILES.values():
+        folder, name, _ = entry
+        assert (ROOT / folder / name).resolve().relative_to(ROOT).as_posix() in all_names
 
 
 def test_nothing_private_or_unneeded_is_included():
     for name in names():
-        assert re.fullmatch(r"(modelvault|mv_\w+)\.py|(web|setup-page)/[\w-]+\.(html|js|css|svg)", name), name
+        assert re.fullmatch(
+            r"(modelvault|mv_\w+)\.py|(web|setup-page)/[\w-]+\.(html|js|css|svg)|local-web/(?:[\w-]+/)*[\w-]+\.(html|js|css|svg)",
+            name,
+        ), name
 
 
 def test_the_website_links_to_the_file_that_gets_built():

@@ -131,14 +131,33 @@ def test_the_page_locks_itself_down(page):
     assert page.server.token.encode() not in body
 
 
-@pytest.mark.parametrize("path", ["/../modelvault.py", "/%2e%2e/modelvault.py", "/config.json", "/web/app.js", "//x"])
+@pytest.mark.parametrize("path", ["/../modelvault.py", "/%2e%2e/modelvault.py", "/config.json", "/web/app.js", "/local-web/index.html", "//x"])
 def test_only_the_page_files_are_served(page, path):
     assert page.raw("GET", path)[0] == 404
 
 
 def test_the_script_never_inserts_html():
-    script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "search.js"))
-    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
+    public_script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "search.js"))
+    local_scripts = "".join(f.read_text("utf-8") for f in (ROOT.parent / "local-web").rglob("*.js"))
+    for script in (public_script, local_scripts):
+        assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
+
+
+def test_private_local_ui_assets_are_served_without_leaking_paths(page):
+    for path, fragment in (
+        ("/", b"id=\"main-content\""),
+        ("/styles/tokens.css", b"--bg-app"),
+        ("/styles/app.css", b".shell"),
+        ("/search.js", b"HubSearch"),
+        ("/src/app.js", b"renderVaultView"),
+        ("/src/api.js", b"/api/local/vault"),
+        ("/icon.svg", b"<svg"),
+    ):
+        status, headers, body = page.raw("GET", path, token=False)
+        assert status == 200, path
+        assert fragment in body, path
+        assert "default-src 'none'" in headers["Content-Security-Policy"]
+        assert "unsafe" not in headers["Content-Security-Policy"]
 
 
 def test_tokens_differ_between_sessions():
@@ -338,3 +357,56 @@ def test_a_model_can_be_made_public_and_taken_down(stored):
     assert "made public" in [e["word"] for e in stored.get("/api/model?id=1")[1]["timeline"]]
     assert stored.post("/api/jobs", {"action": "unpublish", "id": 1})[0] == 200
     assert stored.wait()["state"] == "done"
+
+
+# ---------------------------------------------------------------- private local endpoints (vault.db + outbox)
+
+def test_local_endpoints_return_real_snapshot_verification_and_outbox_data(stored):
+    status, vault_data = stored.get("/api/local/vault")
+    assert status == 200
+    assert vault_data["connected"] is True
+    assert vault_data["local_device_id"]
+    assert vault_data["outbox_summary"]["pending"] == 1
+    [model] = vault_data["models"]
+    assert model["manifest_version"] == 2
+    assert model["archive_id"] and model["inventory_sha256"]
+    assert model["outbox_state"] == "pending"
+
+    assert stored.post("/api/jobs", {"action": "verify", "id": 1})[0] == 200
+    assert stored.wait()["state"] == "done"
+
+    status, detail = stored.get("/api/local/model?id=1")
+    assert status == 200
+    assert detail["status"] == "verified"
+    assert len(detail["verification_runs"]) == 1
+    assert detail["verification_runs"][0]["result"] == "passed"
+    assert len(detail["outbox_rows"]) == 2
+    assert detail["files"][0]["sha256"]
+
+    status, outbox = stored.get("/api/local/outbox")
+    assert status == 200
+    assert outbox["local_device_id"] == vault_data["local_device_id"]
+    assert outbox["cloud_sync"]["available"] is False
+    assert outbox["cloud_sync"]["enabled"] is False
+    assert outbox["counts"]["pending"] == 2
+    assert len(outbox["rows"]) == 2
+    assert all(r["local_model_id"] == 1 and r["repo"] == "owner/tiny-abliterated" for r in outbox["rows"])
+
+
+def test_local_endpoints_keep_second_copy_paths_and_tolerate_rows_without_snapshots(page):
+    db = mv.open_db()
+    with db:
+        db.execute("INSERT INTO models VALUES(1,'demo/legacy-row',?, 'mit', -1, '2026-12-01', 'stored', NULL, NULL)", ("a" * 40,))
+        db.execute("INSERT INTO copies(model_id, kind, location, commit_id, status, created) VALUES(1, 'drive', 'D:\\Backups', ?, 'ready', '2026-12-01')", ("a" * 40,))
+    db.close()
+    status, vault_data = page.get("/api/local/vault")
+    assert status == 200 and vault_data["models"][0]["archive_id"] is None
+    status, detail = page.get("/api/local/model?id=1")
+    assert status == 200 and detail["copies"][0]["location"] == "D:\\Backups"
+    assert detail["verification_runs"] == [] and detail["outbox_rows"] == []
+
+
+@pytest.mark.parametrize("path", ["/api/local/vault", "/api/local/model?id=1", "/api/local/outbox"])
+def test_local_endpoints_also_require_session_token(page, path):
+    assert page.raw("GET", path, token=False)[0] == 401
+    assert page.raw("GET", path, headers={"Host": "evil.example"})[0] == 403
