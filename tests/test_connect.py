@@ -423,13 +423,22 @@ def test_windows_says_where_downloads_go():
 
 
 @pytest.mark.parametrize("method, path", [
-    ("GET", "/"), ("GET", "/app.js"), ("GET", "/src/app.js"), ("GET", "/styles/app.css"),
+    ("GET", "/"), ("GET", "/app.js"), ("GET", "/src/app.js"), ("GET", "/src/api.js"),
+    ("GET", "/styles/tokens.css"), ("GET", "/styles/app.css"),
     ("GET", "/api/nothing"), ("GET", "/api/local/vault"), ("GET", "/api/local/model?id=1"),
     ("GET", "/api/local/outbox"), ("POST", "/api/mark"), ("POST", "/api/nothing"),
 ])
 def test_nothing_else_is_there(helper, method, path):
     body = {"repo": "a/b", "important": True} if method == "POST" else None
     assert helper.raw(method, path, body)[0] == 404
+
+
+def test_connect_bridge_never_inherits_private_desktop_routes():
+    for priv in ("/api/local/vault", "/api/local/model", "/api/local/outbox"):
+        assert priv not in mv_web.GETS
+        assert priv not in mv_connect.SiteHandler.gets
+    assert not issubclass(mv_web.LocalDesktopHandler, mv_web.Handler)
+    assert not issubclass(mv_connect.SiteHandler, mv_web.LocalDesktopHandler)
 
 
 def test_the_site_can_open_setup_only_until_telegram_is_connected(helper):

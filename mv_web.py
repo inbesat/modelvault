@@ -434,10 +434,50 @@ def get_local_outbox(_query) -> dict:
 
 
 LOCAL_GETS = {
-    **GETS,
     "/api/local/vault": get_local_vault,
     "/api/local/model": get_local_model,
     "/api/local/outbox": get_local_outbox,
+    "/api/inspect": get_inspect,
+    "/api/evidence": get_evidence,
+    "/api/card": get_card,
+    "/api/publishing": get_publishing,
+}
+
+
+def _post_jobs(handler, body: dict) -> dict:
+    db = mv.open_db()
+    try:
+        handler.server.jobs.start(*job_command(db, body))
+    finally:
+        db.close()
+    return {}
+
+
+def _post_job_stop(handler, _body: dict) -> dict:
+    handler.server.jobs.close()
+    return {}
+
+
+def _post_mark(_handler, body: dict) -> dict:
+    return post_mark(body)
+
+
+def _post_setup(_handler, _body: dict) -> dict:
+    start_hidden("setup", "--web")
+    return {}
+
+
+def _post_github(_handler, _body: dict) -> dict:
+    start_hidden("setup", "--github")
+    return {}
+
+
+LOCAL_POSTS = {
+    "/api/jobs": _post_jobs,
+    "/api/job/stop": _post_job_stop,
+    "/api/mark": _post_mark,
+    "/api/setup": _post_setup,
+    "/api/github": _post_github,
 }
 
 
@@ -458,11 +498,12 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-class Handler(BaseHTTPRequestHandler):
+class _LoopbackHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version, sys_version = "ModelVault", ""
     timeout = 60
-    files, gets = LOCAL_FILES, LOCAL_GETS
+    files = {}
+    gets = {}
     expired = "This page is from an earlier session. Open the link from the terminal again."
 
     def extra_headers(self) -> dict:
@@ -526,35 +567,43 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(status, json.dumps(result).encode(), "application/json")
 
+    def _read_static_file(self, path: str) -> tuple[bytes, str]:
+        entry = self.files[path]
+        if len(entry) == 3:
+            folder, name, kind = entry
+            root = (HERE / folder).resolve()
+            target = (root / name).resolve()
+        else:
+            name, kind = entry
+            web_root = (HERE / "web").resolve()
+            setup_root = (HERE / "setup-page").resolve()
+            target = (web_root / name).resolve()
+            root = setup_root if target.is_relative_to(setup_root) else web_root
+        if not target.is_relative_to(root) or not target.is_file():
+            raise Refused(404, "Nothing here.")
+        return target.read_bytes(), kind
+
+    def _dispatch_get(self):
+        self.check_sender(changes=False)
+        url = urlsplit(self.path)
+        if url.path in self.files:
+            return self._read_static_file(url.path)
+        if not url.path.startswith("/api/"):
+            raise Refused(404, "Nothing here.")
+        self.check_token()
+        if url.path == "/api/job":
+            job = self.server.jobs.current
+            return {"job": job.view() if job else None}
+        if url.path not in self.gets:
+            raise Refused(404, "Nothing here.")
+        return self.gets[url.path]({k: v[0] for k, v in parse_qs(url.query).items()})
+
+
+class Handler(_LoopbackHandler):
+    files, gets = FILES, GETS
+
     def do_GET(self):
-        def work():
-            self.check_sender(changes=False)
-            url = urlsplit(self.path)
-            if url.path in self.files:
-                entry = self.files[url.path]
-                if len(entry) == 3:
-                    folder, name, kind = entry
-                    root = (HERE / folder).resolve()
-                    target = (root / name).resolve()
-                else:
-                    name, kind = entry
-                    web_root = (HERE / "web").resolve()
-                    setup_root = (HERE / "setup-page").resolve()
-                    target = (web_root / name).resolve()
-                    root = setup_root if target.is_relative_to(setup_root) else web_root
-                if not target.is_relative_to(root) or not target.is_file():
-                    raise Refused(404, "Nothing here.")
-                return target.read_bytes(), kind
-            if not url.path.startswith("/api/"):
-                raise Refused(404, "Nothing here.")
-            self.check_token()
-            if url.path == "/api/job":
-                job = self.server.jobs.current
-                return {"job": job.view() if job else None}
-            if url.path not in self.gets:
-                raise Refused(404, "Nothing here.")
-            return self.gets[url.path]({k: v[0] for k, v in parse_qs(url.query).items()})
-        self.answer(work)
+        self.answer(self._dispatch_get)
 
     def do_POST(self):
         def work():
@@ -564,37 +613,50 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(work)
 
     def act(self, body: dict) -> dict:
-        if self.path == "/api/jobs":
-            db = mv.open_db()
-            try:
-                self.server.jobs.start(*job_command(db, body))
-            finally:
-                db.close()
-            return {}
-        if self.path == "/api/job/stop":
-            self.server.jobs.close()
-            return {}
-        if self.path == "/api/mark":
-            return post_mark(body)
-        if self.path == "/api/setup":
-            start_hidden("setup", "--web")
-            return {}
-        if self.path == "/api/github":
-            start_hidden("setup", "--github")
-            return {}
-        raise Refused(404, "Nothing here.")
+        handler = _LEGACY_POSTS.get(self.path)
+        if handler is None:
+            raise Refused(404, "Nothing here.")
+        return handler(self, body)
 
 
-def make_server(port: int) -> Server:
+_LEGACY_POSTS = LOCAL_POSTS
+
+
+class LocalDesktopHandler(_LoopbackHandler):
+    """Standalone private desktop handler; never inherits mv_web.Handler.act, mv_web.GETS, or Connect routes."""
+
+    files = LOCAL_FILES
+    gets = LOCAL_GETS
+    posts = LOCAL_POSTS
+
+    def do_GET(self):
+        self.answer(self._dispatch_get)
+
+    def do_POST(self):
+        def work():
+            self.check_sender(changes=True)
+            self.check_token()
+            url = urlsplit(self.path)
+            if url.path not in self.posts:
+                raise Refused(404, "Nothing here.")
+            return self.posts[url.path](self, self.body())
+        self.answer(work)
+
+
+def make_server(port: int, handler=None) -> Server:
     try:
-        return Server(port)
+        return Server(port, handler)
     except OSError:
         raise mv.VaultError(f"Port {port} is already in use, perhaps by another ModelVault window. "
                             "Close that one, or choose another with --port 8400.")
 
 
+def make_local_server(port: int) -> Server:
+    return make_server(port, LocalDesktopHandler)
+
+
 def cmd_web(args) -> None:
-    server = make_server(args.port)
+    server = make_local_server(args.port)
     # The part after # stays in the browser: it is never sent to a server or written to a log.
     address = f"http://127.0.0.1:{server.server_address[1]}/#token={server.token}"
     print(f"ModelVault is open at:\n  {address}\n\nThe link only works on this computer and only until you close "

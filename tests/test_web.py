@@ -70,7 +70,30 @@ def page(vault, monkeypatch):
     server.server_close()
 
 
+@pytest.fixture
+def desktop_page(vault, monkeypatch):
+    monkeypatch.setattr(mv_web, "SCRIPT", ROOT / "fake_cli.py")
+    monkeypatch.setenv("MODELVAULT_HOME", str(vault.home))
+    from fake_cli import make_hub
+    vault.hub.repos.update(make_hub().repos)
+    server = mv_web.make_local_server(0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    p = Page(server)
+    p.vault = vault
+    yield p
+    server.jobs.close()
+    server.shutdown()
+    server.server_close()
+
+
 ARCHIVE = {"action": "archive", "repo": "owner/tiny-abliterated", "commit": "c" * 40, "picks": [WEIGHTS]}
+
+
+@pytest.fixture
+def desktop_stored(desktop_page):
+    assert desktop_page.post("/api/jobs", ARCHIVE)[0] == 200
+    assert desktop_page.wait()["state"] == "done"
+    return desktop_page
 
 
 @pytest.fixture
@@ -143,7 +166,23 @@ def test_the_script_never_inserts_html():
         assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
 
 
-def test_private_local_ui_assets_are_served_without_leaking_paths(page):
+def test_private_desktop_handler_is_strictly_isolated_from_connect_and_legacy_handler(page, desktop_page):
+    assert not issubclass(mv_web.LocalDesktopHandler, mv_web.Handler)
+    assert not hasattr(mv_web.LocalDesktopHandler, "act")
+    assert mv_web.Handler.gets is mv_web.GETS and mv_web.Handler.files is mv_web.FILES
+    for priv in ("/api/local/vault", "/api/local/model", "/api/local/outbox"):
+        assert priv not in mv_web.GETS
+        assert page.raw("GET", priv)[0] == 404
+    for asset in ("/src/app.js", "/styles/app.css"):
+        assert page.raw("GET", asset, token=False)[0] == 404
+    # Legacy web app entrypoint/files and Connect disconnect route are not exposed on LocalDesktopHandler.
+    for blocked_get in ("/app.js", "/app.css", "/web/app.js", "/local-web/index.html", "/api/vault", "/api/model?id=1"):
+        assert desktop_page.raw("GET", blocked_get)[0] == 404
+    for blocked_post in ("/api/disconnect", "/api/connect", "/api/unknown"):
+        assert desktop_page.raw("POST", blocked_post, {})[0] == 404
+
+
+def test_private_local_ui_assets_are_served_without_leaking_paths(desktop_page):
     for path, fragment in (
         ("/", b"id=\"main-content\""),
         ("/styles/tokens.css", b"--bg-app"),
@@ -153,7 +192,7 @@ def test_private_local_ui_assets_are_served_without_leaking_paths(page):
         ("/src/api.js", b"/api/local/vault"),
         ("/icon.svg", b"<svg"),
     ):
-        status, headers, body = page.raw("GET", path, token=False)
+        status, headers, body = desktop_page.raw("GET", path, token=False)
         assert status == 200, path
         assert fragment in body, path
         assert "default-src 'none'" in headers["Content-Security-Policy"]
@@ -337,9 +376,37 @@ def test_an_unexpected_error_keeps_its_details_out_of_the_reply(page, monkeypatc
     assert "ZeroDivisionError" in capsys.readouterr().err
 
 
-def test_a_taken_port_is_explained(page):
+def test_a_taken_port_is_explained(page, desktop_page):
     with pytest.raises(mv.VaultError, match="--port"):
         mv_web.make_server(page.port)
+    with pytest.raises(mv.VaultError, match="--port"):
+        mv_web.make_local_server(desktop_page.port)
+
+
+def test_cmd_web_launches_private_local_desktop_handler(monkeypatch):
+    launched = []
+
+    class DummyServer:
+        server_address = ("127.0.0.1", 8377)
+        token = "t" * 43
+
+        class Jobs:
+            def busy(self): return False
+            def close(self): pass
+
+        jobs = Jobs()
+
+        def serve_forever(self): raise KeyboardInterrupt()
+        def server_close(self): pass
+
+    def fake_local(port):
+        launched.append(port)
+        return DummyServer()
+
+    monkeypatch.setattr(mv_web, "make_local_server", fake_local)
+    monkeypatch.setattr(mv_web, "make_server", lambda _p: (_ for _ in ()).throw(AssertionError("cmd_web must not use Handler")))
+    mv_web.cmd_web(type("Args", (), {"port": 8377, "no_browser": True})())
+    assert launched == [8377]
 
 
 def test_the_result_is_shown_without_terminal_instructions(stored):
@@ -361,8 +428,8 @@ def test_a_model_can_be_made_public_and_taken_down(stored):
 
 # ---------------------------------------------------------------- private local endpoints (vault.db + outbox)
 
-def test_local_endpoints_return_real_snapshot_verification_and_outbox_data(stored):
-    status, vault_data = stored.get("/api/local/vault")
+def test_local_endpoints_return_real_snapshot_verification_and_outbox_data(desktop_stored):
+    status, vault_data = desktop_stored.get("/api/local/vault")
     assert status == 200
     assert vault_data["connected"] is True
     assert vault_data["local_device_id"]
@@ -372,10 +439,10 @@ def test_local_endpoints_return_real_snapshot_verification_and_outbox_data(store
     assert model["archive_id"] and model["inventory_sha256"]
     assert model["outbox_state"] == "pending"
 
-    assert stored.post("/api/jobs", {"action": "verify", "id": 1})[0] == 200
-    assert stored.wait()["state"] == "done"
+    assert desktop_stored.post("/api/jobs", {"action": "verify", "id": 1})[0] == 200
+    assert desktop_stored.wait()["state"] == "done"
 
-    status, detail = stored.get("/api/local/model?id=1")
+    status, detail = desktop_stored.get("/api/local/model?id=1")
     assert status == 200
     assert detail["status"] == "verified"
     assert len(detail["verification_runs"]) == 1
@@ -383,7 +450,7 @@ def test_local_endpoints_return_real_snapshot_verification_and_outbox_data(store
     assert len(detail["outbox_rows"]) == 2
     assert detail["files"][0]["sha256"]
 
-    status, outbox = stored.get("/api/local/outbox")
+    status, outbox = desktop_stored.get("/api/local/outbox")
     assert status == 200
     assert outbox["local_device_id"] == vault_data["local_device_id"]
     assert outbox["cloud_sync"]["available"] is False
@@ -393,20 +460,20 @@ def test_local_endpoints_return_real_snapshot_verification_and_outbox_data(store
     assert all(r["local_model_id"] == 1 and r["repo"] == "owner/tiny-abliterated" for r in outbox["rows"])
 
 
-def test_local_endpoints_keep_second_copy_paths_and_tolerate_rows_without_snapshots(page):
+def test_local_endpoints_keep_second_copy_paths_and_tolerate_rows_without_snapshots(desktop_page):
     db = mv.open_db()
     with db:
         db.execute("INSERT INTO models VALUES(1,'demo/legacy-row',?, 'mit', -1, '2026-12-01', 'stored', NULL, NULL)", ("a" * 40,))
         db.execute("INSERT INTO copies(model_id, kind, location, commit_id, status, created) VALUES(1, 'drive', 'D:\\Backups', ?, 'ready', '2026-12-01')", ("a" * 40,))
     db.close()
-    status, vault_data = page.get("/api/local/vault")
+    status, vault_data = desktop_page.get("/api/local/vault")
     assert status == 200 and vault_data["models"][0]["archive_id"] is None
-    status, detail = page.get("/api/local/model?id=1")
+    status, detail = desktop_page.get("/api/local/model?id=1")
     assert status == 200 and detail["copies"][0]["location"] == "D:\\Backups"
     assert detail["verification_runs"] == [] and detail["outbox_rows"] == []
 
 
 @pytest.mark.parametrize("path", ["/api/local/vault", "/api/local/model?id=1", "/api/local/outbox"])
-def test_local_endpoints_also_require_session_token(page, path):
-    assert page.raw("GET", path, token=False)[0] == 401
-    assert page.raw("GET", path, headers={"Host": "evil.example"})[0] == 403
+def test_local_endpoints_also_require_session_token(desktop_page, path):
+    assert desktop_page.raw("GET", path, token=False)[0] == 401
+    assert desktop_page.raw("GET", path, headers={"Host": "evil.example"})[0] == 403

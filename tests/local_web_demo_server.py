@@ -64,7 +64,7 @@ def seed_vault() -> None:
 if __name__ == "__main__":
     seed_vault()
     mv_web.SCRIPT = Path(__file__).resolve().parent / "fake_cli.py"
-    server = mv_web.make_server(0)
+    server = mv_web.make_local_server(0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     url = f"http://127.0.0.1:{server.server_address[1]}/#token={server.token}"
