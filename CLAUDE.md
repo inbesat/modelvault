@@ -59,6 +59,8 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - `web/search.js` asks Hugging Face for models from the browser. `tests/test_hub_search.py` runs it in Node.
 - `web/pages.js` holds Transfers, Health and This PC. The website can be newer than ModelVault on a PC, so ask `can("feature")`
   before using anything newer than 1.3.0, and keep `/api/job` and `/api/jobs` as they are for an older website.
+- `local-web/` came with pull request 2: another layout of the local page, opened with `web --desktop` and served by `LocalDesktopHandler`.
+  It has no Transfers, Health or This PC. The website must never get its addresses.
 - Commands share one Telegram login, so they run one at a time through `mv_jobs.Queue`, which holds `queue.lock`. Work left waiting
   after a restart stays on hold until the owner says go.
 - The shared Supabase catalogue isn't being built, because both PCs already share through the channel and Sync. The owner left that

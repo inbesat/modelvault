@@ -29,7 +29,11 @@ PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON}/python-{PYTHON}-embed-
 PYTHON_HASH = "f05e28d161c6b15af64a7cb7f08b4a22b3a6b03eee71baee24ea557b3bdd5798"
 BUILD, DIST = ROOT / "build", ROOT / "dist"
 STAGE = BUILD / "stage"
-PAGES = {"web": (".html", ".js", ".css", ".svg"), "setup-page": (".html", ".js")}
+PAGES = {
+    "web": (".html", ".js", ".css", ".svg"),
+    "setup-page": (".html", ".js"),
+    "local-web": (".html", ".js", ".css", ".svg"),
+}
 
 
 def get_python() -> Path:
@@ -48,7 +52,7 @@ def app_files() -> list[Path]:
     """Only what ModelVault needs to run, by name, so nothing private or left over can slip in."""
     files = [ROOT / "modelvault.py", *sorted(ROOT.glob("mv_*.py"))]
     for folder, kinds in PAGES.items():
-        files += sorted(f for f in (ROOT / folder).iterdir() if f.suffix in kinds)
+        files += sorted(f for f in (ROOT / folder).rglob("*") if f.is_file() and f.suffix in kinds)
     return files
 
 

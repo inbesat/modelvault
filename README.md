@@ -75,7 +75,7 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 
 | Command | What it does |
 |---|---|
-| `python modelvault.py web` | Opens a local page with most of the commands below |
+| `python modelvault.py web` | Opens a local page with most of the commands below. `--desktop` opens it in another layout |
 | `python modelvault.py connect <website>` | Lets your website use ModelVault on this PC. `--remove` undoes it |
 | `python modelvault.py open` | Used by the Connect button. You don't need to run it |
 | `python modelvault.py archive <link>` | Archives a model. Shows the versions and sizes, then asks |

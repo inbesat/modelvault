@@ -22,6 +22,7 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qs, urlsplit
 
 import modelvault as mv
+import mv_catalogue as mc
 import mv_details
 import mv_health
 import mv_publish
@@ -36,6 +37,24 @@ FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
          "/pages.js": ("pages.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
+# Private desktop UI assets served exclusively on `modelvault.py web` (never exposed via mv_connect.py).
+LOCAL_FILES = {
+    "/": ("local-web", "index.html", "text/html"),
+    "/icon.svg": ("local-web", "icon.svg", "image/svg+xml"),
+    "/search.js": ("web", "search.js", "text/javascript"),
+    "/styles/tokens.css": ("local-web", "styles/tokens.css", "text/css"),
+    "/styles/app.css": ("local-web", "styles/app.css", "text/css"),
+    "/src/app.js": ("local-web", "src/app.js", "text/javascript"),
+    "/src/api.js": ("local-web", "src/api.js", "text/javascript"),
+    "/src/components/ui.js": ("local-web", "src/components/ui.js", "text/javascript"),
+    "/src/views/vault.js": ("local-web", "src/views/vault.js", "text/javascript"),
+    "/src/views/find.js": ("local-web", "src/views/find.js", "text/javascript"),
+    "/src/views/add.js": ("local-web", "src/views/add.js", "text/javascript"),
+    "/src/views/localModel.js": ("local-web", "src/views/localModel.js", "text/javascript"),
+    "/src/views/sharedCatalogue.js": ("local-web", "src/views/sharedCatalogue.js", "text/javascript"),
+    "/src/views/syncDashboard.js": ("local-web", "src/views/syncDashboard.js", "text/javascript"),
+    "/src/views/onboarding.js": ("local-web", "src/views/onboarding.js", "text/javascript"),
+}
 BODY_LIMIT = 100_000
 PORTS = range(8377, 8387)        # the first free one, unless the owner chose
 IDLE_SECONDS = 15 * 60           # an open page asks more often than this
@@ -259,6 +278,204 @@ GETS = {"/api/vault": get_vault, "/api/model": get_model, "/api/inspect": get_in
         "/api/compare": get_compare, "/api/status": get_status}
 
 
+def _snapshot_meta(db, model_id: int) -> dict:
+    snap = mc.snapshot_for_model(db, model_id)
+    if snap is None:
+        return {"archive_id": None, "manifest_version": None, "inventory_sha256": None,
+                "manifest_sha256": None, "gated": None, "binding_revision": None,
+                "file_count": None, "part_count": None, "outbox_state": None}
+    binding = mc.latest_binding(db, snap["archive_id"])
+    row = db.execute(
+        "SELECT state FROM sync_outbox WHERE entity_kind='archive' AND operation='record' AND entity_id=? LIMIT 1",
+        (snap["archive_id"],),
+    ).fetchone()
+    if snap["manifest_version"] == 1:
+        outbox_state = "legacy_v1"
+    elif row is not None:
+        outbox_state = row["state"]
+    else:
+        outbox_state = None
+    return {
+        "archive_id": snap["archive_id"],
+        "manifest_version": snap["manifest_version"],
+        "inventory_sha256": snap["inventory_sha256"],
+        "manifest_sha256": snap["manifest_sha256"],
+        "gated": bool(snap["gated"]) if snap["gated"] is not None else None,
+        "binding_revision": binding["binding_revision"] if binding is not None else None,
+        "file_count": snap["file_count"],
+        "part_count": snap["part_count"],
+        "outbox_state": outbox_state,
+    }
+
+
+def _outbox_counts(db) -> dict:
+    rows = db.execute("SELECT state, COUNT(*) AS n FROM sync_outbox GROUP BY state").fetchall()
+    counts = {"pending": 0, "in_flight": 0, "done": 0, "dead": 0}
+    for r in rows:
+        if r["state"] in counts:
+            counts[r["state"]] = int(r["n"])
+    legacy_v1 = db.execute("SELECT COUNT(*) FROM archive_snapshots WHERE manifest_version = 1").fetchone()[0]
+    v2_count = db.execute("SELECT COUNT(*) FROM archive_snapshots WHERE manifest_version = 2").fetchone()[0]
+    counts["legacy_v1_archives"] = int(legacy_v1)
+    counts["v2_archives"] = int(v2_count)
+    return counts
+
+
+def get_local_vault(_query) -> dict:
+    """Rich local-only vault state for the private desktop UI; never inherited by mv_connect.py."""
+    db = mv.open_db()
+    try:
+        summaries = mv.summaries(db)
+        models = [{**s, **_snapshot_meta(db, s["id"])} for s in summaries]
+        return {
+            "features": FEATURES,
+            "connected": telegram_ready(),
+            "publishing_ready": mv_publish.settings_file().exists(),
+            "local_device_id": mc.local_device_id(db),
+            "tool_version": mc.TOOL_VERSION,
+            "outbox_summary": _outbox_counts(db),
+            "models": models,
+            "marks": mv_search.marked(db),
+        }
+    finally:
+        db.close()
+
+
+def get_local_model(query) -> dict:
+    """Detailed local archive view including verification_runs and outbox status."""
+    db = mv.open_db()
+    try:
+        number = query.get("id", "")
+        need(number.isdigit(), "Which model?")
+        m = mv.find_model(db, number)
+        [summary] = [s for s in mv.summaries(db) if s["id"] == m["id"]]
+        files = [{"path": mv.shown(f["path"]), "size": f["size"], "sha256": f["sha256"],
+                  "git_sha1": f["git_sha1"], "hash": f["sha256"] or f["git_sha1"],
+                  "part_size": f["part_size"], "parts": len(mv.file_parts(db, f["id"])),
+                  "needed": len(mv.split_parts(f["size"], f["part_size"]))}
+                 for f in mv.model_files(db, m["id"])]
+        events = [{**e, "word": mv_watch.WORDS.get(e["kind"], e["kind"])} for e in mv_watch.timeline(db, m)]
+        meta = _snapshot_meta(db, m["id"])
+        runs = []
+        outbox_rows = []
+        if meta["archive_id"]:
+            run_rows = db.execute(
+                "SELECT id, result, checked_files, checked_parts, checked_bytes, tool_version, "
+                "failure_summary, started_at, finished_at, recorded_at "
+                "FROM verification_runs WHERE archive_id=? ORDER BY recorded_at DESC, rowid DESC",
+                (meta["archive_id"],),
+            ).fetchall()
+            runs = [dict(r) for r in run_rows]
+            run_ids = {r["id"] for r in runs}
+            candidates = db.execute(
+                "SELECT id, entity_kind, entity_id, operation, idempotency_key, state, attempts, "
+                "last_error, created_at, updated_at, published_at "
+                "FROM sync_outbox ORDER BY created_at DESC LIMIT 200"
+            ).fetchall()
+            for r in candidates:
+                if r["entity_id"] == meta["archive_id"] or r["entity_id"] in run_ids:
+                    outbox_rows.append(dict(r))
+        return {**summary, **meta, "files": files, "timeline": events,
+                "verification_runs": runs, "outbox_rows": outbox_rows}
+    finally:
+        db.close()
+
+
+def get_local_outbox(_query) -> dict:
+    """Read-only local outbox and device identity summary (pending cloud sync milestones E1-E6)."""
+    db = mv.open_db()
+    try:
+        archive_refs = {
+            r["archive_id"]: (r["model_id"], r["repo"], r["commit_id"], r["manifest_version"])
+            for r in db.execute(
+                "SELECT archive_id, model_id, repo, commit_id, manifest_version FROM archive_snapshots"
+            ).fetchall()
+        }
+        run_archive = {
+            r["id"]: r["archive_id"]
+            for r in db.execute("SELECT id, archive_id FROM verification_runs").fetchall()
+        }
+        raw_rows = db.execute(
+            "SELECT id, entity_kind, entity_id, operation, idempotency_key, state, attempts, "
+            "last_error, payload, created_at, updated_at, published_at "
+            "FROM sync_outbox ORDER BY created_at DESC LIMIT 200"
+        ).fetchall()
+        rows = []
+        for r in raw_rows:
+            item = {k: r[k] for k in r.keys() if k != "payload"}
+            if item["entity_kind"] == "archive":
+                arch_id = item["entity_id"]
+            elif item["entity_kind"] == "verification":
+                arch_id = run_archive.get(item["entity_id"])
+            else:
+                try:
+                    arch_id = json.loads(r["payload"]).get("archive_id")
+                except (ValueError, TypeError, AttributeError):
+                    arch_id = None
+            ref = archive_refs.get(arch_id) if arch_id else None
+            item["local_model_id"] = ref[0] if ref else None
+            item["repo"] = ref[1] if ref else None
+            item["commit_short"] = ref[2][:8] if ref else None
+            item["manifest_version"] = ref[3] if ref else None
+            rows.append(item)
+        return {
+            "local_device_id": mc.local_device_id(db),
+            "telegram_connected": telegram_ready(),
+            "cloud_sync": {
+                "available": False,
+                "enabled": False,
+                "status_label": "Pending Milestones E1-E6 (E0 draft in docs/architecture/SYNC_CONTRACT.md)",
+            },
+            "counts": _outbox_counts(db),
+            "rows": rows,
+        }
+    finally:
+        db.close()
+
+
+LOCAL_GETS = {
+    "/api/local/vault": get_local_vault,
+    "/api/local/model": get_local_model,
+    "/api/local/outbox": get_local_outbox,
+    "/api/inspect": get_inspect,
+    "/api/evidence": get_evidence,
+    "/api/card": get_card,
+    "/api/publishing": get_publishing,
+}
+
+
+def _post_jobs(handler, body: dict) -> dict:
+    return handler.start(body)
+
+
+def _post_job_stop(handler, _body: dict) -> dict:
+    handler.server.jobs.stop_current()
+    return {}
+
+
+def _post_mark(_handler, body: dict) -> dict:
+    return post_mark(body)
+
+
+def _post_setup(_handler, _body: dict) -> dict:
+    start_hidden("setup", "--web")
+    return {}
+
+
+def _post_github(_handler, _body: dict) -> dict:
+    start_hidden("setup", "--github")
+    return {}
+
+
+LOCAL_POSTS = {
+    "/api/jobs": _post_jobs,
+    "/api/job/stop": _post_job_stop,
+    "/api/mark": _post_mark,
+    "/api/setup": _post_setup,
+    "/api/github": _post_github,
+}
+
+
 # ---------------------------------------------------------------- server
 
 class Server(ThreadingHTTPServer):
@@ -293,12 +510,12 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-class Handler(BaseHTTPRequestHandler):
+class _LoopbackHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version, sys_version = "ModelVault", ""
     timeout = 60
     unread = False           # whether a request's body is still waiting
-    files, gets, origin = FILES, GETS, "page"
+    files, gets, origin = {}, {}, "page"
     expired = "This page is from an earlier session. Open the link from the terminal again."
 
     def extra_headers(self) -> dict:
@@ -379,37 +596,40 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(status, json.dumps(result).encode(), "application/json")
 
-    def do_GET(self):
-        def work():
-            self.check_sender(changes=False)
-            url = urlsplit(self.path)
-            if self.path in self.files:
-                name, kind = self.files[self.path]
-                return (HERE / "web" / name).read_bytes(), kind
-            if not url.path.startswith("/api/"):
-                raise Refused(404, "Nothing here.")
-            self.check_token()
-            query = {k: v[0] for k, v in parse_qs(url.query).items()}
-            if url.path == "/api/job":         # what version 1.3.0 of the website asks for
-                return {"job": self.job_view(self.server.jobs.current())}
-            if url.path == "/api/queue":
-                found = self.server.jobs.view()
-                return {**found, "jobs": [self.job_view(j) for j in found["jobs"]]}
-            if url.path == "/api/queue/job":
-                need(query.get("id", "").isdigit(), "Which transfer?")
-                return self.job_view(self.server.jobs.shown(self.server.jobs.row(int(query["id"])), log=True))
-            if url.path not in self.gets:
-                raise Refused(404, "Nothing here.")
-            return self.gets[url.path](query)
-        self.answer(work)
+    def _read_static_file(self, path: str) -> tuple[bytes, str]:
+        entry = self.files[path]
+        if len(entry) == 3:
+            folder, name, kind = entry
+            root = (HERE / folder).resolve()
+            target = (root / name).resolve()
+        else:
+            name, kind = entry
+            web_root = (HERE / "web").resolve()
+            setup_root = (HERE / "setup-page").resolve()
+            target = (web_root / name).resolve()
+            root = setup_root if target.is_relative_to(setup_root) else web_root
+        if not target.is_relative_to(root) or not target.is_file():
+            raise Refused(404, "Nothing here.")
+        return target.read_bytes(), kind
 
-    def do_POST(self):
-        def work():
-            self.check_sender(changes=True)
-            self.check_token()
-            return self.act(self.body())
-        self.unread = True
-        self.answer(work)
+    def _dispatch_get(self):
+        self.check_sender(changes=False)
+        url = urlsplit(self.path)
+        if url.path in self.files:
+            return self._read_static_file(url.path)
+        if not url.path.startswith("/api/"):
+            raise Refused(404, "Nothing here.")
+        self.check_token()
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if url.path == "/api/job":         # what version 1.3.0 of the website asks for
+            return {"job": self.job_view(self.server.jobs.current())}
+        if url.path not in self.gets:
+            return self.more(url.path, query)
+        return self.gets[url.path](query)
+
+    def more(self, _path: str, _query: dict):
+        """Anything a page offers that needs its server and not only the list."""
+        raise Refused(404, "Nothing here.")
 
     def job_view(self, job):
         return job
@@ -426,6 +646,30 @@ class Handler(BaseHTTPRequestHandler):
             self.server.jobs.add(action="verify", title=f"Verifying {job['repo']}", argv=["verify", "@stored"], repo=job["repo"],
                                  origin=self.origin, after=number)
         return {"id": number}
+
+
+class Handler(_LoopbackHandler):
+    files, gets = FILES, GETS
+
+    def do_GET(self):
+        self.answer(self._dispatch_get)
+
+    def do_POST(self):
+        def work():
+            self.check_sender(changes=True)
+            self.check_token()
+            return self.act(self.body())
+        self.unread = True
+        self.answer(work)
+
+    def more(self, path: str, query: dict):
+        if path == "/api/queue":
+            found = self.server.jobs.view()
+            return {**found, "jobs": [self.job_view(j) for j in found["jobs"]]}
+        if path == "/api/queue/job":
+            need(query.get("id", "").isdigit(), "Which transfer?")
+            return self.job_view(self.server.jobs.shown(self.server.jobs.row(int(query["id"])), log=True))
+        return super().more(path, query)
 
     def queue(self, body: dict) -> dict:
         jobs, what = self.server.jobs, self.path.rpartition("/")[2]
@@ -462,18 +706,44 @@ class Handler(BaseHTTPRequestHandler):
         raise Refused(404, "Nothing here.")
 
 
-def make_server(port: int | None = None) -> Server:
+class LocalDesktopHandler(_LoopbackHandler):
+    """Standalone private desktop handler; never inherits mv_web.Handler.act, mv_web.GETS, or Connect routes."""
+
+    files = LOCAL_FILES
+    gets = LOCAL_GETS
+    posts = LOCAL_POSTS
+
+    def do_GET(self):
+        self.answer(self._dispatch_get)
+
+    def do_POST(self):
+        def work():
+            self.check_sender(changes=True)
+            self.check_token()
+            url = urlsplit(self.path)
+            if url.path not in self.posts:
+                raise Refused(404, "Nothing here.")
+            return self.posts[url.path](self, self.body())
+        self.unread = True
+        self.answer(work)
+
+
+def make_server(port: int | None = None, handler=None) -> Server:
     for number in PORTS if port is None else [port]:
         try:
-            return Server(number)
+            return Server(number, handler)
         except OSError:
             continue
     raise mv.VaultError("That port is already in use, perhaps by another ModelVault window. "
                         "Close that one, or choose another with --port 8400.")
 
 
+def make_local_server(port: int | None = None) -> Server:
+    return make_server(port, LocalDesktopHandler)
+
+
 def cmd_web(args) -> None:
-    server = make_server(args.port)
+    server = (make_local_server if getattr(args, "desktop", False) else make_server)(args.port)
     server.idle = getattr(args, "idle", False)
     # The part after # stays in the browser: it is never sent to a server or written to a log.
     address = f"http://127.0.0.1:{server.server_address[1]}/#token={server.token}"
