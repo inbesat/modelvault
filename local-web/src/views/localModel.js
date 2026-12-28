@@ -126,8 +126,9 @@ export async function renderLocalModelView(ctx, query) {
   const copyErrors = h("div", { role: "alert" });
   const historyErrors = h("div", { role: "alert" });
 
+  const uploaded = typeof m.uploaded === "number" ? m.uploaded : (m.parts || []).reduce((a, b) => a + b, 0);
   const actionMeta = {
-    incomplete: ["Continue storing", "continue", `Storing ${m.repo}`, "Resumes uploading remaining parts to Telegram cleanly."],
+    incomplete: ["Resume Upload", "continue", `Storing ${m.repo}`, `${humanBytes(uploaded)} of ${humanBytes(m.size)} uploaded. Resumes uploading remaining parts to Telegram cleanly.`],
     damaged: ["Repair damaged parts", "repair", `Repairing ${m.repo}`, "Checks damaged Telegram parts against intact local/original copies and re-uploads."],
     stored: ["Verify archive", "verify", `Verifying ${m.repo}`, `Downloads all ${humanBytes(m.size)} from Telegram and compares every file SHA-256.`],
     verified: ["Verify again", "verify", `Verifying ${m.repo}`, `Last verified ${shortDate(m.verified_at)}. Verifying re-reads all ${humanBytes(m.size)} from Telegram.`],

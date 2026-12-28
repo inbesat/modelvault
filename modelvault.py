@@ -132,6 +132,7 @@ class Progress:
     def __init__(self, total: int, label: str):
         self.total, self.label = max(total, 1), label
         self.done = self.shown = self.base = 0   # base: sent in an earlier run
+        self.model_id = None
         self.start = time.monotonic()
         self.peak = 0
         try:
@@ -140,10 +141,9 @@ class Progress:
         except ImportError:
             self.proc = None
 
-    def add(self, n: int) -> None:
-        self.done += n
+    def emit(self, force: bool = False) -> None:
         t = time.monotonic()
-        if t - self.shown < 0.5 and self.done < self.total:
+        if not force and t - self.shown < 0.5 and self.done < self.total:
             return
         self.shown = t
         if self.proc:
@@ -151,13 +151,20 @@ class Progress:
         speed = (self.done - self.base) / max(t - self.start, 0.01)
         left = (self.total - self.done) / max(speed, 1)
         if os.environ.get(PROGRESS_ENV):
-            print(PROGRESS_MARK + json.dumps({"label": self.label.strip(), "done": self.done, "total": self.total,
-                                              "speed": round(speed), "left": round(left)}), flush=True)
+            payload = {"label": self.label.strip(), "done": self.done, "total": self.total,
+                       "speed": round(speed), "left": round(left)}
+            if self.model_id is not None:
+                payload["model_id"] = self.model_id
+            print(PROGRESS_MARK + json.dumps(payload), flush=True)
             return
         line = (f"  {self.label} {100 * self.done / self.total:5.1f}%  {human(self.done)}"
                 f" of {human(self.total)}  {human(speed)}/s  {int(left // 60)}m{int(left % 60):02d}s left")
         width = shutil.get_terminal_size().columns - 1     # a wrapped line can't be overwritten
         print("\r" + line[:width].ljust(min(width, len(line) + 3)), end="", flush=True)
+
+    def add(self, n: int) -> None:
+        self.done += n
+        self.emit()
 
     def finish(self) -> None:
         print()
@@ -1132,39 +1139,51 @@ async def post_manifest(client, db, m) -> None:
 
 async def cmd_archive(args) -> None:
     cfg = load_config()
-    repo, revision, only = parse_link(args.link)
     db = open_db()
     m = None
-    if not (revision or only or args.files or args.all or args.pick):
-        m = db.execute("SELECT * FROM models WHERE repo=? AND channel=? AND status='incomplete' "
-                       "ORDER BY id DESC", (repo, cfg["channel"])).fetchone()
-    if m:
-        print(f"Continuing the unfinished archive of {repo}.")
+    resume_id = getattr(args, "resume_id", None)
+    if resume_id is not None:
+        m = find_model(db, str(resume_id))
+        if m["channel"] != cfg["channel"]:
+            raise VaultError("This archive belongs to another Telegram channel.")
+        if m["status"] != "incomplete" and all(file_complete(db, f) for f in model_files(db, m["id"])):
+            print(f"Already in the vault as number {m['id']}.")
+            return
+        if m["status"] != "incomplete":
+            raise VaultError(f"Archive {m['id']} isn't incomplete, so there is nothing to resume.")
+        print(f"Continuing the unfinished archive of {m['repo']} (number {m['id']}).")
     else:
-        info = await asyncio.to_thread(inspect_repo, repo, revision)
-        print(f"\n{info['repo']}\n  version  {info['commit'][:12]}\n  licence  {shown(info['license'] or 'not stated')}")
-        if info["gated"]:
-            print("  gated    yes, so you must have accepted its terms")
-        chosen = choose_files(info, only, args.files, args.all, args.yes, args.pick)
-        safe_targets(HOME, chosen)     # refuse now rather than fail at restore time
-        total = sum(f["size"] for f in chosen)
-        seconds = total * 8 / 20e6
-        print(f"\n{len(chosen)} files, {human(total)}. That uses about {human(total * 2)} of internet data, "
-              f"and takes about {max(1, round(seconds / 60))} min at 20 Mbps upload.")
-        if not args.yes and input("Archive it? [Y/n] ").strip().lower() not in ("", "y", "yes"):
-            print("Nothing was archived.")
-            return
-        existing = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=? ORDER BY id",
-                              (info["repo"], info["commit"], cfg["channel"])).fetchall()
-        same = [row for row in existing if same_selection(db, row["id"], chosen)]
-        duplicate = next((row for row in same if row["status"] != "incomplete"
-                          and all(file_complete(db, f) for f in model_files(db, row["id"]))), None)
-        if duplicate is not None:
-            print(f"Already in the vault as number {duplicate['id']}.")
-            return
-        m = next((row for row in same if row["status"] == "incomplete"), None)
+        repo, revision, only = parse_link(args.link)
+        if not (revision or only or args.files or args.all or args.pick):
+            m = db.execute("SELECT * FROM models WHERE repo=? AND channel=? AND status='incomplete' "
+                           "ORDER BY id DESC", (repo, cfg["channel"])).fetchone()
         if m:
-            print("Continuing the unfinished upload of these files.")
+            print(f"Continuing the unfinished archive of {repo}.")
+        else:
+            info = await asyncio.to_thread(inspect_repo, repo, revision)
+            print(f"\n{info['repo']}\n  version  {info['commit'][:12]}\n  licence  {shown(info['license'] or 'not stated')}")
+            if info["gated"]:
+                print("  gated    yes, so you must have accepted its terms")
+            chosen = choose_files(info, only, args.files, args.all, args.yes, args.pick)
+            safe_targets(HOME, chosen)     # refuse now rather than fail at restore time
+            total = sum(f["size"] for f in chosen)
+            seconds = total * 8 / 20e6
+            print(f"\n{len(chosen)} files, {human(total)}. That uses about {human(total * 2)} of internet data, "
+                  f"and takes about {max(1, round(seconds / 60))} min at 20 Mbps upload.")
+            if not args.yes and input("Archive it? [Y/n] ").strip().lower() not in ("", "y", "yes"):
+                print("Nothing was archived.")
+                return
+            existing = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=? ORDER BY id",
+                                  (info["repo"], info["commit"], cfg["channel"])).fetchall()
+            same = [row for row in existing if same_selection(db, row["id"], chosen)]
+            duplicate = next((row for row in same if row["status"] != "incomplete"
+                              and all(file_complete(db, f) for f in model_files(db, row["id"]))), None)
+            if duplicate is not None:
+                print(f"Already in the vault as number {duplicate['id']}.")
+                return
+            m = next((row for row in same if row["status"] == "incomplete"), None)
+            if m:
+                print("Continuing the unfinished upload of these files.")
     if m is None:
         stamp = now()
         with db:
@@ -1203,6 +1222,9 @@ async def cmd_archive(args) -> None:
     progress.done = sum(p["size"] for f in files for p in file_parts(db, f["id"]))
     already = progress.done
     progress.base = already
+    progress.model_id = m["id"]
+    if os.environ.get(PROGRESS_ENV):
+        progress.emit(force=True)
     try:
         async with web_client() as http:
             for f in todo:
@@ -1270,6 +1292,7 @@ def summaries(db) -> list[dict]:
         found.append({
             "id": m["id"], "repo": m["repo"], "commit": m["commit_id"], "status": m["status"],
             "license": shown(m["license"]) if m["license"] else None, "size": sum(f["size"] for f in files),
+            "uploaded": sum(parts),
             "created": m["created"], "verified_at": m["verified_at"], "important": m["repo"] in marks,
             "original": {"kind": seen["kind"], "at": seen["at"]} if seen else None,
             "copies": [dict(c) for c in copies], "parts": parts,
@@ -1563,6 +1586,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="one version by its exact listed name (can be repeated)")
     s.add_argument("--all", action="store_true", help="save every file in the model")
     s.add_argument("--yes", action="store_true", help="accept the suggestions without asking")
+    s.add_argument("--resume-id", type=int, metavar="NUMBER",
+                   help="continue this exact incomplete archive number")
     s.set_defaults(run=cmd_archive)
     sub.add_parser("list").set_defaults(run=cmd_list)
     s = sub.add_parser("verify")

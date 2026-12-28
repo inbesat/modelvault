@@ -134,7 +134,7 @@ def job_command(db, body: dict) -> dict:
     name, number = m["repo"], str(m["id"])
     if action == "continue":
         need(m["status"] == "incomplete", "That archive is already finished.")
-        return job(f"Storing {name}", ["archive", name, "--yes"], m)
+        return job(f"Storing {name}", ["archive", name, "--resume-id", number, "--yes"], m)
     if action in ("restore", "export"):
         replace = ["--replace"] if body.get("replace") is True else []
         title = "Restoring" if action == "restore" else "Copying to a drive:"

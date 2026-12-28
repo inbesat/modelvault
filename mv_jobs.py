@@ -77,6 +77,7 @@ class Run:
 
     def __init__(self, row, script):
         self.id, self.title, self.progress, self.stopping = row["id"], row["title"], None, False
+        self.model_id = row["model_id"]
         self.log, self.message, self.state = collections.deque(maxlen=200), "", "running"
         flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
         self.process = subprocess.Popen(
@@ -89,7 +90,10 @@ class Run:
     def read(self) -> None:
         for line in self.process.stdout:
             if line.startswith(mv.PROGRESS_MARK):
-                self.progress = json.loads(line[len(mv.PROGRESS_MARK):])
+                payload = json.loads(line[len(mv.PROGRESS_MARK):])
+                if isinstance(payload.get("model_id"), int) and self.model_id is None:
+                    self.model_id = payload["model_id"]
+                self.progress = {k: v for k, v in payload.items() if k != "model_id"}
             elif line.strip():
                 self.log.append(line.rstrip())
         # The page has buttons for the next step, so skip hints about what to type.
@@ -163,6 +167,16 @@ class Queue:
         argv = json.loads(row["argv"])
         if "@stored" in argv:
             raise Refused(409, "Try the transfer before this one again instead.")
+        if row["action"] in ("archive", "continue") and row["model_id"] is not None:
+            db = self.open()
+            try:
+                m = db.execute("SELECT id, repo, status FROM models WHERE id=?", (row["model_id"],)).fetchone()
+            finally:
+                db.close()
+            if m and m["status"] == "incomplete":
+                return self.add(action="continue", title=f"Storing {m['repo']}",
+                                argv=["archive", m["repo"], "--resume-id", str(m["id"]), "--yes"],
+                                model_id=m["id"], repo=m["repo"], origin=row["origin"], retry_of=number)
         return self.add(action=row["action"], title=row["title"], argv=argv, model_id=row["model_id"], repo=row["repo"],
                         origin=row["origin"], retry_of=number)
 
@@ -227,11 +241,13 @@ class Queue:
         if number is None:
             return None
         row, hold = self.shown(self.row(number), log=True), self.view()["hold"]
+        resumable = row["state"] in ("cancelled", "interrupted", "failed") and not (row["after_job"] and not row["started_at"])
         if hold and row["state"] == "queued":
             row |= {"state": "stopped", "message": hold}
         states = {"cancelled": "stopped", "interrupted": "failed", "skipped": "failed", "queued": "running"}
-        return {"id": row["id"], "title": row["title"], "state": states.get(row["state"], row["state"]),
-                "progress": row["progress"], "message": row["message"], "log": row["log"]}
+        return {"id": row["id"], "action": row["action"], "model_id": row["model_id"], "title": row["title"],
+                "state": states.get(row["state"], row["state"]), "resumable": resumable,
+                "stopping": row["stopping"], "progress": row["progress"], "message": row["message"], "log": row["log"]}
 
     def busy(self) -> bool:
         with self.guard:
@@ -354,6 +370,9 @@ class Queue:
                 if self.closing or (asked and asked[0]):
                     run.stop()
                     break
+                if run.model_id is not None and row["model_id"] is None:
+                    with db:
+                        db.execute("UPDATE jobs SET model_id=? WHERE id=? AND model_id IS NULL", (run.model_id, row["id"]))
                 if run.progress and time.monotonic() - saved > SAVE_EVERY:
                     saved = time.monotonic()
                     with db:
@@ -362,7 +381,7 @@ class Queue:
             run.reader.join(5)
             state = "done" if code == 0 else "failed" if not run.stopping else "interrupted" if self.closing else "cancelled"
             message = CLOSED if state == "interrupted" else run.message
-            stored = row["model_id"]
+            stored = row["model_id"] or run.model_id
             if stored is None and state == "done" and (hit := STORED.search("\n".join(run.log))):
                 stored = int(hit[1])
             with db:

@@ -1,5 +1,5 @@
 import { ApiProblem, fetchJob, startJob, stopJob, takeTokenFromHash } from "./api.js";
-import { badge, formatProgressNumbers, h, ICONS, noticeBox, svgIcon } from "./components/ui.js";
+import { badge, formatProgressNumbers, h, humanBytes, ICONS, noticeBox, svgIcon } from "./components/ui.js";
 import { renderAddView } from "./views/add.js";
 import { renderFindView } from "./views/find.js";
 import { renderLocalModelView } from "./views/localModel.js";
@@ -65,22 +65,36 @@ function showJobBanner() {
   box.hidden = !currentJob || jobDismissed;
   if (box.hidden) return;
   const running = currentJob.state === "running";
+  const stopping = running && Boolean(currentJob.stopping);
+  const canResume = !running && Boolean(currentJob.resumable)
+    && ["archive", "continue"].includes(currentJob.action) && Number.isInteger(currentJob.model_id);
   const p = currentJob.progress;
-  const pct = currentJob.state === "done" ? 100 : p ? Math.min(100, (100 * p.done) / p.total) : 0;
+  const pct = currentJob.state === "done" ? 100 : p && p.total ? Math.min(100, (100 * p.done) / p.total) : 0;
 
   document.getElementById("job-title").textContent = currentJob.title;
-  document.getElementById("job-stop").hidden = !running;
+  const stopBtn = document.getElementById("job-stop");
+  stopBtn.hidden = !running;
+  stopBtn.disabled = stopping;
+  document.getElementById("job-retry").hidden = !canResume;
   document.getElementById("job-close").hidden = running;
   const bar = document.getElementById("job-bar");
-  bar.hidden = !p || !(running || currentJob.state === "done");
+  bar.hidden = !p;
   bar.setAttribute("aria-valuenow", pct.toFixed(0));
   document.getElementById("job-fill").style.width = `${pct}%`;
-  document.getElementById("job-numbers").textContent = !running || !p ? "" : formatProgressNumbers(p);
+  document.getElementById("job-numbers").textContent = !p
+    ? ""
+    : running
+      ? formatProgressNumbers(p)
+      : currentJob.state === "done"
+        ? ""
+        : `${pct.toFixed(1)}%, ${humanBytes(p.done)} of ${humanBytes(p.total)} uploaded`;
 
   const stateEl = document.getElementById("job-state");
-  const text = running
-    ? (p ? "" : "Working...")
-    : ({ done: currentJob.message || "Finished.", stopped: "Stopped. Finished parts are kept.", failed: currentJob.message || "Failed." }[currentJob.state] || "");
+  const text = stopping
+    ? "Stopping..."
+    : running
+      ? (p ? "" : "Working...")
+      : ({ done: currentJob.message || "Finished.", stopped: "Stopped. Finished parts are kept.", failed: currentJob.message || "Failed." }[currentJob.state] || "");
   if (stateEl.textContent !== text) stateEl.textContent = text;
   stateEl.className = `page-subtitle${currentJob.state === "failed" ? " text-bad" : ""}`;
 
@@ -132,9 +146,26 @@ document.getElementById("job-stop").addEventListener("click", async (e) => {
     await stopJob();
   } catch (err) {
     document.getElementById("job-state").textContent = err.message;
-  } finally {
     e.target.disabled = false;
+  } finally {
     followJob();
+  }
+});
+
+document.getElementById("job-retry").addEventListener("click", async (e) => {
+  if (!currentJob || !Number.isInteger(currentJob.model_id)) return;
+  const btn = e.target;
+  btn.disabled = true;
+  document.getElementById("job-state").textContent = "Starting...";
+  try {
+    await startJob({ action: "continue", id: currentJob.model_id });
+    jobDismissed = false;
+    await followJob();
+  } catch (err) {
+    document.getElementById("job-state").textContent = err.message;
+    document.getElementById("job-state").className = "page-subtitle text-bad";
+  } finally {
+    btn.disabled = false;
   }
 });
 

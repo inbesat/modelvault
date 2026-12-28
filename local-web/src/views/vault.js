@@ -102,6 +102,8 @@ export async function renderVaultView(ctx) {
         visible.map((m) => {
           const orig = m.original && ORIGINAL_COPY[m.original.kind];
           const syncBadge = syncTagForModel(m);
+          const unfinished = m.status === "incomplete";
+          const uploaded = typeof m.uploaded === "number" ? m.uploaded : (m.parts || []).reduce((a, b) => a + b, 0);
           return h("li", { class: "model-row", "data-model": String(m.id) },
             h("div", { class: "model-row-top" },
               h("div", { class: "badges" },
@@ -109,10 +111,11 @@ export async function renderVaultView(ctx) {
                 h("a", { class: "model-title", href: `#/model?id=${m.id}` }, m.repo)),
               h("div", { class: "badges model-status-badges" },
                 syncBadge,
-                archiveStateBadge(m.status))),
+                archiveStateBadge(m.status),
+                unfinished && ctx.starterButton("Resume Upload", { action: "continue", id: m.id }, syncErrors, true))),
             partStrip(m, false),
             h("div", { class: "facts" },
-              h("span", { class: "num" }, humanBytes(m.size)),
+              h("span", { class: "num" }, unfinished ? `${humanBytes(uploaded)} of ${humanBytes(m.size)} uploaded` : humanBytes(m.size)),
               m.manifest_version && h("span", { class: "mono" }, `Manifest v${m.manifest_version}`),
               h("span", { class: "mono" }, `commit ${shortHash(m.commit, 8)}`),
               orig && badge(orig[0], orig[1]),

@@ -156,7 +156,22 @@ function tellBusy(note) {
       ? "so anything you start now waits its turn." : "so wait for this to finish or stop it at the bottom of the page."}`;
 }
 
-let jobRetry = null;     // { key: "id:state", label: "Resume" | "Try again" | null }
+function uploadedOf(m) {
+  return typeof m.uploaded === "number" ? m.uploaded : (m.parts || []).reduce((a, b) => a + b, 0);
+}
+
+function lastProgressText(p) {
+  if (!p || !p.total) return "";
+  const pct = Math.min(100, (100 * p.done) / p.total).toFixed(1);
+  return `${pct}%, ${human(p.done)} of ${human(p.total)} uploaded`;
+}
+
+let jobRetry = null;     // { key: "id:state", label: "Resume Upload" | "Try again" | null }
+
+function retryButtonLabel(action, state) {
+  if (["archive", "continue"].includes(action)) return "Resume Upload";
+  return ["cancelled", "interrupted"].includes(state) ? "Resume" : "Try again";
+}
 
 function showJob() {
   const box = byId("job");
@@ -165,31 +180,42 @@ function showJob() {
   box.hidden = !job || dismissed || listed;
   if (box.hidden) return;
   const running = job.state === "running";
+  const stopping = running && Boolean(job.stopping);
   const key = `${job.id}:${job.state}`;
-  const retryLabel = !running && jobRetry && jobRetry.key === key ? jobRetry.label : null;
+  let retryLabel = null;
+  if (!running && job.resumable !== undefined) {
+    const canResumeDirect = ["archive", "continue"].includes(job.action) && Number.isInteger(job.model_id);
+    if (job.resumable && (can("queue") || canResumeDirect)) {
+      retryLabel = retryButtonLabel(job.action, job.state === "stopped" ? "cancelled" : job.state);
+    }
+  } else if (!running && jobRetry && jobRetry.key === key) {
+    retryLabel = jobRetry.label;
+  }
   const p = job.progress;
-  const percent = job.state === "done" ? 100 : p ? Math.min(100, (100 * p.done) / p.total) : 0;
+  const percent = job.state === "done" ? 100 : p && p.total ? Math.min(100, (100 * p.done) / p.total) : 0;
   byId("job-title").textContent = job.title;
-  byId("job-stop").hidden = !running;
+  const stopBtn = byId("job-stop");
+  stopBtn.hidden = !running;
+  stopBtn.disabled = stopping;
   const retry = byId("job-retry");
   retry.hidden = !retryLabel;
   if (retryLabel) retry.textContent = retryLabel;
   byId("job-close").hidden = running;
-  byId("job-bar").hidden = !p || !(running || job.state === "done");
+  byId("job-bar").hidden = !p;
   byId("job-bar").setAttribute("aria-valuenow", percent.toFixed(0));
   byId("job-fill").style.width = `${percent}%`;
-  byId("job-numbers").textContent = !running || !p ? "" : numbers(p);
+  byId("job-numbers").textContent = !p ? "" : running ? numbers(p) : job.state === "done" ? "" : lastProgressText(p);
   const state = byId("job-state");
-  const text = running ? (p ? "" : "Working...") :
+  const text = stopping ? "Stopping..." : running ? (p ? "" : "Working...") :
     { done: job.message || "Finished.", stopped: "Stopped. Finished parts are kept.", failed: job.message }[job.state];
   if (state.textContent !== text) state.textContent = text;
-  state.className = job.state === "failed" ? "bad" : "";
+  state.className = job.state === "failed" ? "bad" : stopping ? "warn" : "";
   byId("job-details").hidden = job.log.length === 0;
   byId("job-log").textContent = job.log.join("\n");
 }
 
 async function checkJobRetry() {
-  if (!can("queue") || !job || !["stopped", "failed"].includes(job.state)) {
+  if (!can("queue") || !job || !["stopped", "failed"].includes(job.state) || job.resumable !== undefined) {
     jobRetry = null;
     return;
   }
@@ -201,7 +227,7 @@ async function checkJobRetry() {
     if (!job || `${job.id}:${job.state}` !== key) return;
     jobRetry = {
       key,
-      label: mayRetry(row) ? (["cancelled", "interrupted"].includes(row.state) ? "Resume" : "Try again") : null,
+      label: mayRetry(row) ? retryButtonLabel(row.action, row.state) : null,
     };
   } catch {
     if (job && `${job.id}:${job.state}` === key) jobRetry = { key, label: null };
@@ -273,8 +299,8 @@ byId("job-stop").addEventListener("click", async (e) => {
     await api("/api/job/stop", {});
   } catch (problem) {
     byId("job-state").textContent = problem.message;
+    e.target.disabled = false;
   }
-  e.target.disabled = false;
   followJob();
 });
 
@@ -286,7 +312,11 @@ byId("job-retry").addEventListener("click", async (e) => {
   state.className = "";
   state.textContent = SITE ? "If this needs your yes, ModelVault is asking on this PC." : "Starting...";
   try {
-    await api("/api/queue/retry", { id: job.id });
+    if (["archive", "continue"].includes(job.action) && Number.isInteger(job.model_id)) {
+      await api("/api/jobs", { action: "continue", id: job.model_id });
+    } else {
+      await api("/api/queue/retry", { id: job.id });
+    }
     dismissed = false;
     jobRetry = null;
     await followJob();
@@ -525,11 +555,18 @@ const ORDERS = {
 function vaultRow(m) {
   const problem = h("div", { role: "alert" });
   const weights = m.weights || [];
-  return h("li", { class: "model" },
+  const unfinished = m.status === "incomplete";
+  const uploaded = uploadedOf(m);
+  const actions = [];
+  if (unfinished) actions.push(starter("Resume Upload", { action: "continue", id: m.id }, problem, true));
+  else if (SITE && features.includes("download")) actions.push(downloader(m, problem));
+  const row = h("li", { class: "model" },
     h("div", { class: "title" }, h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)),
       weights.length > 0 && h("p", { class: "muted file" }, weights[0], weights.length > 1 && ` and ${count(weights.length - 1, "more file", "more files")}`)),
     h("span", { class: "weight" }, human(m.size)), strip(m), facts(m),
-    SITE && features.includes("download") && m.status !== "incomplete" && h("div", { class: "actions" }, downloader(m, problem)), problem);
+    actions.length > 0 && h("div", { class: "actions" }, actions), problem);
+  if (unfinished) row.querySelector(".facts").append(h("span", { class: "muted" }, `${human(uploaded)} of ${human(m.size)} uploaded`));
+  return row;
 }
 
 async function vaultPage(query) {
@@ -658,8 +695,9 @@ function nextStep(m, errors) {
     return h("div", { class: "note problem" }, h("p", {}, "Some parts are missing or damaged in Telegram. Repair it in the terminal on this PC:"),
       h("p", {}, h("code", {}, `.venv\\Scripts\\python modelvault.py repair ${m.id}`)));
   }
+  const uploaded = uploadedOf(m);
   const [text, body, why] = {
-    incomplete: ["Continue storing", { action: "continue", id: m.id }, "Finished parts are kept, so this carries on from there."],
+    incomplete: ["Resume Upload", { action: "continue", id: m.id }, `${human(uploaded)} of ${human(m.size)} uploaded. Finished parts are kept, so this carries on from there.`],
     damaged: ["Repair", { action: "repair", id: m.id }, "Finds the bad parts and uploads only those again."],
     stored: ["Verify", { action: "verify", id: m.id }, `Downloads all ${human(m.size)} again and checks every file against its original hash.`],
     verified: ["Verify again", { action: "verify", id: m.id }, `Last verified ${m.verified_at ? when(m.verified_at) : ""}. Verifying downloads all ${human(m.size)}.`],
