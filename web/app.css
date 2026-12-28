@@ -150,7 +150,7 @@ h1 + .panel { margin: 1.25rem 0; }
 .model > .strip, .model > [role="alert"] { grid-column: 1 / -1; }
 .model .title { align-self: start; }
 .file { margin: 0.1rem 0 0; font-size: 0.92rem; }
-.weight { font-size: 1.45rem; line-height: 1.2; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; align-self: start; }
+.weight { font-size: 1.45rem; line-height: 1.2; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; align-self: start; justify-self: end; }
 .model .actions { margin: 0; }
 .facts { display: flex; flex-wrap: wrap; gap: 0.1rem 1.25rem; margin: 0.25rem 0; max-width: none; }
 .plain li { padding: 0.55rem 0; border-bottom: 1px solid var(--line); }
@@ -247,7 +247,7 @@ button.big { font-size: 1.15rem; min-height: 3.5rem; padding: 0.75rem 1.75rem; }
 
 /* The pages with the menu. The setup pages keep the plain column above. */
 .app { max-width: none; padding: 0; }
-.app > header { padding: 0.5rem clamp(1rem, 4vw, 2rem) 0; margin: 0; background: var(--rail); border-bottom: 1px solid var(--line); }
+.app > header { padding: 0.5rem clamp(1rem, 4vw, 2rem); margin: 0; background: var(--rail); border-bottom: 1px solid var(--line); }
 .page { display: flex; flex-direction: column; min-height: 100vh; padding: 1.75rem clamp(1rem, 4vw, 2.75rem) 0; }
 .page > main { flex: 1; }
 .page > * { width: 100%; max-width: 76rem; }
