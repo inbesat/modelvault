@@ -222,9 +222,18 @@ def get_model(query) -> dict:
     return public_model(mv_web.get_model(query))
 
 
+def get_status(query) -> dict:
+    """Without this computer's folders and its number in the catalogue."""
+    status = mv_web.get_status(query)
+    del status["device"]
+    for part in ("telegram", "catalogue"):
+        status[part] = {**status[part], "detail": mv_jobs.without_paths(status[part]["detail"])}
+    return status
+
+
 class SiteHandler(mv_web.Handler):
     files, origin = {}, "site"
-    gets = {**mv_web.GETS, "/api/vault": get_vault, "/api/model": get_model}
+    gets = {**mv_web.GETS, "/api/vault": get_vault, "/api/model": get_model, "/api/status": get_status}
 
     def site(self) -> str | None:
         """The website, if this request comes from it."""

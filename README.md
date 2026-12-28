@@ -35,9 +35,13 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 **Find models** searches every public model on Hugging Face, on the website and on the local page. The icon beside a model copies its link, and **Store** opens its versions. Searching works before you connect, and on a phone.
 
-**Your vault** lists every stored model. The menu on the left narrows it to verified, damaged, unfinished, public or important ones, and the box above the list searches by model or file name. A model's page shows its parameters, architecture and context length as Hugging Face gave them, and the checksum of every file. Whatever is running stays in sight at the bottom of the page.
+**Your vault** lists every stored model. The menu on the left narrows it to verified, damaged, unfinished, public or important ones, or those whose original is gone or changed. The box above the list searches by model or file name. A model's page shows its parameters, architecture and context length as Hugging Face gave them, its saved model card, its checks, the checksum of every file, and what changed if you stored it more than once. Whatever is running stays in sight at the bottom of the page.
 
-- The website can store, continue, verify, sync, list and search. It can't delete, replace or repair anything in your channel.
+**Transfers** lists what is running, waiting and finished. You can start several things: they run one after another, because they share one Telegram login. The list survives closing the page or restarting the PC. What was waiting then stays on hold until you click **Carry on**, and an interrupted transfer continues from its finished parts with **Try again**.
+
+**Health** lists the models that need attention and the button that helps. **Quick scan** asks Telegram whether every part is still there and downloads nothing. Only **Verify** checks what is inside the parts. **This PC** shows the version and the Telegram connection, and tests the connections.
+
+- The website can store, continue, verify, sync, scan, list and search. It can't delete, replace or repair anything in your channel.
 - **Make it public** and **Take it down** on a model's page are described below. ModelVault asks on the PC each time.
 - **Sync** adds models that another PC stored in the channel to this PC's list. It only reads the channel. Models that are still uploading appear after they finish.
 - **Download** saves a stored model to `ModelVault` in this PC's Downloads folder and checks every file. ModelVault asks on the PC each time and shows the size, the free space and the folder. The website can't choose the folder or replace files that are already there. To use another folder, open the local page or run `restore`.
@@ -46,6 +50,8 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 - It works on Windows, not on phones. To undo it, run `connect --remove`.
 
 **A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so click **Sync** or run `sync` to add models stored from the other one. Keep both PCs on the same version: 1.1.0 and older can't read models stored by a newer one.
+
+**Going back to an older version:** 1.4.0 changes how the list on this PC is saved, so 1.3.0 can't open it afterwards. ModelVault keeps a copy from before the change in `.modelvault\backups`. Models in the channel aren't affected.
 
 ## The Windows setup file
 
@@ -108,6 +114,8 @@ If a transfer stops, run the same command again. Finished parts are kept.
 
 `mirror` needs a Hugging Face token with write access. Log in with `.venv\Scripts\hf auth login`.
 
+A recovery kit holds the lists of your archives, in case the PC and the lists in the channel are both lost. It holds no models and no login, but it names your models and channel, so keep it private.
+
 ## Making models public
 
 Everything you store stays private in Telegram. `publish` copies one model from there to a public GitHub repo, where anyone can download it without an account. It is streamed through memory, like archiving, and only becomes public once GitHub's checksum of every file matches yours. `unpublish` deletes the public copy and keeps the private one.
@@ -130,6 +138,8 @@ The key is encrypted for your Windows account and only sent to GitHub. Make a se
 `public-site` is a separate website for visitors. It reads `models.json` from the models repo and links to the files on GitHub. It never connects to ModelVault or Telegram, and doesn't mention them.
 
 Its home page shows the newest model's largest file as cubes in 3D, with the bits of the file's checksum as the pattern, and tells how the downloads work while you scroll. Visitors who ask for less motion, or whose browser has no WebGL, get the flat pattern. `public-site/three.js` is three.js 0.188.0 cut down with esbuild to the parts that `scene.js` imports. To use another part of it, make that file again.
+
+Visitors can search, sort and filter by family, format, quantization, licence and file size. A filter only shows when it would separate the models. The address keeps the choices, so a filtered list can be shared. Parameters and similar facts show for models published with 1.4.0 or newer.
 
 Copy `public-site/config.example.json` to `public-site/config.json` and fill in the site's name and the address of your list. Git ignores that file, because it names the account with the models. Then put the folder on any static host, as its own project. On Vercel, run this inside `public-site`:
 

@@ -184,7 +184,7 @@ def cmd_kit(args) -> None:
     (folder / "checksums.txt").write_text("\n".join(lines) + "\n", "utf-8")
     (folder / "READ ME.txt").write_text(KIT_NOTE, "utf-8")
     db.close()
-    print(f"Saved the lists of {len(models)} archives in {folder}. Keep it private, on another drive if you can.")
+    print(f"Saved the lists of {len(models)} {"archive" if len(models) == 1 else "archives"} in {folder}. Keep it private, on another drive if you can.")
 
 
 # ---------------------------------------------------------------- is everything connected

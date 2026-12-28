@@ -1,5 +1,6 @@
 """The website's Connect button: who may use this computer, and for what."""
 import json
+import sqlite3
 import os
 import pickle
 import threading
@@ -11,6 +12,7 @@ import pytest
 
 import modelvault as mv
 import mv_connect
+import mv_health
 import mv_publish
 import mv_web
 from fake_github import KEY, REPO
@@ -498,6 +500,20 @@ def test_windows_says_where_downloads_go():
 def test_nothing_else_is_there(helper, method, path):
     body = {"repo": "a/b", "important": True} if method == "POST" else None
     assert helper.raw(method, path, body)[0] == 404
+
+
+def test_the_status_for_the_site_names_nothing_private(helper, monkeypatch):
+    monkeypatch.setattr(mv_health, "telegram_state", lambda: ("unreadable", f"The settings can't be read. They are in {mv.CONFIG}."))
+    status = helper.get("/api/status")[1]
+    text = json.dumps(status)
+    assert "device" not in status and str(mv.HOME).replace("\\", "\\\\") not in text and "config.json" not in text
+    assert status["telegram"]["state"] == "unreadable" and "can't be read" in status["telegram"]["detail"]
+
+    def broken():
+        raise sqlite3.DatabaseError(f"file is not a database: {mv.HOME / 'vault.db'}")
+    monkeypatch.setattr(mv, "open_db", broken)
+    catalogue = helper.get("/api/status")[1]["catalogue"]
+    assert catalogue["ok"] is False and "vault.db" not in catalogue["detail"]
 
 
 def test_the_site_can_open_setup_only_until_telegram_is_connected(helper):
