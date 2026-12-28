@@ -422,8 +422,11 @@ def test_windows_says_where_downloads_go():
     assert folder.is_absolute() and folder.parent.is_dir()
 
 
-@pytest.mark.parametrize("method, path", [("GET", "/"), ("GET", "/app.js"), ("GET", "/api/nothing"),
-                                          ("POST", "/api/mark"), ("POST", "/api/nothing")])
+@pytest.mark.parametrize("method, path", [
+    ("GET", "/"), ("GET", "/app.js"), ("GET", "/src/app.js"), ("GET", "/styles/app.css"),
+    ("GET", "/api/nothing"), ("GET", "/api/local/vault"), ("GET", "/api/local/model?id=1"),
+    ("GET", "/api/local/outbox"), ("POST", "/api/mark"), ("POST", "/api/nothing"),
+])
 def test_nothing_else_is_there(helper, method, path):
     body = {"repo": "a/b", "important": True} if method == "POST" else None
     assert helper.raw(method, path, body)[0] == 404

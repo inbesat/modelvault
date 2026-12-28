@@ -1,16 +1,23 @@
 # Shared catalogue foundation (Milestone D)
 
-**Status: local/test-only implementation checkpoint. Not applied to a hosted
-Supabase project, and runtime PostgreSQL/RLS integration tests were not executed
-in the environment where this checkpoint was prepared.** The migrations, read
-queries and local test harness are committed for review; runtime behavior must
-not be treated as verified until the opt-in PostgreSQL/RLS suite runs against a
-disposable local database and passes.
+**Status: local/test-only implementation checkpoint, runtime-verified on
+disposable PostgreSQL 17.12 at test commit
+`ad8352f4b678a192306e46598476fd26918b4444`. Not applied to a hosted Supabase
+project.** The migrations, read queries and local test harness were run against
+a fresh disposable local PostgreSQL 17.12 database: the complete
+`rls_tests.sql` script exited 0 and reached `rls_tests.sql completed
+successfully (transaction rolled back)`, the opt-in PostgreSQL pytest reported
+`1 passed, 18 deselected`, the static schema tests reported `18 passed, 1
+skipped`, and the complete Python suite reported `627 passed, 1 skipped` (see
+Section 6). The historical "not executed / not verified" runtime status that
+appeared when this checkpoint was prepared is superseded for disposable local
+PostgreSQL; hosted Supabase deployment remains not executed and not verified.
 
 This document describes the implementation in `supabase/` and the static
 contract tests in `tests/test_shared_catalogue_schema.py`. The authoritative data
 dictionary remains [`SCHEMA.md`](SCHEMA.md); the privacy rules remain
-[`PRIVACY_ALLOWLIST.md`](PRIVACY_ALLOWLIST.md).
+[`PRIVACY_ALLOWLIST.md`](PRIVACY_ALLOWLIST.md); the finalized Milestone E0
+synchronization contract is [`SYNC_CONTRACT.md`](SYNC_CONTRACT.md).
 
 ## 1. Shared/local boundary
 
@@ -70,7 +77,7 @@ Telegram identifiers.
 | `supabase/migrations/20261227000003_shared_catalogue_rpcs.sql` | Inventory normalization, all 15 RPCs, failure-summary guard, final privilege sweep |
 | `supabase/queries/catalogue_queries.sql` | Documented, indexed read queries for the protected catalogue and history |
 | `supabase/tests/local_bootstrap.sql` | Local/test-only roles and minimal `auth.users`/`auth.uid()` stub |
-| `supabase/tests/rls_tests.sql` | Self-contained rollback RLS/RPC integration script (runtime not executed here) |
+| `supabase/tests/rls_tests.sql` | Self-contained rollback RLS/RPC integration script (passed on disposable PostgreSQL 17.12; see Section 6) |
 | `tests/test_shared_catalogue_schema.py` | Static contract tests plus opt-in local PostgreSQL integration test |
 
 Each migration is wrapped in `begin; ... commit;`, is ordering-stable by
@@ -94,7 +101,7 @@ model, archive, device, collection or classification in another workspace.
 | `repositories` | `id`, `workspace_id`, `model_id`, `provider`, `repo_id`, `repo_key`, `first_seen_at`, `last_seen_at`, `created_at` | A model's public source repository; unique `(workspace_id, provider, repo_key)`; workspace-scoped model FK. |
 | `repository_aliases` | `workspace_id`, `provider`, `alias`, `alias_key`, `repository_id`, `first_seen_at`, `last_seen_at` | Historical repository names so renames never create duplicate models; PK `(workspace_id, provider, alias_key)` and unique `(workspace_id, repository_id, alias_key)`. |
 | `revisions` | `id`, `workspace_id`, `repository_id`, `commit_sha`, `license_raw`, `license_spdx`, `gated`, `source_published_at`, `first_seen_at` | Immutable source revision; unique `(workspace_id, repository_id, commit_sha)`; workspace-scoped repository FK. |
-| `revision_files` | `id`, `workspace_id`, `revision_id`, `path`, `path_key`, `size_bytes`, `sha256`, `git_sha1`, `created_at` | Public repo-relative file metadata; unique `(revision_id, path)` and `(revision_id, path_key)`; hashes nullable only when genuinely unknown. |
+| `revision_files` | `id`, `workspace_id`, `revision_id`, `path`, `path_key`, `size_bytes`, `sha256`, `git_sha1`, `created_at` | Public repo-relative file metadata; unique `(workspace_id, revision_id, path)`; intentionally **no** unique constraint on `(revision_id, path_key)` (see [`SCHEMA.md`](SCHEMA.md)); hashes nullable only when genuinely unknown. |
 | `model_variants` | `id`, `workspace_id`, `model_id`, `label`, `format`, `quantization`, `parameter_count`, `is_primary`, `evidence_kind`, `evidence_note`, `derived_from_variant_id`, `created_at`, `updated_at` | Format/quantization variant of a model, not a second model row; unique `(workspace_id, model_id, label)`; one primary per model via partial unique index; `evidence_kind` is `declared`, `inferred_filename` or `manual`; derived-from FK is same workspace/model and deferred for atomic merges. |
 | `variant_files` | `workspace_id`, `variant_id`, `revision_file_id`, `role` | Links a variant to one or more revision files; `role` is `weights`, `config`, `tokenizer`, `mmproj`, `adapter`, `index` or `other` (shards are multiple files of one variant; `mmproj` is a role, not a model). |
 | `model_relationships` | `id`, `workspace_id`, `model_id`, `related_model_id`, `related_repo_id`, `relation`, `evidence_url`, `created_at` | Relationship claims (`base_model`, `finetune`, `adapter`, `merge`, `same_as`) against a model or public repo, with optional public evidence URL; unique relation-target index. |
@@ -180,7 +187,10 @@ membership path.
   a minimal profile row if needed). It is local/test-only for now; before a
   hosted launch, the owner must either replace/guard this bootstrap or wrap it
   in a controlled invitation/onboarding flow so arbitrary authenticated callers
-  cannot create unlimited workspaces.
+  cannot create unlimited workspaces. Milestone E0 locks Supabase Auth with
+  manually provisioned accounts and public signup disabled; the bootstrap guard
+  remains a pre-launch gate recorded in
+  [`SYNC_CONTRACT.md`](SYNC_CONTRACT.md) §4.1 and §13.
 - Owner-only RPCs manage membership: `add_workspace_member`,
   `update_workspace_member_role`, `remove_workspace_member`, and
   `list_workspace_members` (owner/editor/viewer readable). Direct table writes
@@ -283,11 +293,31 @@ ID is rejected as a conflict.
 
 ## 6. Local PostgreSQL test instructions
 
-Runtime RLS integration testing was **not executed** here because this
-environment has no usable local PostgreSQL/Supabase runtime; the static contract
-tests parse/check the committed SQL but do not replace a live run. The migration
-and RLS outcomes are therefore **not verified** at runtime yet. Do not report
-them as runtime-verified until the following succeeds.
+### Recorded disposable PostgreSQL 17.12 verification (28 December 2026)
+
+The complete runtime suite was executed on a fresh disposable **local**
+PostgreSQL 17.12 database against Milestone D test commit
+`ad8352f4b678a192306e46598476fd26918b4444` (parent
+`5cbc3404c8b8822b3823d164294362cda56af12b`; that test-only commit corrected
+shared-catalogue merge RLS expectations in `supabase/tests/rls_tests.sql`):
+
+- complete `supabase/tests/rls_tests.sql` via `psql -v ON_ERROR_STOP=1`:
+  **exit 0**, reached `rls_tests.sql completed successfully (transaction rolled
+  back)`;
+- opt-in PostgreSQL pytest (`tests/test_shared_catalogue_schema.py -k opt_in`):
+  **`1 passed, 18 deselected`**;
+- static schema contract tests (`tests/test_shared_catalogue_schema.py`):
+  **`18 passed, 1 skipped`** (the skipped test is the opt-in runtime test when
+  no database URL is set);
+- complete Python test suite: **`627 passed, 1 skipped`**.
+
+This closes the Milestone D local-runtime verification gate. The migrations, RLS,
+RPCs, triggers and view behavior are runtime-verified for disposable local
+PostgreSQL 17.12. They have **not** been applied to a hosted Supabase project;
+hosted deployment and hosted runtime behavior remain **not executed** and **not
+verified** until a separate explicit owner approval and deployment. The static
+contract tests still parse/check the committed SQL and do not replace a live run;
+rerun the local suite after any SQL change.
 
 ### Static contract tests (run anywhere)
 
@@ -328,7 +358,7 @@ $env:MODELVAULT_LOCAL_PG_URL = $env:LOCAL_PG_URL
 python -m pytest tests/test_shared_catalogue_schema.py -k opt_in
 ```
 
-Record the actual exit status, `psql` output and PostgreSQL version when the
-runtime suite is finally executed. Until then, the static tests and SQL parse
-checks are the only completed verification for this checkpoint; the runtime RLS
-suite remains **not executed** and **not verified**.
+Record the actual exit status, `psql` output and PostgreSQL version for every
+rerun. The recorded disposable PostgreSQL 17.12 run above is the verification
+baseline for this checkpoint; the earlier pending-runtime note is historical,
+and no hosted Supabase runtime verification has been performed.

@@ -1,9 +1,15 @@
 # Schema and data dictionary
 
 This is the final contract for the shared catalogue schema and its mapping to the
-local SQLite foundation. The shared schema is PostgreSQL (Supabase later); no
-hosted project or migration is created in Phase 0/1. Phase 2 will turn this
-contract into SQL migrations tested against a local/mock database.
+local SQLite foundation. The shared schema is PostgreSQL (Supabase later); the
+Milestone D migrations in `supabase/migrations/` implement these 21 tables and
+were runtime-verified on disposable PostgreSQL 17.12 (see
+[`SHARED_CATALOGUE_FOUNDATION.md`](SHARED_CATALOGUE_FOUNDATION.md)); no hosted
+Supabase project is configured or migrated. Milestone E2's planned additive
+change-capture tables (`workspace_change_state`, `workspace_changes`), triggers
+and pull/bootstrap RPCs are **not** part of this Milestone D schema; they are
+specified in [`SYNC_CONTRACT.md`](SYNC_CONTRACT.md) §8 and §10 and are not yet
+implemented. Milestone E0 is documentation-only.
 
 ## 1. Conventions
 
@@ -462,7 +468,8 @@ recursive policy evaluation. Roles come from table rows, not JWT metadata.
 ### RPC contracts (all idempotent where an ID is client-supplied)
 
 - **`ensure_repository_revision(p_workspace_id, p_provider, p_repo_id, p_commit_sha,
-  p_license_raw, p_gated, p_model_id default null, p_model_name default null)`**
+  p_license_raw, p_gated, p_model_id default null, p_model_name default null,
+  p_previous_repo_id default null)`**
   → JSON `{model_id, repository_id, revision_id, model_created, repository_created,
   alias_recorded}`. Resolves alias keys first; upserts repository by `(workspace,
   provider, repo_key)` and revision by `(workspace, repository, commit_sha)`;
@@ -778,6 +785,12 @@ New local tables created by migration 1 are specified exactly in
   (`binding_revision`, channel, manifest message ID, manifest hash, supersedes).
 - `verification_runs` — append-only local verification evidence.
 - `sync_outbox` — sanitized, idempotent publication queue.
+
+Milestone E0 plans further additive local-only schema for E1 (not implemented in
+E0): `sync_workspace_binding` (one active workspace per vault), outbox ownership
+columns and `held` state, and a separate replaceable `remote_cache.db` file. Pulled
+shared rows never enter local archive tables; see
+[`SYNC_CONTRACT.md`](SYNC_CONTRACT.md) §3 and §6.
 
 `archive_snapshots.model_id` is a unique 1:1 link to a local `models` row;
 multiple snapshots for the same `(repo, commit)` are different local rows after
