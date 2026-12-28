@@ -1210,22 +1210,33 @@ async def cmd_archive(args) -> None:
                 [{"path": f["path"], "size": f["size"], "sha256": f["sha256"],
                   "git_sha1": f["git_sha1"], "part_size": f["part_size"]} for f in files],
                 created_at=m["created"])
-    todo = [f for f in files if not file_complete(db, f)]
-    if not todo and m["status"] != "incomplete":
+    if m["status"] != "incomplete" and all(file_complete(db, f) for f in files):
         print(f"Already in the vault as number {m['id']}.")
         return
     with db:
         db.execute("UPDATE models SET status='incomplete', verified_at=NULL WHERE id=?", (m["id"],))
 
     client = await connect(cfg)
-    progress = Progress(sum(f["size"] for f in files), "Archiving")
-    progress.done = sum(p["size"] for f in files for p in file_parts(db, f["id"]))
-    already = progress.done
-    progress.base = already
-    progress.model_id = m["id"]
-    if os.environ.get(PROGRESS_ENV):
-        progress.emit(force=True)
     try:
+        saved = [p for f in files for p in file_parts(db, f["id"])]
+        if saved:
+            import mv_health
+            print("Checking previously uploaded parts...")
+            bad = await mv_health.look_at_parts(client, m["channel"], saved, SilentProgress())
+            if bad:
+                # Drop only confirmed bad checkpoints after the whole lookup succeeds.
+                with db:
+                    db.executemany("DELETE FROM parts WHERE file_id=? AND idx=? AND message_id=?",
+                                   [(p["file_id"], p["idx"], p["message_id"]) for p, _ in bad])
+                print(f"Uploading {len(bad)} missing or incorrectly sized parts again.")
+        todo = [f for f in files if not file_complete(db, f)]
+        progress = Progress(sum(f["size"] for f in files), "Archiving")
+        progress.done = sum(p["size"] for f in files for p in file_parts(db, f["id"]))
+        already = progress.done
+        progress.base = already
+        progress.model_id = m["id"]
+        if os.environ.get(PROGRESS_ENV):
+            progress.emit(force=True)
         async with web_client() as http:
             for f in todo:
                 def save(idx, offset, size, sha, msg_id, fid=f["id"]):

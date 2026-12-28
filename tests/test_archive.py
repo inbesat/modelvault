@@ -146,3 +146,35 @@ def test_list_shows_the_archive(archived, capsys):
     assert archived.run("list") == 0
     out = capsys.readouterr().out
     assert "owner/tiny" in out and "stored" in out and "5.3 MB" in out
+
+
+def test_resume_rechecks_missing_and_wrong_size_checkpoints(model):
+    model.tg.offline_from = 9
+    assert model.run("owner/tiny", "--yes") == 1
+    saved = list(model.tg.messages)
+    assert len(saved) >= 3
+    del model.tg.messages[saved[0]]
+    model.tg.messages[saved[-1]].document.size += 1
+    model.tg.offline_from = None
+    assert model.run("archive", "owner/tiny", "--resume-id", 1, "--yes") == 0
+    db = mv.open_db()
+    try:
+        kept = {p["message_id"] for p in db.execute("SELECT message_id FROM parts")}
+        assert kept.intersection(saved) == set(saved[1:-1])
+    finally:
+        db.close()
+    assert model.run("verify", 1) == 0
+
+
+def test_failed_resume_lookup_keeps_checkpoints(model, monkeypatch):
+    model.tg.offline_from = 9
+    assert model.run("owner/tiny", "--yes") == 1
+    before = weight_parts()
+    assert before
+
+    async def unavailable(*args, **kwargs):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(type(model.tg.client()), "get_messages", unavailable)
+    assert model.run("owner/tiny", "--yes") == 1
+    assert weight_parts() == before
