@@ -425,7 +425,7 @@ def ensure_schema(db_file, baseline_schema: str | None = None) -> sqlite3.Connec
 # ---------------------------------------------------------------- manifest validation
 
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
-TOOL_VERSION = "modelvault 1.4.0"      # the same as VERSION in installer/build.py
+TOOL_VERSION = "modelvault 1.4.1"      # the same as VERSION in installer/build.py
 EMPTY_FILE_SHA256 = hashlib.sha256(b"").hexdigest()
 VERIFICATION_FAILURE_SUMMARIES = frozenset({
     "part missing",
