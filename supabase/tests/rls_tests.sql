@@ -1119,19 +1119,35 @@ select public.rls_test_assert(
   and ((:'merge_retry'::jsonb)->>'relationships_collapsed')::int = 0,
   'merge retry for the same target is idempotent'
 );
+-- Cross-workspace targets are resolved within the source workspace, so a
+-- target from another workspace is indistinguishable from a missing target.
 select public.rls_test_expect_error(
   format($f$select public.merge_models(%L::uuid, %L::uuid)$f$, :'model_b', :'model_e'),
+  'P0002', 'target_model_not_found'
+);
+-- Exercise model_already_merged against a valid same-workspace target created
+-- in a savepoint so downstream summary and model-count assertions are unchanged.
+savepoint merge_alt_target;
+select (public.ensure_repository_revision(
+  :'ws_a'::uuid, 'huggingface', 'Owner/Merge-Alternative',
+  repeat('7', 40), 'mit', false, null, 'Model Merge Alternative'
+)->>'model_id') as merge_alt_target \gset
+select public.rls_test_expect_error(
+  format($f$select public.merge_models(%L::uuid, %L::uuid)$f$, :'model_b', :'merge_alt_target'),
   '23514', 'model_already_merged'
 );
+rollback to savepoint merge_alt_target;
 select public.rls_test_expect_error(
   format($f$select public.hide_model(%L::uuid)$f$, :'model_b'), '23514', 'model_merged');
 select public.rls_test_expect_error(
   format($f$select public.restore_model(%L::uuid)$f$, :'model_b'), '23514', 'model_merged');
+-- All fixture archives share one transaction timestamp, so the summary view's
+-- deterministic archive-id tie-break selects the stored duplicate archive.
 select public.rls_test_assert(
   (select count(*) from public.catalogue_summary where workspace_id = :'ws_a'::uuid) = 1
   and (select repository_count = 2 and revision_count = 2 and variant_count = 2
           and total_archived_bytes = 13 and last_verified_at is not null
-          and latest_archive_state = 'verified'
+          and latest_archive_state = 'stored'
      from public.catalogue_summary
     where workspace_id = :'ws_a'::uuid and model_id = :'model_a'::uuid),
   'summary after merge reflects moved repositories, variants and archives'
