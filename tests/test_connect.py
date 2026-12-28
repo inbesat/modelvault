@@ -15,6 +15,18 @@ from test_web import ARCHIVE, ROOT, Page
 SITE = "https://vault.example"
 CODE = "a" * 43
 URL = f"modelvault://connect?code={CODE}"
+DRIVE = r"E:\PrivateBackups\vault-drive\owner_tiny"
+MIRROR = "owner/private-mirror-repo"
+
+
+def add_second_copies():
+    db = mv.open_db()
+    with db:
+        db.execute("INSERT INTO models VALUES(1,'owner/tiny',?,NULL,-1,'2026-12-01','stored',NULL,NULL)", ("c" * 40,))
+        for kind, location in (("drive", DRIVE), ("mirror", MIRROR)):
+            db.execute("INSERT INTO copies(model_id, kind, location, commit_id, status, created) VALUES(?,?,?,?,?,?)",
+                       (1, kind, location, "c" * 40, "ready", mv.now()))
+    db.close()
 
 
 class Registry:
@@ -275,10 +287,65 @@ def test_the_site_cannot_run_anything_else(helper, tmp_path, action):
 
 
 @pytest.mark.parametrize("method, path", [("GET", "/"), ("GET", "/app.js"), ("GET", "/api/nothing"),
-                                          ("POST", "/api/mark"), ("POST", "/api/nothing")])
+                                          ("POST", "/api/mark"), ("POST", "/api/setup"), ("POST", "/api/nothing")])
 def test_nothing_else_is_there(helper, method, path):
     body = {"repo": "a/b", "important": True} if method == "POST" else None
     assert helper.raw(method, path, body)[0] == 404
+
+
+def test_the_site_cannot_open_setup(helper):
+    before = list(helper.vault.started)
+    assert helper.post("/api/setup", {})[0] == 404
+    assert helper.vault.started == before
+
+
+def test_the_site_sees_copies_without_locations(helper):
+    add_second_copies()
+    escaped_drive = json.dumps(DRIVE)[1:-1]
+    for path, model in (("/api/vault", lambda body: body["models"][0]),
+                        ("/api/model?id=1", lambda body: body)):
+        status, headers, raw = helper.raw("GET", path)
+        assert status == 200 and headers["Access-Control-Allow-Origin"] == SITE
+        text = raw.decode()
+        assert DRIVE not in text and escaped_drive not in text and MIRROR not in text
+        assert '"location"' not in text
+        assert model(json.loads(raw))["copies"] == [
+            {"kind": "drive", "status": "ready", "label": "External drive copy"},
+            {"kind": "mirror", "status": "ready", "label": "Private Hugging Face copy"},
+        ]
+
+
+def test_public_copies_only_returns_safe_allowlisted_fields():
+    assert mv_connect.public_copies([
+        {"kind": "drive", "status": "ready", "location": DRIVE, "repo": MIRROR},
+        {"kind": "mirror", "status": "partial", "location": MIRROR},
+        {"kind": DRIVE, "status": "ready", "location": DRIVE},
+        {"kind": "drive", "status": MIRROR, "location": DRIVE},
+        {"kind": "telegram", "status": "pending"},
+    ]) == [
+        {"kind": "drive", "status": "ready", "label": "External drive copy"},
+        {"kind": "mirror", "status": "partial", "label": "Private Hugging Face copy"},
+        {"kind": "other", "status": "ready", "label": "Second copy"},
+        {"kind": "drive", "status": "unknown", "label": "External drive copy"},
+        {"kind": "other", "status": "pending", "label": "Second copy"},
+    ]
+
+
+def test_the_local_page_keeps_second_copy_locations(vault):
+    add_second_copies()
+    server = mv_web.make_server(0)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    try:
+        page = Page(server)
+        for path, pick in (("/api/vault", lambda body: body["models"][0]),
+                           ("/api/model?id=1", lambda body: body)):
+            status, answer = page.get(path)
+            assert status == 200
+            assert [c["location"] for c in pick(answer)["copies"]] == [DRIVE, MIRROR]
+    finally:
+        server.jobs.close()
+        server.shutdown()
+        server.server_close()
 
 
 def test_disconnecting_stops_the_helper(helper):

@@ -29,6 +29,8 @@ PORT = 8391                      # web/app.js and web/vercel.json name it too
 IDLE_SECONDS = 15 * 60           # an open page asks more often than this
 KEY = r"Software\Classes\modelvault"
 ACTIONS = ("archive", "continue", "verify")
+COPY_KINDS = {"drive": "External drive copy", "mirror": "Private Hugging Face copy"}
+COPY_STATUSES = ("ready", "pending", "partial", "damaged")
 
 
 def on_windows() -> bool:
@@ -161,8 +163,34 @@ def cmd_open(args) -> int:
 
 # ---------------------------------------------------------------- answering the site
 
+def public_copies(copies) -> list[dict]:
+    """Second copies as the website may see them: no paths, no mirror names."""
+    result = []
+    for copy in copies if isinstance(copies, list) else []:
+        kind = copy.get("kind") if isinstance(copy, dict) else None
+        kind = kind if isinstance(kind, str) and kind in COPY_KINDS else "other"
+        status = copy.get("status") if isinstance(copy, dict) else None
+        status = status if isinstance(status, str) and status in COPY_STATUSES else "unknown"
+        result.append({"kind": kind, "status": status, "label": COPY_KINDS.get(kind, "Second copy")})
+    return result
+
+
+def public_model(model: dict) -> dict:
+    return {**model, "copies": public_copies(model.get("copies"))}
+
+
+def get_vault(query) -> dict:
+    vault = mv_web.get_vault(query)
+    return {**vault, "models": [public_model(m) for m in vault["models"]]}
+
+
+def get_model(query) -> dict:
+    return public_model(mv_web.get_model(query))
+
+
 class SiteHandler(mv_web.Handler):
     files = {}
+    gets = {**mv_web.GETS, "/api/vault": get_vault, "/api/model": get_model}
 
     def site(self) -> str | None:
         """The website, if this request comes from it."""
@@ -204,11 +232,13 @@ class SiteHandler(mv_web.Handler):
                 raise mv_web.Refused(409, "A transfer is running. Wait for it to finish, or stop it first.")
             self.server.close_soon()
             return {}
-        if self.path == "/api/jobs" and body.get("action") not in ACTIONS:
-            raise mv_web.Refused(403, "The website can't do that. Use the terminal on this computer.")
-        if self.path == "/api/mark":
-            raise mv_web.Refused(404, "Nothing here.")
-        return super().act(body)
+        if self.path == "/api/job/stop":
+            return super().act(body)
+        if self.path == "/api/jobs":
+            if body.get("action") not in ACTIONS:
+                raise mv_web.Refused(403, "The website can't do that. Use the terminal on this computer.")
+            return super().act(body)
+        raise mv_web.Refused(404, "Nothing here.")
 
 
 class SiteServer(mv_web.Server):
