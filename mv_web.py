@@ -295,7 +295,7 @@ def post_mark(body) -> dict:
 
 
 def post_category(body) -> bool:
-    """Save a category on this PC. Returns whether the storage group still has to hear about it."""
+    """Save a category on this PC. Returns whether it still has to be sent somewhere."""
     need(isinstance(body.get("category"), str) and body["category"] in mv_categories.NAMES, "Choose a category.")
     need(isinstance(body.get("uncensored", False), bool), "Is it uncensored?")
     db = mv.open_db()
@@ -303,7 +303,7 @@ def post_category(body) -> bool:
         m = known_model(db, body)
         with db:
             changed = mv_categories.put(db, m["repo"], body["category"], body.get("uncensored", False))
-        return changed and mv_group.saved(db) is not None
+        return changed and mv_categories.somebody_listens(db)
     finally:
         db.close()
 
@@ -733,7 +733,7 @@ class Handler(_LoopbackHandler):
     def category(self, body: dict) -> dict:
         if post_category(body):
             try:
-                self.server.jobs.add(action="share", title="Updating the list in the storage group",
+                self.server.jobs.add(action="share", title="Sending the changed category",
                                      argv=["category", "--share"], origin=self.origin)
             except Refused:
                 pass             # one is waiting already, and it sends every change

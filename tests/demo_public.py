@@ -25,6 +25,9 @@ def model(number, repo, licence, files):
     slug = repo.replace("/", "-").replace(".", "-")[:60].strip("-")
     about = {5: {"family": "Qwen", "architecture": "qwen3", "parameters": 8_190_735_360, "context": 40960, "task": "text-generation",
                  "base": "demo-lab/Example-8B"}, 3: {"family": "GPT-2", "architecture": "gpt2", "parameters": 137_022_720}}.get(number)
+    kind = {5: {"category": "chat", "uncensored": True}, 4: {"category": "coding", "uncensored": True}, 3: {"category": "chat"},
+            2: {"category": "vision", "uncensored": True}}.get(number)      # number 1 was never sorted
+    about = {**(about or {}), **(kind or {})}
     return {**({"about": about} if about else {}), "id": f"{slug}-{number:012x}", "repo": repo, "commit": f"{number:x}" * 40, "license": licence,
             "size": sum(f[1] for f in files), "files": made, "published": f"2026-12-{10 + number}T10:00:00+00:00",
             "sources": [f"https://github.com/someone/models/releases/download/{slug}/"]}

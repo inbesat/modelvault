@@ -12,6 +12,7 @@ from telethon import errors
 
 import modelvault as mv
 import mv_publish
+import mv_web
 from conftest import blob
 from fake_github import KEY, REPO
 
@@ -386,3 +387,101 @@ def test_publishing_stays_under_the_memory_limit_and_off_the_disk(tmp_path):
     assert cost["codes"] == [0, 0] and cost["received"] >= 400_000_000 and cost["chunked"] is False
     assert cost["peak"] < 200_000_000
     assert cost["written"] < 2_000_000
+
+
+# ---------------------------------------------------------------- the category next to a public model
+
+def lists_saved(github):
+    return [r for r in github.requests if r.method == "PUT"]
+
+
+def test_a_model_is_published_with_its_category(ready):
+    assert ready.run("category", "1", "coding", "--uncensored") == 0
+    assert ready.run("publish", "1", "--yes") == 0
+    about = only(ready.github.listed)["about"]
+    assert about["category"] == "coding" and about["uncensored"] is True
+
+
+def forget_category():
+    """Like a model stored before there were categories."""
+    db = mv.open_db()
+    with db:
+        db.execute("DELETE FROM categories")
+    db.close()
+
+
+def test_a_model_nobody_sorted_is_published_without_a_category(ready):
+    forget_category()
+    assert ready.run("publish", "1", "--yes") == 0
+    assert not {"category", "uncensored"} & only(ready.github.listed).get("about", {}).keys()
+
+
+def test_changing_the_category_updates_the_public_list_and_nothing_else(ready, capsys):
+    ready.run("publish", "1", "--yes")
+    before, files = only(ready.github.listed), ready.github.public(only(ready.github.listed)["id"])
+    ready.github.requests.clear()
+    assert ready.run("category", "1", "chat", "--uncensored") == 0
+    now = only(ready.github.listed)
+    assert now["about"] == {**before.get("about", {}), "category": "chat", "uncensored": True}
+    assert {**now, "about": 0} == {**before, "about": 0} and ready.github.public(now["id"]) == files
+    assert "download site" in capsys.readouterr().out
+    assert not [r for r in ready.github.requests if r.url.host == "uploads.github.com" or r.method in ("POST", "DELETE", "PATCH")]
+    assert ready.run("category", "1", "vision", "--no-uncensored") == 0
+    about = only(ready.github.listed)["about"]
+    assert about["category"] == "vision" and "uncensored" not in about
+
+
+def test_sync_sorts_models_that_were_public_before_and_only_writes_changes(ready):
+    forget_category()
+    ready.run("publish", "1", "--yes")
+    ready.github.offline = True
+    assert ready.run("category", "1", "audio") == 0, "a problem at GitHub never undoes the choice"
+    ready.github.offline = False
+    assert "category" not in only(ready.github.listed).get("about", {})
+    ready.github.requests.clear()
+    assert ready.run("sync") == 0 and only(ready.github.listed)["about"]["category"] == "audio"
+    assert len(lists_saved(ready.github)) == 1
+    assert ready.run("sync") == 0 and len(lists_saved(ready.github)) == 1
+
+
+def test_sorting_leaves_models_alone_that_this_pc_doesnt_know(ready):
+    ready.run("publish", "1", "--yes")
+    doc = json.loads(ready.github.files["models.json"])
+    other = {**doc["models"][0], "id": "other-1", "repo": "other/model", "about": {"category": "vision"}}
+    ready.github.files["models.json"] = json.dumps({**doc, "models": [other, *doc["models"]]}).encode()
+    assert ready.run("category", "1", "chat") == 0
+    assert ready.github.listed[0] == other and ready.github.listed[1]["about"]["category"] == "chat"
+
+
+def test_sorting_two_models_at_once_from_two_pcs_keeps_both(ready):
+    ready.run("publish", "1", "--yes")
+    added = {**only(ready.github.listed), "id": "other-1", "repo": "other/model"}
+
+    def other_pc():
+        doc = json.loads(ready.github.files["models.json"])
+        ready.github.files["models.json"] = json.dumps({**doc, "models": [added, *doc["models"]]}).encode()
+    ready.github.beaten = other_pc
+    assert ready.run("category", "1", "chat") == 0
+    assert ready.github.listed[0] == added and ready.github.listed[1]["about"]["category"] == "chat"
+
+
+def test_an_unreadable_storage_group_never_spreads_an_old_category(ready):
+    assert ready.run("group", "--yes") == 0 and ready.run("category", "1", "chat") == 0
+    ready.run("publish", "1", "--yes")
+    doc = json.loads(ready.github.files["models.json"])
+    doc["models"][0]["about"]["category"] = "vision"       # the other PC chose this, and its message can't be read now
+    ready.github.files["models.json"] = json.dumps(doc).encode()
+    ready.tg.gone = tuple(ready.tg.groups)
+    ready.tg.groups.clear()
+    assert ready.run("sync") == 0 and only(ready.github.listed)["about"]["category"] == "vision"
+
+
+def test_without_publishing_a_category_never_asks_github(archived):
+    assert archived.run("category", "1", "chat") == 0 and archived.run("sync") == 0
+    assert archived.github.requests == []
+
+
+def test_the_page_sends_a_changed_category_when_publishing_is_set_up(archived):
+    assert mv_web.post_category({"id": 1, "category": "chat"}) is False
+    mv_publish.save_settings(REPO, KEY)
+    assert mv_web.post_category({"id": 1, "category": "coding"}) is True

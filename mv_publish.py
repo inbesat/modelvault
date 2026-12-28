@@ -22,6 +22,7 @@ from telethon import errors
 
 import modelvault as mv
 import mv_catalogue as mc
+import mv_categories
 import mv_details
 import mv_watch
 
@@ -118,7 +119,16 @@ def about_model(db, m) -> dict:
     """What is known about the model itself, for the public page. Only facts that were saved, and nothing from this PC."""
     found = mv_details.known(db, m)
     facts = {"family": found["family"], **{name: found["facts"].get(name) for name in ("architecture", "parameters", "context", "task", "base")}}
-    return {name: value for name, value in facts.items() if value}
+    return with_category(db, m["repo"], {name: value for name, value in facts.items() if value})
+
+
+def with_category(db, repo: str, about: dict) -> dict:
+    """The facts with the category chosen on this PC. Without a choice here they stay as they are."""
+    mine = mv_categories.get(db, repo)
+    if mine is None:
+        return about
+    rest = {name: value for name, value in about.items() if name not in ("category", "uncensored")}
+    return {**rest, "category": mine["category"], **({"uncensored": True} if mine["uncensored"] else {})}
 
 
 def refusal(db, m) -> str | None:
@@ -458,6 +468,30 @@ async def publish(db, args) -> None:
         await github.change_list(lambda entries: [entry, *(e for e in entries if e["id"] != entry["id"])], f"Add {m['repo']}")
     mv.log_event(db, m["id"], "published", f"in {github.repo}")
     print(f"{m['repo']} is public now. GitHub's checksums match for every file. The download site shows it within a few minutes.")
+
+
+async def show_categories(db) -> None:
+    """Bring the categories in the public list up to date. A problem here never undoes or fails anything else."""
+    if not settings_file().exists():
+        return
+
+    def now(entries: list[dict]) -> list[dict]:
+        found = []
+        for e in entries:
+            old = e["about"] if isinstance(e.get("about"), dict) else {}
+            new = with_category(db, e["repo"], old) if isinstance(e.get("repo"), str) else old
+            found.append(e if new == old else {**e, "about": new})
+        return found
+    try:
+        async with GitHub(load_settings()) as github:
+            entries, _ = await github.read_list()
+            changed = sum(a is not b for a, b in zip(entries, now(entries)))
+            if changed:
+                await github.change_list(now, "Update categories")
+                print(f"Changed the category of {changed} public model{'' if changed == 1 else 's'}. "
+                      "The download site shows it within a few minutes.")
+    except mv.VaultError as e:
+        print(f"The categories on the download site couldn't be updated now. The next sync tries again. ({e})")
 
 
 async def cmd_unpublish(args) -> None:

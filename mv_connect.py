@@ -37,7 +37,7 @@ except ImportError:
 
 PORT = 8391                      # web/app.js and web/vercel.json name it too
 KEY = r"Software\Classes\modelvault"
-# Storing, checking and looking things up. "share" only repeats sending a changed category to the storage group.
+# Storing, checking and looking things up. "share" only sends a changed category to the storage group and the public list.
 ACTIONS = ("archive", "continue", "verify", "sync", "check", "scan", "enrich", "doctor", "share")
 ASKS_FIRST = ("restore", "publish", "unpublish", "group")
 COPY_KINDS = {"drive": "External drive copy", "mirror": "Private Hugging Face copy"}

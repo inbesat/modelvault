@@ -66,6 +66,8 @@ Every model has a category: Chat, Coding, Vision, Image and video, Audio, Embedd
 - Only ModelVault's account can post in the storage topics. Everyone in the group can write in Discussion.
 - General has a short message for each model: its category, size and links to its files. This is also how a changed category reaches your other PC. ModelVault only believes messages its own account sent.
 - Changing a category later doesn't move the files. They stay in the topic they were first stored in.
+
+**On the download site**, visitors see the category and the Uncensored label, and can pick a category. A model is published with the category you chose. If you change it later, ModelVault changes the public list too, on a PC where publishing is set up. **Sync** does this as well, so models that were public before get their category without uploading anything again.
 - **Don't delete a topic in Telegram. That deletes every model in it.**
 - Another PC with the same Telegram account finds the group by itself. Update ModelVault there first: 1.5.0 and older don't look in the group, so they can't see models stored in it.
 - This needs your own account, because a bot can't make a group.
@@ -162,7 +164,7 @@ Its home page shows the newest model's largest file as cubes in 3D, with the bit
 
 The download commands use a separate folder in Downloads for each repository and commit. They skip matching files and stop if an existing destination has different contents. Move the conflicting file before retrying. Downloads started with the old commands stay in their original folder.
 
-Visitors can search, sort and filter by family, format, quantization, licence and file size. A filter only shows when it would separate the models. The address keeps the choices, so a filtered list can be shared. Parameters and similar facts show for models published with 1.4.0 or newer.
+Visitors can search, sort, pick a category and filter by family, format, quantization, licence and file size. A filter only shows when it would separate the models. The address keeps the choices, so a filtered list can be shared. Parameters and similar facts show for models published with 1.4.0 or newer.
 
 Copy `public-site/config.example.json` to `public-site/config.json` and fill in the site's name and the address of your list. Git ignores that file, because it names the account with the models. Then put the folder on any static host, as its own project. On Vercel, run this inside `public-site`:
 
@@ -204,7 +206,7 @@ Your settings and catalogue are in the `.modelvault` folder in your user folder.
 ## Keeping it private
 
 - Anyone who has the `.modelvault` folder can use your Telegram login. Don't share it, sync it or commit it. The API hash in it is encrypted for your Windows account, but Telegram's session file isn't.
-- Keep the channel private. `publish` never shares it: only the model's files, their names, sizes and checksums become public.
+- Keep the channel private. `publish` never shares it: only the model's files, their names, sizes and checksums, and what kind of model it is become public.
 - The web page only listens on this computer, and its link stops working when you close the terminal window.
 - The Connect button only answers the one website you named in `connect`, and only browsers you allowed. Whoever can change that website could store models in your channel, so protect the account that hosts it.
 

@@ -434,18 +434,18 @@ async def after_storing(client, db, cfg: dict, m) -> None:
         await update_cards(client, db, group)
 
 
-async def share(db) -> None:
-    """Send changed categories to the group, for the other PCs."""
+async def share(db) -> bool:
+    """Send changed categories to the group, for the other PCs. Returns whether theirs could be read too."""
     cfg = mv.load_config()
     group = saved(db, cfg)
     if group is None:
         print("There is no storage group, so the category is saved on this PC only.")
-        return
+        return True
     try:
         client = await mv.connect(cfg)
     except (OSError, errors.RPCError):
         print("Telegram can't be reached now. The next sync sends the change to the storage group.")
-        return
+        return False
     try:
         await read_cards(client, db, group)
         for _ in range(5):       # the page can change more of them while this is running
@@ -454,7 +454,9 @@ async def share(db) -> None:
                               ).fetchone():
                 print("The list in the storage group is up to date.")
                 break
+        return True
     except (OSError, errors.RPCError):
         print("The list in the storage group couldn't be updated now. The next sync does it.")
+        return False
     finally:
         await client.disconnect()

@@ -82,6 +82,8 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - Never write the name of the models repo or its account into this repo, which is public. It belongs in the PC's settings
   and in `public-site/config.json`, which Git ignores. `public-site/` and the models repo must never mention ModelVault,
   the owner's main account or Telegram.
+- On 29 December 2026 the owner chose to show each public model's category and Uncensored label. They are in `about` in `models.json`.
+  `mv_publish.show_categories` updates only those, after a category changes and at the end of a sync, without asking again. Don't let it change anything else.
 - `publish` refuses gated models and licences outside `SHAREABLE`. Don't add a way around that.
 - The website may ask to publish or take down a model, but the helper asks on the PC every time.
 - On 27 December 2026 the owner approved a Telegram setup page and a Windows setup file. `mv_setup.py` serves

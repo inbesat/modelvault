@@ -27,12 +27,18 @@ function isModel(m) {
     && Array.isArray(m.sources) && m.sources.length > 0 && m.sources.every((s) => typeof s === "string" && SAFE.source.test(s));
 }
 
+const CATEGORIES = { chat: "Chat", coding: "Coding", vision: "Vision", image: "Image and video", audio: "Audio", embeddings: "Embeddings", other: "Other" };
+
 // What the model is, as far as its publisher's own data said. Newer entries have it. Odd values are left out.
 const ABOUT = {
   family: (v) => typeof v === "string" && /^[\w. -]{1,40}$/.test(v), architecture: (v) => typeof v === "string" && /^[\w.-]{1,80}$/.test(v),
   parameters: (v) => Number.isSafeInteger(v) && v > 0, context: (v) => Number.isSafeInteger(v) && v > 0,
   task: (v) => typeof v === "string" && /^[\w.-]{1,80}$/.test(v), base: (v) => typeof v === "string" && SAFE.repo.test(v),
+  category: (v) => typeof v === "string" && Object.hasOwn(CATEGORIES, v), uncensored: (v) => v === true,
 };
+
+/** The words for what kind of model it is, such as "Chat" and "Uncensored". */
+const kindOf = (m) => [CATEGORIES[m.about?.category], m.about?.uncensored && "Uncensored"].filter(Boolean);
 
 function readAbout(about) {
   const given = about && typeof about === "object" ? about : {};
@@ -54,7 +60,7 @@ function human(n) {
 }
 
 function matches(model, words) {
-  const text = [model.repo, model.license, ...model.files.map((f) => f.path)].join(" ").toLowerCase();
+  const text = [model.repo, model.license, ...kindOf(model), ...model.files.map((f) => f.path)].join(" ").toLowerCase();
   return words.toLowerCase().split(/\s+/).every((w) => text.includes(w));
 }
 
@@ -105,10 +111,16 @@ function usefulFilters(models) {
   return found;
 }
 
-function choose(models, { words = "", order = "newest", upto, ...wanted }) {
+/** The categories that have models, in a fixed order, as [key, name, how many]. */
+function usedCategories(models) {
+  return Object.entries(CATEGORIES).map(([key, name]) => [key, name, models.filter((m) => m.about?.category === key).length])
+    .filter(([, , size]) => size > 0);
+}
+
+function choose(models, { words = "", order = "newest", upto, category, ...wanted }) {
   return models.filter((m) => {
     const t = traits(m);
-    return (!words || matches(m, words)) && (!upto || t.sizes.some((s) => s <= Number(upto) * 1e9))
+    return (!words || matches(m, words)) && (!category || m.about?.category === category) && (!upto || t.sizes.some((s) => s <= Number(upto) * 1e9))
       && ["family", "format", "quant", "licence"].every((name) => !wanted[name] || t[name].includes(wanted[name]));
   }).sort((ORDERS[order] || ORDERS.newest)[1]);
 }

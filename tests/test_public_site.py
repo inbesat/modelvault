@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import mv_categories
 import mv_details
 import mv_publish
 from fake_github import KEY, REPO
@@ -77,7 +78,9 @@ def test_a_list_from_another_version_is_reported(doc):
 
 @pytest.mark.parametrize("about, kept", [
     ({"family": "Qwen", "parameters": 8_190_735_360, "base": "owner/base"}, {"family": "Qwen", "parameters": 8_190_735_360, "base": "owner/base"}),
-    ({"family": "<b>", "parameters": -1, "context": "8", "task": ["x"], "base": "javascript:alert(1)", "more": 1}, {}), (None, {}), ("x", {})])
+    ({"family": "<b>", "parameters": -1, "context": "8", "task": ["x"], "base": "javascript:alert(1)", "more": 1}, {}), (None, {}), ("x", {}),
+    ({"category": "chat", "uncensored": True}, {"category": "chat", "uncensored": True}),
+    ({"category": "toString", "uncensored": "yes"}, {}), ({"category": ["chat"], "uncensored": False}, {}), ({"category": "<b>"}, {})])
 def test_facts_about_a_model_are_checked_too(entry, about, kept):
     [shown] = js("readList(given)", {"version": 1, "models": [{**entry, "about": about}]})
     assert shown["about"] == kept
@@ -91,7 +94,7 @@ def test_publishing_adds_what_is_known_about_the_model(archived):
     mv_publish.save_settings(REPO, KEY)
     assert archived.run("publish", "1", "--yes") == 0
     [entry] = archived.github.listed
-    assert entry["about"] == {"family": "Qwen", "architecture": "qwen3", "parameters": 7}
+    assert entry["about"] == {"family": "Qwen", "architecture": "qwen3", "parameters": 7, "category": "other"}
     assert js("readList(given)", json.loads(archived.github.files["models.json"])) == [entry]
 
 
@@ -130,6 +133,23 @@ def test_only_filters_that_separate_the_models_are_offered():
     assert js("usefulFilters(given)", SHELF) == {"family": ["Qwen"], "format": ["GGUF", "Safetensors"], "quant": ["Q4_K_M", "Q8_0"],
                                                  "licence": ["apache-2.0", "mit"], "upto": ["1", "2", "4"]}
     assert js("usefulFilters(given)", SHELF[:1]) == {}
+
+
+def sorted_shelf():
+    kinds = [{"category": "chat"}, {"category": "coding", "uncensored": True}, {}]
+    return [{**m, "about": {**m.get("about", {}), **kind}} for m, kind in zip(SHELF, kinds)]
+
+
+def test_the_site_knows_the_same_categories_as_the_vault():
+    assert js("CATEGORIES", None) == mv_categories.NAMES
+
+
+def test_categories_can_be_chosen_and_searched():
+    shelf = sorted_shelf()
+    assert js("usedCategories(given)", shelf) == [["chat", "Chat", 1], ["coding", "Coding", 1]]
+    assert js("usedCategories(given)", SHELF) == []
+    asked = "[{category: 'chat'}, {words: 'uncensored'}, {category: 'coding', words: 'nothing'}, {category: 'audio'}]"
+    assert js(f"{asked}.map((a) => choose(given, a).map((m) => m.repo))", shelf) == [[shelf[0]["repo"]], [shelf[1]["repo"]], [], []]
 
 
 # ---------------------------------------------------------------- the commands, run for real
@@ -369,6 +389,16 @@ def test_every_page_is_built_and_leads_to_the_others(entry):
     assert big["sha256"] in home[1] and big["sha256"] in model[1]
     assert "Format" in model[1] and "same model at different sizes" not in model[1]
     assert everything[0] != home[0] and model[0].startswith(entry["repo"]) and "#/models" in model[2]
+
+
+def test_the_category_and_the_uncensored_label_show_on_every_page(entry):
+    plain = pages([{**entry, "about": {"category": "chat"}}])
+    assert all("Chat" in text and "Uncensored" not in text for _, text, _ in plain)
+    free = pages([{**entry, "about": {"category": "coding", "uncensored": True}}])
+    assert all("Coding" in text and "Uncensored" in text for _, text, _ in free)
+    assert "refuse less" in free[-1][1] and "All1Coding1" in free[2][1]
+    unsorted = {name: value for name, value in entry.items() if name != "about"}
+    assert "All1" not in pages([unsorted])[2][1], "without categories there are no buttons"
 
 
 def test_an_empty_site_says_so_on_every_page():

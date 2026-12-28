@@ -41,12 +41,14 @@ async function load() {
 // What people look for first: the model files, not its small settings files.
 const bySize = (files) => files.slice().sort((a, b) => b.size - a.size);
 
+const kindTags = (m) => kindOf(m).map((word) => h("span", { class: word === "Uncensored" ? "tag strong" : "tag" }, word));
+
 function row(m, level = "h2") {
   const files = bySize(m.files);
   const { quant } = traits(m);
   return h("li", {}, pattern(files[0].sha256), h("span", { class: "weight" }, human(m.size)),
     h("div", {}, h(level, {}, h("a", { href: `#/model/${m.id}` }, m.repo)),
-      h("p", { class: "facts" }, h("span", {}, files[0].path), files.length > 1 && h("span", {}, `and ${count(files.length - 1, "more file", "more files")}`),
+      h("p", { class: "facts" }, kindTags(m), h("span", {}, files[0].path), files.length > 1 && h("span", {}, `and ${count(files.length - 1, "more file", "more files")}`),
         quant.length > 1 && h("span", {}, quant.join(", ")), m.about?.parameters && h("span", {}, `${brief.format(m.about.parameters)} parameters`),
         h("span", {}, `Licence: ${m.license}`), m.published && h("span", {}, `Added ${day(m.published)}`))));
 }
@@ -61,6 +63,10 @@ function listPage(asked) {
   const status = h("p", { class: "muted", role: "status" });
   const box = h("input", { type: "search", id: "words", autocomplete: "off", spellcheck: "false", value: asked.get("words") || "", oninput: () => draw() });
   const choices = {};
+  const kinds = usedCategories(models);
+  let category = kinds.some(([key]) => key === asked.get("category")) ? asked.get("category") : "";
+  const kindButtons = kinds.length === 0 ? [] : [["", "All", models.length], ...kinds].map(([key, name, size]) => h("button", { type: "button",
+    onclick: () => { category = key; draw(); } }, name, h("span", { class: "number" }, String(size))));
   const pick = (name, label, options) => {
     choices[name] = h("select", { id: `by-${name}`, onchange: () => draw() },
       options.map(([value, text]) => h("option", { value, selected: asked.get(name) === value }, text)));
@@ -68,6 +74,7 @@ function listPage(asked) {
   };
   const clear = h("button", { type: "button", hidden: true, onclick: () => {
     box.value = "";
+    category = "";
     for (const [name, select] of Object.entries(choices)) if (name !== "order") select.value = "";
     draw();
     box.focus();
@@ -79,7 +86,8 @@ function listPage(asked) {
   const open = matchMedia("(min-width: 40rem)").matches || picks.some((p) => p.querySelector("select").value);
 
   function draw() {
-    const now = { words: box.value.trim() };
+    const now = { words: box.value.trim(), ...(category && { category }) };
+    for (const [i, button] of kindButtons.entries()) button.setAttribute("aria-pressed", String((i === 0 ? "" : kinds[i - 1][0]) === category));
     for (const [name, select] of Object.entries(choices)) if (select.value) now[name] = select.value;
     const found = choose(models, now);
     list.replaceChildren(...found.map((m) => row(m)));
@@ -98,6 +106,7 @@ function listPage(asked) {
   if (models.length === 0) return [...intro, h("p", { class: "filter" }, h("strong", {}, "No models have been published yet."), " They appear here once they are.")];
   draw();
   return [...intro, h("div", { class: "choose finder" }, h("label", { for: "words" }, "Search by name, file or licence", box), order),
+    kindButtons.length > 0 && h("div", { class: "kinds", role: "group", "aria-label": "Category" }, kindButtons),
     picks.length > 0 && h("details", { open }, h("summary", {}, "Filters"), h("div", { class: "choose picks" }, picks)), h("div", { class: "act" }, status, clear), list].filter(Boolean);
 }
 
@@ -195,6 +204,8 @@ function modelPage(id) {
   const fact = (name, value) => h("div", {}, h("dt", {}, name), h("dd", {}, value));
   const versions = traits(m).quant.length > 1;
   return [h("a", { class: "back", href: lastList }, "All models"), h("h1", { class: "model" }, m.repo),
+    kindOf(m).length > 0 && h("p", { class: "facts" }, kindTags(m)),
+    m.about?.uncensored && h("p", {}, "Uncensored means it was changed to refuse less, so it can write things other models won't."),
     h("dl", { class: "slip" }, h("div", {}, h("dt", {}, "Size"), h("dd", { class: "weight" }, human(m.size))), fact("Licence", m.license),
       m.published && fact("Added", day(m.published)), fact("Version", m.commit.slice(0, 12)), h("div", {}, h("dt", {}, "Original"), source)),
     aboutSection(m),

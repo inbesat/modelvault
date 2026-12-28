@@ -14,6 +14,7 @@ from telethon import errors
 import modelvault as mv
 import mv_catalogue as mc
 import mv_group
+import mv_publish
 
 LARGEST = mc.MAX_MANIFEST_BYTES      # far above any real manifest, and small enough to hold in memory
 REPO = re.compile(r"[A-Za-z0-9_][\w.\-]*(/[\w.\-]+)?", re.ASCII)
@@ -208,7 +209,7 @@ def models(n: int) -> str:
 async def cmd_sync(_args) -> None:
     cfg = mv.load_config()
     client = await mv.connect(cfg)
-    db, results = mv.open_db(), []
+    db, results, newest = mv.open_db(), [], True
     try:
         print("Reading the list of models in the channel...")
         manifests, skipped = await channel_manifests(client, cfg["channel"])
@@ -219,7 +220,7 @@ async def cmd_sync(_args) -> None:
                 manifests, skipped = [*manifests, *more], skipped + unread
             except (errors.RPCError, ValueError):
                 print("The storage group can't be opened now, so only the channel was read.")
-                group = None
+                group, newest = None, False
         archives: dict[tuple, list] = {}
         for message_id, info in manifests:
             name = (info["archive_id"],) if info["archive_id"] else (info["repo"], info["revision"])
@@ -245,8 +246,11 @@ async def cmd_sync(_args) -> None:
                 await mv_group.update_cards(client, db, group)
             except errors.RPCError:
                 print("The list in the storage group couldn't be read now. The next sync tries again.")
+                newest = False
         with db:
             mc.remember(db, "last_sync", mv.now())
+        if newest:               # otherwise another PC may have chosen something newer
+            await mv_publish.show_categories(db)
     finally:
         db.close()
         await client.disconnect()

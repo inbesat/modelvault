@@ -79,6 +79,15 @@ button.main { font-weight: 600; }
 .models h2 a:hover { text-decoration: underline; }
 .facts { display: flex; flex-wrap: wrap; gap: 0 1.25rem; color: var(--muted); max-width: none; }
 
+/* A category, stamped on the label. Uncensored is filled in, so nobody misses it. */
+.tag { align-self: center; padding: 0 0.45rem; border: 2px solid var(--ink); color: var(--ink); font: 700 0.9rem/1.45 var(--label); }
+.tag.strong { background: var(--ink); color: var(--ground); }
+.facts:has(.tag) { column-gap: 0.75rem; row-gap: 0.15rem; }
+.kinds { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 1rem 0 0.25rem; }
+.kinds button { font-weight: 600; }
+.kinds button[aria-pressed="true"] { background: var(--band); color: var(--on-band); border-color: var(--on-band); }
+.number { margin-left: 0.5rem; font-variant-numeric: tabular-nums; font-weight: 400; }
+
 .back { display: inline-block; padding: 0.4rem 0; margin-bottom: 1rem; }
 .slip { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); border: 2px solid var(--ink); border-top-width: 6px; margin: 1.5rem 0 0; }
 .slip > div { padding: 0.7rem 1rem 0.85rem; box-shadow: 1px 1px 0 var(--ink); }

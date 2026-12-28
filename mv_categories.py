@@ -152,13 +152,27 @@ def choose(db, info: dict, args) -> None:
     print(f"Category: {said(category, label)}")
 
 
+def somebody_listens(db) -> bool:
+    """Whether a changed category has to be sent anywhere: to the storage group or the public list."""
+    import mv_group
+    import mv_publish
+    return mv_group.saved(db) is not None or mv_publish.settings_file().exists()
+
+
+async def send(db) -> None:
+    """Send changed categories to the other PCs, and then to the public list."""
+    import mv_group
+    import mv_publish
+    if await mv_group.share(db):         # otherwise this PC may not know the newest choice yet
+        await mv_publish.show_categories(db)
+
+
 async def cmd_category(args) -> None:
     """Show or change the category of a stored model."""
     db = mv.open_db()
     try:
         if args.share:
-            import mv_group
-            await mv_group.share(db)
+            await send(db)
             return
         if not args.model:
             raise mv.VaultError("Which model? Use its number from `list`.")
@@ -181,8 +195,7 @@ async def cmd_category(args) -> None:
         with db:
             put(db, m["repo"], category, label)
         print(f"{m['repo']}: {said(category, label)}")
-        import mv_group
-        if mv_group.saved(db):
-            await mv_group.share(db)
+        if somebody_listens(db):
+            await send(db)
     finally:
         db.close()
