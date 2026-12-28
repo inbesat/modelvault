@@ -22,7 +22,12 @@ const SITE = !["127.0.0.1", "localhost"].includes(location.hostname);
 const PC = SITE ? "http://127.0.0.1:8391" : "";
 
 function takeToken() {
-  if (SITE) return localStorage.getItem("code") || "";
+  if (SITE) {
+    try {
+      const saved = localStorage.getItem("code") || "";
+      return /^[A-Za-z0-9_-]{43}$/.test(saved) ? saved : "";
+    } catch { return ""; }
+  }
   const found = location.hash.match(/^#token=([\w-]+)$/);
   if (found) {
     sessionStorage.setItem("token", found[1]);
@@ -33,26 +38,45 @@ function takeToken() {
 let token = takeToken();
 
 class Problem extends Error {}
-class NotConnected extends Problem {}
+class NotConnected extends Problem {
+  constructor(message, reason = "unreachable") {
+    super(message);
+    this.reason = reason;
+  }
+}
 
-async function api(path, body) {
+async function api(path, body, timeout = 0) {
   const options = { headers: { "X-ModelVault-Token": token } };
+  const controller = timeout ? new AbortController() : null;
+  if (controller) options.signal = controller.signal;
   if (body) {
     options.method = "POST";
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
-  let reply;
+  let reply, data;
+  const alarm = controller && setTimeout(() => controller.abort(), timeout);
   try {
     // Tells the browser the address is this computer, so it can ask the visitor instead of blocking it.
     if (SITE) options.targetAddressSpace = "loopback";
     reply = await fetch(PC + path, options);
+    data = await reply.json();
   } catch {
-    if (SITE) throw new NotConnected("This PC isn't connected.");
+    if (controller?.signal.aborted) {
+      if (SITE) throw new NotConnected("This PC took too long to respond.", "timeout");
+      throw new Problem("The local page took too long to respond. Try again.");
+    }
+    if (reply) throw new Problem("Unexpected reply from the helper. Check that ModelVault is running on this PC.");
+    if (SITE) throw new NotConnected(body
+      ? "The PC didn't confirm this action. Reconnect and check Transfers before trying again."
+      : "The browser couldn't reach ModelVault on this PC.");
     throw new Problem("ModelVault isn't running. Start it again in the terminal with: python modelvault.py web");
+  } finally {
+    clearTimeout(alarm);
   }
-  const data = await reply.json();
-  if (SITE && (reply.status === 401 || reply.status === 403) && !body) throw new NotConnected(data.error);
+  if (SITE && (reply.status === 401 || (reply.status === 403 && !body))) {
+    throw new NotConnected("ModelVault answered. This browser still needs approval on the PC.", "approval");
+  }
   if (SITE && reply.status === 404 && data.error === "Nothing here.") {
     throw new Problem("ModelVault on this PC is too old for this. Choose Disconnect, then download and open the newest setup file.");
   }
@@ -129,14 +153,22 @@ let onTick = null;     // set by a page that follows the transfers itself
 const mustWait = () => !can("queue") && Boolean(job && job.state === "running");
 
 function timeLeft(p) {
-  if (p.speed < 20_000) return "";     // just started, so any estimate would be nonsense
+  if (p.unit === "items" || !Number.isFinite(p.speed) || p.speed <= 0 || p.done >= p.total) return "";
+  const speed = ` · ${human(p.speed)}/s`;
+  if (!Number.isFinite(p.left) || p.left <= 0 || p.speed < 20000) return speed;
   const minutes = Math.ceil(p.left / 60);
   const left = minutes < 90 ? `${minutes} min` : `${(minutes / 60).toFixed(1)} hours`;
-  return ` at ${human(p.speed)}/s, about ${left} left`;
+  return `${speed} · about ${left} left`;
 }
 
-function numbers(p) {
-  return `${Math.min(100, (100 * p.done) / p.total).toFixed(1)}%, ${human(p.done)} of ${human(p.total)}${timeLeft(p)}`;
+function percentOf(p) {
+  return p?.total > 0 ? Math.max(0, Math.min(100, 100 * p.done / p.total)) : 0;
+}
+
+function numbers(p, live = true) {
+  const quantity = p.unit === "items" ? `${p.done} of ${p.total} items` : `${human(p.done)} of ${human(p.total)}`;
+  const stage = [p.label, p.stage].filter(Boolean).join(" · ");
+  return `${stage ? stage + " · " : ""}${percentOf(p).toFixed(1)}% · ${quantity}${live ? timeLeft(p) : ""}`;
 }
 
 // Stands beside buttons that wait for the running command. `own` is the title of the command those buttons start.
@@ -162,8 +194,7 @@ function uploadedOf(m) {
 
 function lastProgressText(p) {
   if (!p || !p.total) return "";
-  const pct = Math.min(100, (100 * p.done) / p.total).toFixed(1);
-  return `${pct}%, ${human(p.done)} of ${human(p.total)} uploaded`;
+  return "Last reported · " + numbers(p, false);
 }
 
 let jobRetry = null;     // { key: "id:state", label: "Resume Upload" | "Try again" | null }
@@ -194,6 +225,7 @@ function showJob() {
   const p = job.progress;
   const percent = job.state === "done" ? 100 : p && p.total ? Math.min(100, (100 * p.done) / p.total) : 0;
   byId("job-title").textContent = job.title;
+  byId("job-queue").hidden = !can("queue");
   const stopBtn = byId("job-stop");
   stopBtn.hidden = !running;
   stopBtn.disabled = stopping;
@@ -207,7 +239,7 @@ function showJob() {
   byId("job-numbers").textContent = !p ? "" : running ? numbers(p) : job.state === "done" ? "" : lastProgressText(p);
   const state = byId("job-state");
   const text = stopping ? "Stopping..." : running ? (p ? "" : "Working...") :
-    { done: job.message || "Finished.", stopped: "Stopped. Finished parts are kept.", failed: job.message }[job.state];
+    { done: job.message || "Finished.", stopped: job.message || "Stopped. Finished parts are kept.", failed: job.message }[job.state];
   if (state.textContent !== text) state.textContent = text;
   state.className = job.state === "failed" ? "bad" : stopping ? "warn" : "";
   byId("job-details").hidden = job.log.length === 0;
@@ -239,28 +271,43 @@ async function checkJobRetry() {
 const filling = () => /^#\/(add|pc)/.test(location.hash)
   || (view.contains(document.activeElement) && document.activeElement.matches("input, select"));
 
+let poll = 0;
 async function followJob() {
+  if (!connected) return;
+  const mine = ++poll;
   clearTimeout(timer);
   const before = job && job.state;
   const number = job && job.id;
   try {
-    job = (await api("/api/job")).job;
+    let result;
+    try {
+      result = await api("/api/job", undefined, 8000);
+    } catch (e) {
+      if (!(e instanceof NotConnected) || e.reason === "approval") throw e;
+      await pause(1200);
+      if (mine !== poll) return;
+      result = await api("/api/job", undefined, 8000);
+    }
+    if (mine !== poll) return;
+    job = result.job;
+    if (job && number !== job.id) dismissed = false;
     showJob();
     checkJobRetry();
   } catch (e) {
-    if (e instanceof NotConnected) lost();
+    if (mine !== poll) return;
+    if (SITE && e instanceof NotConnected) return lost(e);
     if (before === "running") {
       byId("job-state").textContent = e.message;
       byId("job-numbers").textContent = "";
     }
   }
   if (!connected) return;
-  if (job && number !== job.id) dismissed = false;
-  if (onTick) onTick();
-  else if (before === "running" && (job.state !== "running" || job.id !== number) && !filling()) render(false);
-  if (job && job.state === "running") timer = setTimeout(followJob, 1000);
+  if (onTick) await onTick();
+  else if (before === "running" && (job?.state !== "running" || job.id !== number) && !filling()) render(false);
+  if (mine !== poll || !connected) return;
+  if (job?.state === "running" || onTick) timer = setTimeout(followJob, job?.state === "running" ? 1000 : 3500);
   for (const b of document.querySelectorAll("[data-starts]")) {
-    b.disabled = b.dataset.off === "1" || mustWait();
+    b.disabled = b.dataset.pending === "1" || b.dataset.off === "1" || mustWait();
   }
   for (const note of document.querySelectorAll(".busy")) tellBusy(note);
 }
@@ -271,10 +318,11 @@ async function start(body, errorBox, waiting) {
     const { id } = await api("/api/jobs", body);
     dismissed = false;
     await followJob();
-    const waits = can("queue") && job && (job.id !== id || job.state === "stopped") && job.id <= id;
+    const waits = can("queue") && job && (job.id !== id || job.state === "stopped");
     errorBox.replaceChildren(...(waits ? [h("p", {}, "Added to ", h("a", { href: "#/transfers" }, "Transfers"),
-      job.id === id ? ", which are on hold." : `. It starts after ${job.title}.`)] : []));
+      job.state === "stopped" ? ", which are on hold." : ". Check the queue for its position.")] : []));
   } catch (e) {
+    if (e instanceof NotConnected) return lost(e);
     errorBox.replaceChildren(h("p", { class: "bad" }, e.message));
   }
 }
@@ -282,7 +330,16 @@ async function start(body, errorBox, waiting) {
 function starter(text, body, errorBox, main, waiting) {
   return h("button", { type: "button", class: main && "main", "data-starts": "1",
     disabled: mustWait(),
-    onclick: () => start(typeof body === "function" ? body() : body, errorBox, waiting) }, text);
+    onclick: async (event) => {
+      const button = event.currentTarget;
+      button.dataset.pending = "1";
+      button.disabled = true;
+      try { await start(typeof body === "function" ? body() : body, errorBox, waiting); }
+      finally {
+        delete button.dataset.pending;
+        button.disabled = button.dataset.off === "1" || mustWait();
+      }
+    } }, text);
 }
 
 function downloader(m, errorBox, main) {
@@ -296,7 +353,8 @@ byId("job-stop").addEventListener("click", async (e) => {
   e.target.disabled = true;
   byId("job-state").textContent = "Stopping...";
   try {
-    await api("/api/job/stop", {});
+    if (can("queue") && job) await api("/api/queue/cancel", { id: job.id });
+    else await api("/api/job/stop", {});
   } catch (problem) {
     byId("job-state").textContent = problem.message;
     e.target.disabled = false;
@@ -368,8 +426,12 @@ if (themeSelect) {
   });
 }
 
-function lost() {
+function lost(problem = null) {
   if (!connected) return;
+  ++attempt;
+  ++poll;
+  clearTimeout(timer);
+  connectionProblem = problem;
   connected = false;
   job = null;
   onTick = null;
@@ -379,14 +441,21 @@ function lost() {
   if (!onFind()) render(true);      // searching works without the PC, so leave the results there
 }
 
-async function tryConnection() {
+let connectionProblem = null;
+
+async function tryConnection(mine = attempt, timeout = 6000) {
   if (!token) return false;
+  let vault;
   try {
-    features = (await api("/api/vault")).features || [];
+    vault = await api("/api/vault", undefined, timeout);
+    if (!Array.isArray(vault?.models)) throw new Problem("Unexpected response. Check the helper on this PC.");
   } catch (e) {
-    if (e instanceof NotConnected) return false;
-    throw e;
+    if (mine === attempt) connectionProblem = e;
+    return false;
   }
+  if (mine !== attempt) return false;
+  features = vault.features || [];
+  connectionProblem = null;
   connected = true;
   showConnection();
   followJob();
@@ -422,17 +491,29 @@ async function connect(draw) {
   if (!token) {
     const random = crypto.getRandomValues(new Uint8Array(32));
     token = btoa(String.fromCharCode(...random)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-    localStorage.setItem("code", token);
+    try { localStorage.setItem("code", token); } catch { /* Keep this tab connected in memory. */ }
   }
+  connectionProblem = null;
   draw("waiting");
-  location.href = `modelvault://connect?code=${token}`;
-  const end = Date.now() + 90_000;     // time to read and answer the questions
+  try {
+    location.href = `modelvault://connect?code=${token}`;
+  } catch {
+    connectionProblem = new Problem("The browser blocked opening ModelVault. Allow this page to open the Windows app.");
+    draw("failed");
+    return;
+  }
+  const end = Date.now() + 90_000;
   while (Date.now() < end && mine === attempt) {
     await pause(1000);
-    if (mine === attempt && await tryConnection()) {
+    const remaining = end - Date.now();
+    if (mine !== attempt || remaining <= 0) break;
+    if (await tryConnection(mine, Math.min(8000, remaining))) {
       render(true);
       return;
     }
+    if (mine !== attempt) return;
+    if (!(connectionProblem instanceof NotConnected)) break;
+    draw("waiting", Math.ceil((end - Date.now()) / 1000));
   }
   if (mine === attempt) draw("failed");
 }
@@ -443,22 +524,41 @@ function connectPage() {
   const status = h("div", { role: "status" });
   const button = h("button", { type: "button", class: "main big", onclick: () => connect(draw) });
 
-  function draw(state) {
-    box.replaceChildren(route(state === "waiting" ? "waiting" : "off"));
-    button.textContent = state === "waiting" ? "Open ModelVault again" : "Connect to PC";
-    button.classList.toggle("main", state !== "waiting");
-    status.replaceChildren(...{
-      off: [wanted ? h("p", {}, "Then choose which version of ", h("strong", {}, wanted), " to store in your Telegram channel.")
-        : h("p", {}, "Then paste a Hugging Face link here, and this PC sends the model to your Telegram channel.")],
-      waiting: [h("p", {}, h("strong", {}, "Waiting for this PC.")),
-        h("p", {}, "The first time, say yes to each question: your browser asks to open ModelVault, ModelVault asks to allow this website, and your browser may ask to reach apps on this device.")],
-      failed: [h("div", { class: "note problem" }, h("p", {}, h("strong", {}, "This PC didn't answer.")),
-        h("p", {}, "If nothing opened, ModelVault isn't installed here yet. The steps are below."),
-        h("p", {}, "If you said no to a question, click Connect to PC again. If your browser no longer asks, allow this site to reach apps on this device in its site settings."))],
-    }[state]);
+  const cancel = h("button", { type: "button", onclick: () => {
+    ++attempt;
+    connectionProblem = null;
+    draw("off");
+  } }, "Stop waiting");
+  const countdown = h("span", { class: "muted", "aria-hidden": "true" });
+  let previous;
+  function draw(state, seconds = 90) {
+    const waiting = state === "waiting";
+    const reason = connectionProblem?.reason;
+    countdown.textContent = waiting ? `Checking for up to ${Math.max(0, seconds)}s` : "";
+    const key = state + reason;
+    if (key === previous) return;
+    previous = key;
+    box.replaceChildren(route(waiting ? "waiting" : "off"));
+    button.textContent = state === "failed" ? "Try connecting again" : "Connect to PC";
+    button.hidden = waiting;
+    cancel.hidden = !waiting;
+    if (state === "off") {
+      status.replaceChildren(h("p", {}, wanted ? `Connect to continue choosing files for ${wanted}.` :
+        "Open the Windows app to use this PC for transfers."));
+      return;
+    }
+    const approval = reason === "approval";
+    const heading = waiting ? (approval ? "Waiting for browser approval" : "Waiting for ModelVault on this PC")
+      : connectionProblem?.message || "This PC didn't answer in time.";
+    status.replaceChildren(h("strong", {}, heading),
+      h("p", {}, approval ? "Check the ModelVault window on this PC. Approve only if you started this connection."
+        : "Choose Open ModelVault in the browser. Check the Windows taskbar for a permission window."),
+      !approval ? h("p", {}, "If asked, allow this site to reach apps on this device. If you declined, check site permissions and try again.") : "",
+      waiting || approval ? "" : h("p", {}, "If nothing opens, check the Windows installation below. If the app reports a startup problem, follow its instructions."));
   }
-  draw("off");
-  return [h("h1", {}, "Connect this PC to your vault"), box, h("div", { class: "next" }, button, status), firstTime()];
+  draw(connectionProblem ? "failed" : "off");
+  return [h("h1", {}, "Connect this PC to your vault"), box, h("div", { class: "note" }, status,
+    h("div", { class: "actions" }, button, cancel, countdown)), firstTime()];
 }
 
 byId("disconnect").addEventListener("click", async () => {
@@ -480,7 +580,7 @@ let published = new Set();     // numbers of the models that anyone can download
 
 function onShelf(m, shelf) {
   if (shelf === "public") return published.has(m.id);
-  if (shelf === "lost") return Boolean(m.original) && m.original.kind !== "live";
+  if (shelf === "lost") return ["gone", "changed"].includes(m.original?.kind);
   if (shelf === "important") return m.important;
   return !shelf || m.status === shelf;
 }
@@ -515,7 +615,10 @@ function linkForm() {
   h("button", { class: "main", type: "submit" }, "Show versions"));
 }
 
-function telegramNote() {
+function telegramNote(state) {
+  const message = state === "no_login" ? "The PC is connected, but its Telegram login is missing."
+    : state === "unreadable" ? "ModelVault couldn't read the Telegram settings on this PC."
+    : "Telegram isn't connected on this PC yet.";
   const status = h("p", { role: "status" });
   const button = h("button", { type: "button", class: "main", onclick: async () => {
     try {
@@ -531,8 +634,8 @@ function telegramNote() {
       status.textContent = e.message;
     }
   } }, "Connect Telegram");
-  return h("div", { class: "note" }, h("p", {}, h("strong", {}, "Telegram isn't connected on this PC yet.")),
-    h("div", { class: "next" }, button, status));
+  return h("div", { class: "note" }, h("p", {}, h("strong", {}, message)),
+    h("div", { class: "next" }, button, h("button", { type: "button", onclick: () => render(true) }, "Check again"), status));
 }
 
 function updateNote() {
@@ -546,6 +649,37 @@ function updateNote() {
 // Both kept while looking at a model and coming back.
 let vaultWords = "";
 let vaultOrder = "new";
+let vaultFormat = "";
+
+function overview(models) {
+  const s = vaultStats(models);
+  const metric = (name, value, shelf, hint, kind = "") => h("a", {
+    href: shelf ? `#/?show=${shelf}` : "#/", class: "metric " + kind,
+  }, h("span", {}, name), h("strong", {}, value), h("small", {}, hint));
+  const ratio = s.total ? Math.round(100 * s.verified / s.total) : 0;
+  const notices = [
+    s.damaged && ["damaged", `${s.damaged} damaged`],
+    s.changed && ["lost", `${s.changed} with changed or unavailable originals`],
+  ].filter(Boolean);
+  return h("div", { class: "overview" },
+    h("div", { class: "metrics" },
+      metric("Archive size", human(s.bytes), "", "Stored + verified", "primary"),
+      metric("Verified", s.verified, "verified", `${ratio}% of all archives`),
+      metric("Awaiting checks", s.stored, "stored", "Stored, unverified"),
+      metric("Unfinished", s.incomplete, "incomplete", "Resume uploads")),
+    notices.length > 0 && h("div", { class: "attention" }, h("strong", {}, "Review"),
+      notices.map(([key, text]) => h("a", { href: `#/?show=${key}` }, text))));
+}
+
+function tags(values) {
+  return h("div", { class: "tags" }, values.filter(Boolean).map(text => h("span", {}, text)));
+}
+
+function weightFacts(data, info = {}) {
+  const formats = data.formats || [];
+  return [...formats, ...(data.quantizations || []),
+    ...(formats.includes("Safetensors") ? info.precision || [] : [])];
+}
 const ORDERS = {
   new: ["Newest first", (a, b) => b.id - a.id], name: ["Name", (a, b) => a.repo.localeCompare(b.repo)],
   size: ["Largest first", (a, b) => b.size - a.size],
@@ -562,7 +696,10 @@ function vaultRow(m) {
   else if (SITE && features.includes("download")) actions.push(downloader(m, problem));
   const row = h("li", { class: "model" },
     h("div", { class: "title" }, h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)),
-      weights.length > 0 && h("p", { class: "muted file" }, weights[0], weights.length > 1 && ` and ${count(weights.length - 1, "more file", "more files")}`)),
+      tags([m.family || m.architecture, m.parameters && `${brief.format(m.parameters)} params`, ...weightFacts(m),
+        m.context && `${whole.format(m.context)} context`, m.license]),
+      h("p", { class: "muted file" }, m.commit.slice(0, 10), " · ", when(m.created),
+        weights.length > 0 && ` · ${count(weights.length, "weight file", "weight files")}`)),
     h("span", { class: "weight" }, human(m.size)), strip(m), facts(m),
     actions.length > 0 && h("div", { class: "actions" }, actions), problem);
   if (unfinished) row.querySelector(".facts").append(h("span", { class: "muted" }, `${human(uploaded)} of ${human(m.size)} uploaded`));
@@ -570,38 +707,65 @@ function vaultRow(m) {
 }
 
 async function vaultPage(query) {
+  const viewId = latest;
+  published = new Set();
   const show = SHELVES.some(([shelf]) => shelf === query.get("show")) ? query.get("show") : "";
   const v = await api("/api/vault");
   const saved = new Set(v.models.map((m) => m.repo));
   const wanted = Object.keys(v.marks).filter((repo) => !saved.has(repo));
   const errors = h("div", { role: "alert" });
   const canSync = can("sync");
-  const rows = v.models.map((m) => [m, vaultRow(m)]);
+  const formats = [...new Set(v.models.flatMap(m => m.formats || []))].sort();
+  if (!formats.includes(vaultFormat)) vaultFormat = "";
+  const format = select("vault-format", "Format", [["", "All formats"], ...formats.map(f => [f, f])], vaultFormat);
+  format.addEventListener("change", e => { vaultFormat = e.target.value; fill(); });
+  const shelf = select("vault-status", "Collection", SHELVES.filter(([key]) => key !== "public" || canPublish()), show);
+  shelf.addEventListener("change", e => { location.hash = e.target.value ? `#/?show=${e.target.value}` : "#/"; });
+  const rows = new Map();
+  let limit = 30;
+  const more = h("button", { type: "button", onclick: () => { limit += 30; fill(false); } }, "Show more");
+  const reset = h("button", { type: "button", onclick: () => {
+    words.value = vaultWords = vaultFormat = "";
+    format.querySelector("select").value = "";
+    if (show) location.hash = "#/";
+    else fill();
+  } }, "Clear filters");
   const order = select("vault-order", "Order", Object.entries(ORDERS).map(([key, [name]]) => [key, name]), vaultOrder);
   order.addEventListener("change", (e) => { vaultOrder = e.target.value; fill(); });
   const list = h("ul", { class: "models" });
   const status = h("p", { class: "muted", role: "status" });
   const words = h("input", { type: "search", id: "vault-words", autocomplete: "off", spellcheck: "false", value: vaultWords,
-    placeholder: "Model or file name", oninput: () => { vaultWords = words.value; fill(); } });
+    placeholder: "Name, format, licence or file", oninput: () => { vaultWords = words.value; fill(); } });
 
-  function fill() {
+  function fill(resetLimit = true) {
+    if (resetLimit) limit = 30;
     const typed = vaultWords.toLowerCase().split(/\s+/).filter(Boolean);
-    const found = rows.filter(([m]) => onShelf(m, show) && typed.every((w) => [m.repo, ...(m.weights || [])].join(" ").toLowerCase().includes(w)))
-      .sort(([a], [b]) => ORDERS[vaultOrder][1](a, b));
-    list.replaceChildren(...found.map(([, node]) => node));
-    list.hidden = found.length === 0;
-    status.textContent = found.length > 0 ? "" : typed.length > 0 ? `No model here matches "${vaultWords.trim()}".` : "Nothing here right now.";
+    const found = v.models.filter(m => onShelf(m, show) && matchesArchive(m, typed, vaultFormat))
+      .sort(ORDERS[vaultOrder][1]);
+    list.replaceChildren(...found.slice(0, limit).map(m => {
+      if (!rows.has(m.id)) {
+        const node = vaultRow(m);
+        if (published.has(m.id)) node.querySelector(".facts").append(word(["Public", "good"]));
+        rows.set(m.id, node);
+      }
+      return rows.get(m.id);
+    }));
+    list.hidden = !found.length;
+    more.hidden = found.length <= limit;
+    reset.hidden = !typed.length && !vaultFormat && !show;
+    status.textContent = found.length ? `Showing ${list.children.length} of ${count(found.length, "archive", "archives")}`
+      : "No matching archives. Try another collection or clear your filters.";
   }
 
   // Asked separately, because GitHub can be slow and the vault should show without it.
   async function markPublic() {
     const now = await api("/api/publishing").catch(() => null);
-    if (!now) return;
+    if (!now || viewId !== latest) return;
     published = new Set(now.public);
-    for (const [m, node] of rows) if (published.has(m.id)) node.querySelector(".facts").append(word(["Public", "good"]));
+    for (const [id, node] of rows) if (published.has(id)) node.querySelector(".facts").append(word(["Public", "good"]));
     if (!list.isConnected && !status.isConnected) return;
     showShelves(v.models, show);
-    fill();
+    fill(false);
   }
   if (v.models.length > 0 && canPublish()) {
     const asked = markPublic();
@@ -609,26 +773,31 @@ async function vaultPage(query) {
   }
   showShelves(v.models, show);
   fill();
-  const size = v.models.reduce((a, m) => a + m.size, 0);
+  const total = count(v.models.length, "archive", "archives");
   return [
-    h("div", { class: "head" }, h("div", {}, h("h1", {}, show ? SHELVES.find(([shelf]) => shelf === show)[1] : "Your vault"),
-      v.models.length > 0 && h("p", { class: "muted" }, `${count(v.models.length, "model", "models")}, ${human(size)} in your Telegram channel`)),
-    v.connected && canSync && h("div", { class: "sync" }, starter("Sync", { action: "sync" }, errors),
-      h("p", { class: "muted" }, "Adds models that another PC stored"))),
-    errors,
-    h("div", { class: "panel" }, v.connected ? linkForm() : telegramNote()),
+    h("div", { class: "head" }, h("div", {}, h("h1", {}, "Your vault"),
+      h("p", { class: "muted" }, `${total} across ${count(saved.size, "repository", "repositories")}`)),
+      h("div", { class: "tools" }, v.connected && canSync && starter("Sync", { action: "sync" }, errors),
+        h("a", { class: "button", href: "#/find" }, "Find models"))),
+    errors, v.models.length > 0 && overview(v.models),
+    h("div", { class: "panel" }, v.connected ? linkForm() : telegramNote(v.telegram_state)),
     !can("queue") && updateNote(),
     v.models.length === 0
       ? h("p", { class: "muted" }, v.connected ? "No models are on this PC's list yet. Paste a link above to store one, or click Sync if another PC already has."
         : "No models are on this PC's list yet.")
-      : [v.models.length > 1 && h("div", { class: "row finder" }, h("div", { class: "field wide" }, h("label", { for: "vault-words" }, "Search your vault"), words), order),
-        status, list],
+      : [h("div", { class: "filters" }, h("div", { class: "field wide" }, h("label", { for: "vault-words" }, "Search your vault"), words),
+          shelf, formats.length > 0 && format, order),
+        h("div", { class: "result-line" }, status, reset), list, more],
     wanted.length > 0 && !show && h("section", {}, h("h2", {}, "Marked important, not stored"),
       h("ul", { class: "plain" }, wanted.map((repo) => h("li", {}, h("a", { href: addLink(repo) }, repo))))),
   ].flat();
 }
 
 async function addPage(query) {
+  if (SITE && can("status")) {
+    const status = await api("/api/status", undefined, 10000);
+    if (status.telegram.state !== "ready") return [h("h1", {}, "Finish Telegram setup"), telegramNote(status.telegram.state)];
+  }
   const info = await api(`/api/inspect?link=${encodeURIComponent(query.get("link") || "")}`);
   const errors = h("div", { role: "alert" });
   const boxes = info.choices.map((c, i) => h("input", { type: "checkbox", id: `pick-${i}`, checked: c.suggested, onchange: update }));
@@ -645,11 +814,15 @@ async function addPage(query) {
     button.disabled = none || mustWait();
     button.textContent = `Store ${human(size)} in Telegram`;
     total.textContent = none ? "Choose at least one version."
-      : `This uses about ${human(2 * size)} of internet data: once down from Hugging Face, once up to Telegram. Nothing is saved on this computer.`;
+      : `${human(size)} to archive · about ${human((check.checked ? 3 : 2) * size)} of internet data for upload${check.checked ? " and verification" : ""}. Model weights stream through memory.`;
   }
+  check.addEventListener("change", update);
   update();
+  const meta = info.facts || {};
   return [
     h("h1", {}, info.repo),
+    tags([meta.architecture, meta.parameters && `${brief.format(meta.parameters)} parameters`,
+      meta.context && `${whole.format(meta.context)} tokens`, meta.task?.replaceAll("-", " ")]),
     h("p", { class: "facts" }, h("span", {}, `Licence: ${info.license || "not stated"}`),
       h("span", {}, "Version ", h("span", { class: "hash" }, info.commit.slice(0, 12))),
       info.gated && h("span", { class: "warn" }, "Gated: accept its terms on Hugging Face first")),
@@ -658,7 +831,7 @@ async function addPage(query) {
         info.choices.length === 0 ? h("p", {}, "This model only has small files.")
           : h("ul", { class: "choices" }, info.choices.map((c, i) => h("li", {}, h("label", { for: `pick-${i}` }, boxes[i],
             h("span", { class: "what" }, c.name, c.count > 1 && h("span", { class: "muted" }, ` (${c.count} files)`),
-              c.suggested && h("span", { class: "good" }, " Suggested")),
+              c.suggested && h("span", { class: "good" }, " Suggested"), tags(weightFacts(c, meta))),
             h("span", { class: "size" }, human(c.size)))))),
         h("p", { class: "muted" }, `Always included: ${count(info.small.count, "small file", "small files")}, ${human(info.small.size)}.`))),
       h("div", { class: "side" }, h("section", { class: "panel" }, h("h2", {}, "Store in Telegram"), total,
@@ -760,7 +933,7 @@ function publishSection(m) {
     try {
       now = await api("/api/publishing");
     } catch (e) {
-      if (e instanceof NotConnected) return lost();
+      if (e instanceof NotConnected) return lost(e);
       box.replaceChildren(h("p", { class: "bad" }, e.message));
       return undefined;
     }
@@ -786,22 +959,33 @@ const whole = new Intl.NumberFormat("en");
 function detailsSection(m) {
   const fact = (name, ...value) => h("div", {}, h("dt", {}, name), h("dd", {}, ...value));
   const list = h("dl", { class: "about" }, fact("Size", human(m.size)), fact("Licence", m.license || "Not stated"),
-    fact("Stored", when(m.created)));
+    fact("Added", when(m.created)), fact("Telegram parts", whole.format(m.parts.length)),
+    fact("Repository", h("a", { href: `${HUB}/${m.repo}/tree/${m.commit}`, target: "_blank", rel: "noopener noreferrer" }, "View revision")));
   const version = h("div", { class: "wide" }, h("dt", {}, "Version"), h("dd", { class: "hash" }, m.commit));
   list.append(version);
   const source = h("p", { class: "muted", hidden: true });
 
   async function fill() {
     // ModelVault 1.3.0 and older don't keep these facts, so the website asks Hugging Face itself.
-    const { facts: known, at, source: from, formats = [], quantizations = [] } = await (can("details")
+    const { facts: known, at, source: from, family, formats = [], quantizations = [] } = await (can("details")
       ? api(`/api/details?id=${m.id}`) : hubFacts(m.repo, m.commit)).catch(() => ({ facts: {} }));
     const task = known.task && (TASKS[known.task] || known.task.replaceAll("-", " ").replace(/^./, (c) => c.toUpperCase()));
     version.before(...[formats.length > 0 && fact("Format", formats.join(", ")),
-      quantizations.length > 0 && fact(quantizations.length > 1 ? "Quantizations" : "Quantization", quantizations.join(", ")),
+      family && fact("Family", family),
+      known.author && fact("Publisher", known.author),
+      quantizations.length > 0 && fact("GGUF variants", quantizations.join(", ")),
+      known.precision?.length && (formats.includes("Safetensors") || !formats.length) &&
+        fact("Tensor types", known.precision.join(", ")),
+      known.quantized_with && fact("Quantization method", known.quantized_with),
       known.parameters && fact("Parameters", brief.format(known.parameters)),
       known.context && fact("Context length", `${whole.format(known.context)} tokens`),
       known.architecture && fact("Architecture", known.architecture), task && fact("Made for", task),
       known.base && fact("Based on", h("a", { href: `${HUB}/${known.base}`, target: "_blank", rel: "noopener noreferrer" }, known.base))].filter(Boolean));
+    if (!Object.keys(known).length) {
+      source.textContent = "No additional model metadata is available for this revision.";
+      source.hidden = false;
+      return;
+    }
     if (!at) return;
     source.textContent = from === "archive" ? "Parameters and similar facts were read from the stored files."
       : `Parameters and similar facts are what Hugging Face said on ${when(at)}.`;
@@ -812,10 +996,25 @@ function detailsSection(m) {
 }
 
 function filesSection(m) {
-  const sum = (f) => f.hash && h("p", { class: "hash muted" }, `${f.hash.length === 64 ? "SHA-256" : "Git SHA-1"} ${f.hash}`);
-  return h("section", {}, h("h2", {}, count(m.files.length, "file", "files")),
-    h("ul", { class: "files" }, m.files.slice().sort((a, b) => b.size - a.size).map((f) => h("li", {}, h("strong", {}, f.path), h("span", {}, human(f.size)),
-      h("span", { class: "muted" }, f.parts === f.needed ? count(f.parts, "part", "parts") : `${f.parts} of ${f.needed} parts`), sum(f)))));
+  const files = m.files.slice().sort((a, b) => b.size - a.size);
+  const list = h("ul", { class: "files" });
+  const summary = h("p", { class: "muted", role: "status" });
+  const filter = h("input", { type: "search", placeholder: "Filter by file name or checksum", "aria-label": "Filter files",
+    oninput: () => draw(20) });
+  const more = h("button", { type: "button", onclick: () => draw(list.children.length + 20) }, "Show more files");
+  function draw(limit) {
+    const term = filter.value.toLowerCase().trim();
+    const matches = files.filter(f => f.path.toLowerCase().includes(term) || f.hash?.toLowerCase().includes(term));
+    list.replaceChildren(...matches.slice(0, limit).map(f => h("li", {}, h("strong", {}, f.path),
+      h("span", {}, human(f.size)), h("span", { class: "muted" },
+        f.parts === f.needed ? count(f.parts, "part", "parts") : `${f.parts} of ${f.needed} parts`),
+      f.hash && h("details", { class: "checksum" }, h("summary", {}, f.hash.length === 64 ? "SHA-256" : "Git SHA-1"),
+        h("code", { class: "hash" }, f.hash)))));
+    summary.textContent = matches.length ? `Showing ${list.children.length} of ${matches.length} · ${human(matches.reduce((n, f) => n + f.size, 0))}` : "No matching files.";
+    more.hidden = matches.length <= limit;
+  }
+  draw(20);
+  return h("section", {}, h("h2", {}, count(files.length, "file", "files")), filter, summary, list, more);
 }
 
 function copiesSection(m, errors) {
@@ -845,11 +1044,12 @@ async function modelPage(query) {
     !SITE && finished && copiesSection(m, errors)].filter(Boolean);
   for (const box of side) box.classList.add("panel");
   return [
-    h("a", { class: "back", href: "#/" }, "Your vault"), h("h1", {}, m.repo), facts(m),
+    h("a", { class: "back", href: "#/" }, "← Your vault"), h("h1", {}, m.repo), facts(m),
+    tags([human(m.size), count(m.files.length, "file", "files"), m.license, m.commit.slice(0, 12)]),
     h("div", { class: "split" },
-      h("div", { class: "lead" }, strip(m, true), nextStep(m, errors), errors),
+      h("div", { class: "lead" }, strip(m, true), nextStep(m, errors), errors, detailsSection(m)),
       side.length > 0 && h("div", { class: "side" }, side),
-      h("div", { class: "rest" }, detailsSection(m), filesSection(m),
+      h("div", { class: "rest" }, filesSection(m),
         can("health") && healthSection(m), can("versions") && versionsSection(m),
         h("section", {}, h("h2", {}, "History"),
           h("ol", { class: "timeline" }, m.timeline.map((e) => h("li", {}, h("time", { datetime: e.at }, when(e.at)),
@@ -922,23 +1122,76 @@ function markButton(repo, marks) {
   return [button, problem];
 }
 
-function found(r, vault, sort) {
+function comparison() {
+  const items = new Map();
+  const box = h("div", { class: "comparison panel", hidden: true, tabindex: "-1" });
+  const jump = h("button", { type: "button", class: "compare-jump", hidden: true, onclick: () => {
+    box.focus({ preventScroll: true });
+    box.scrollIntoView({ block: "start" });
+  } });
+  function draw() {
+    box.hidden = jump.hidden = !items.size;
+    jump.textContent = `View comparison (${items.size}/3) ↑`;
+    const models = [...items.values()];
+    const row = (label, get) => h("tr", {}, h("th", { scope: "row" }, label),
+      models.map(m => h("td", {}, get(m) || "—")));
+    const remove = (repo) => {
+      items.delete(repo);
+      draw();
+    };
+    box.replaceChildren(h("div", { class: "result-line" }, h("h2", {}, `Compare · ${items.size} of 3`),
+      h("button", { type: "button", onclick: () => { items.clear(); draw(); } }, "Clear comparison")),
+      h("div", { class: "table-wrap", tabindex: "0" }, h("table", { "aria-label": "Model comparison" },
+        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Model"),
+          models.map(m => h("th", { scope: "col" }, h("a", { href: addLink(m.repo) }, m.repo))))),
+        h("tbody", {}, row("Task", m => m.kind), row("Format", m => m.formats.join(", ")),
+          row("Parameters", m => m.meta?.parameters && brief.format(m.meta.parameters)),
+          row("Context", m => m.meta?.context && whole.format(m.meta.context)),
+          row("Architecture", m => m.meta?.architecture), row("Licence", m => m.license),
+          row("Access", m => m.gated ? "Gated" : "Open"), row("Downloads", m => whole.format(m.downloads)),
+          row("Likes", m => whole.format(m.likes)), row("Updated", m => m.updated),
+          row("Selection", m => h("button", { type: "button", "aria-label": `Remove ${m.repo}`, onclick: () => remove(m.repo) }, "Remove"))))),
+      h("p", { class: "muted" }, "A dash means the Hub did not report this value. Choose a model name to see available files."));
+    for (const button of view.querySelectorAll("[data-compare]")) update(button);
+  }
+  function update(button) {
+    const selected = items.has(button.dataset.compare);
+    button.setAttribute("aria-pressed", String(selected));
+    button.disabled = !selected && items.size >= 3;
+    button.textContent = selected ? "Selected" : "Compare";
+  }
+  function toggle(m) {
+    const button = h("button", { type: "button", "data-compare": m.repo, "aria-label": `Compare ${m.repo}`, onclick: async () => {
+      if (items.has(m.repo)) return removeFromList();
+      if (items.size >= 3) return;
+      items.set(m.repo, m);
+      draw();
+      if (!m.meta) m.meta = (await hubFacts(m.repo, "main").catch(() => ({ facts: {} }))).facts;
+      if (items.get(m.repo) === m && box.isConnected) draw();
+    } });
+    function removeFromList() { items.delete(m.repo); draw(); }
+    update(button);
+    return button;
+  }
+  return { box, toggle, jump };
+}
+
+function found(r, vault, sort, compare) {
   const saved = vault && vault.models.find((m) => m.repo === r.repo && m.status !== "incomplete");
   return h("li", { class: "found" },
     h("h2", {}, h("a", { href: `${HUB}/${r.repo}`, target: "_blank", rel: "noopener noreferrer" }, r.repo)),
     copyButton(r.repo),
     h("a", { class: "button store", href: addLink(r.repo), "aria-label": `Store ${r.repo}` }, "Store"),
+    tags([r.kind, ...r.formats, r.gated && "Gated"]),
     h("p", { class: "facts muted" },
-      r.kind && h("span", {}, r.kind),
-      r.formats.length > 0 && h("span", {}, r.formats.join(", ")),
       h("span", {}, `${brief.format(r.downloads)} downloads`), h("span", {}, `${brief.format(r.likes)} likes`),
-      sort === "newest" ? h("span", {}, `Added ${r.created}`) : h("span", {}, `Updated ${r.updated}`),
+      sort === "newest" ? r.created && h("span", {}, `Added ${r.created}`) : r.updated && h("span", {}, `Updated ${r.updated}`),
       h("span", {}, `Licence: ${r.license || "not stated"}`),
       r.gated && h("span", { class: "warn" }, "Accept its terms on Hugging Face first")),
     r.abliterated && h("p", { class: "evidence", hidden: true }),
-    vault && (saved || !SITE) && h("div", { class: "actions" },
+    h("div", { class: "actions" }, compare.toggle(r),
       saved && h("a", { class: "button plain", href: modelLink(saved.id) }, "In your vault"),
-      !SITE && markButton(r.repo, vault.marks)));
+      !SITE && vault && markButton(r.repo, vault.marks)));
 }
 
 // What each card says about abliteration, read by ModelVault on the PC. A few at a time, to go easy on Hugging Face.
@@ -970,7 +1223,16 @@ function findPage(query) {
   const order = select("sort", "Order", [["downloads", "Most downloaded"], ["likes", "Most liked"], ["newest", "Newest"],
     ["updated", "Recently updated"]], query.get("sort") || "downloads");
   const sort = order.querySelector("select");
-  const [gguf, ggufLabel] = tick("gguf", "GGUF only");
+  const compare = comparison();
+  const format = select("format", "Format", [["", "All formats"], ["gguf", "GGUF"], ["safetensors", "Safetensors"],
+    ["mlx", "MLX"], ["onnx", "ONNX"]], query.get("gguf") === "1" ? "gguf" : query.get("format"));
+  const task = select("task", "Task", [["", "All tasks"], ["text-generation", "Text generation"],
+    ["image-text-to-text", "Image + text"], ["text-to-image", "Text to image"], ["feature-extraction", "Embeddings"],
+    ["automatic-speech-recognition", "Speech recognition"]], query.get("task"));
+  const license = select("license", "Licence", [["", "All licences"], ["apache-2.0", "Apache 2.0"],
+    ["mit", "MIT"], ["bsd-3-clause", "BSD 3-Clause"], ["openrail", "OpenRAIL"]], query.get("license"));
+  const [openOnly, openLabel] = tick("open", "Hide gated models");
+  const [unsaved, unsavedLabel] = tick("unsaved", "Hide saved models");
   const [abliterated, abliteratedLabel] = tick("abliterated", "Abliterated only");
   const status = h("p", { class: "muted", role: "status" });
   const list = h("ul", { class: "models" });
@@ -981,10 +1243,8 @@ function findPage(query) {
 
   // The results come from Hugging Face, so they still show when the vault can't be read.
   function noVault(e) {
-    if (!SITE) {
-      vaultProblem.textContent = e.message;
-      vaultProblem.hidden = false;
-    }
+    vaultProblem.textContent = "Vault status is unavailable. Showing Hugging Face results without checking saved models.";
+    vaultProblem.hidden = false;
     return null;
   }
 
@@ -995,12 +1255,15 @@ function findPage(query) {
     try {
       const [models, vault] = await Promise.all([mine.more(20), connected ? api("/api/vault").catch(noVault) : null]);
       if (mine !== search) return;
-      const items = models.map((r) => [r, found(r, vault, sort.value)]);
+      if (vault) vaultProblem.hidden = true;
+      const stored = new Set((vault?.models || []).filter(m => m.status !== "incomplete").map(m => m.repo));
+      const items = models.filter(r => !(openOnly.checked && r.gated) && !(unsaved.checked && stored.has(r.repo)))
+        .map((r) => [r, found(r, vault, sort.value, compare)]);
       list.append(...items.map(([, node]) => node));
       more.hidden = mine.finished;
       const shown = list.children.length;
       status.className = "muted";
-      status.textContent = shown === 0 ? "No models matched. Try fewer words, or clear the boxes above."
+      status.textContent = shown === 0 ? (mine.finished ? "No models matched. Try fewer words or clear filters." : "No matches on this page. Load more or change filters.")
         : `${count(shown, "model", "models")} shown${mine.finished ? ", and that's all of them" : ""}. ${
           abliterated.checked ? "Abliterated is what each repo says about itself. ModelVault hasn't tested them." : ""}`;
       if (vault) addEvidence(items);
@@ -1016,9 +1279,14 @@ function findPage(query) {
 
   function run() {
     clearTimeout(typing);
-    const options = { words: searchWords(words.value), sort: sort.value, gguf: gguf.checked, abliterated: abliterated.checked };
+    const options = { words: searchWords(words.value), sort: sort.value, abliterated: abliterated.checked };
     const wanted = new URLSearchParams({ words: words.value.trim(), sort: options.sort });
-    for (const name of ["gguf", "abliterated"]) if (options[name]) wanted.set(name, "1");
+    for (const field of [format, task, license]) {
+      const input = field.querySelector("select");
+      options[input.id] = input.value;
+      if (input.value) wanted.set(input.id, input.value);
+    }
+    for (const box of [openOnly, unsaved, abliterated]) if (box.checked) wanted.set(box.id, "1");
     history.replaceState(null, "", `#/find?${wanted}`);
     search = new HubSearch(options);
     list.replaceChildren();
@@ -1030,13 +1298,21 @@ function findPage(query) {
     clearTimeout(typing);
     typing = setTimeout(() => words.isConnected && run(), 500);
   });
-  sort.addEventListener("change", run);
+  for (const field of [sort, format, task, license]) field.addEventListener("change", run);
+  const reset = h("button", { type: "button", onclick: () => {
+    for (const field of [format, task, license]) field.querySelector("select").value = "";
+    for (const box of [openOnly, unsaved, abliterated]) box.checked = false;
+    sort.value = "downloads";
+    run();
+  } }, "Clear filters");
   run();
   return [h("h1", {}, "Find models"),
+    h("p", { class: "muted intro" }, "Search Hugging Face and compare up to three repositories before choosing files."),
     h("form", { class: "panel", onsubmit: (e) => { e.preventDefault(); run(); } },
       h("div", { class: "row" }, h("div", { class: "field wide" }, h("label", { for: "words" }, "Search every public model on Hugging Face"), words), order),
-      h("div", { class: "ticks" }, ggufLabel, abliteratedLabel)),
-    vaultProblem, status, list, more];
+      h("div", { class: "row facets" }, format, task, license),
+      h("div", { class: "ticks" }, openLabel, connected && unsavedLabel, abliteratedLabel, reset)),
+    compare.box, vaultProblem, status, compare.jump, list, more];
 }
 
 // ---------------------------------------------------------------- moving between pages
@@ -1067,7 +1343,7 @@ async function render(moved) {
   try {
     draw(await page(new URLSearchParams(query || ""), draw));
   } catch (e) {
-    if (e instanceof NotConnected) return lost();
+    if (e instanceof NotConnected) return lost(e);
     if (!(e instanceof Problem)) throw e;
     draw([h("h1", {}, title), h("div", { class: "note problem", role: "alert" }, h("p", {}, e.message)),
       path === "/add" ? linkForm() : h("button", { type: "button", onclick: () => render(true) }, "Try again")]);
@@ -1088,6 +1364,7 @@ byId("skip").addEventListener("click", (e) => {
 const onVault = (address) => /^(#\/?(\?.*)?)?$/.test(address);
 
 window.addEventListener("hashchange", (e) => {
+  if (!connected) ++attempt;
   if (!SITE && location.hash.startsWith("#token=")) {
     token = takeToken();
     followJob();

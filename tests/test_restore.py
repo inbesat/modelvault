@@ -143,3 +143,23 @@ def test_control_characters_from_a_repo_never_reach_the_terminal(vault, capsys):
     assert vault.run("owner/loud", "--yes") == 0
     out = capsys.readouterr().out
     assert "\x1b" not in out and "\nVerified" not in out
+
+
+def test_restore_does_not_claim_unrelated_partial(archived, out):
+    folder = out / "owner_tiny"
+    folder.mkdir(parents=True)
+    unrelated = folder / (WEIGHTS + ".modelvault-partial")
+    unrelated.write_bytes(b"unrelated data")
+    assert archived.run("restore", 1, out) == 0
+    assert unrelated.read_bytes() == b"unrelated data"
+    assert (folder / WEIGHTS).read_bytes() == archived.files[WEIGHTS]
+
+
+def test_replaced_scratch_file_is_left_alone(archived, out):
+    stop_partway(archived, out)
+    partial = next((out / "owner_tiny").glob("*partial"))
+    partial.rename(out / "old")
+    partial.write_bytes(b"someone else's file")
+    assert archived.run("restore", 1, out) == 0
+    assert partial.read_bytes() == b"someone else's file"
+    assert restored(out)[WEIGHTS] == archived.files[WEIGHTS]

@@ -435,3 +435,69 @@ def test_a_model_that_was_posted_but_not_noted_here_is_finished(archived):
     db = mv.open_db()
     assert mv_catalogue.latest_binding(db, good_manifest(archived)["archive_id"])["binding_revision"] == 1
     db.close()
+
+
+def test_reposted_old_manifest_cannot_undo_a_repair(other):
+    other.run("owner/tiny", "--yes")
+    old_doc = good_manifest(other)
+    del other.tg.messages[message_ids("tiny-Q4_K_M.gguf")[0]]
+    assert other.run("repair", 1, "--yes") == 0
+    repaired = message_ids("tiny-Q4_K_M.gguf")
+    assert other.run("verify", 1) == 0
+    post(other, old_doc)
+    assert other.run("sync") == 0
+    assert rows()[0]["status"] == "verified"
+    other.second()
+    assert other.run("sync") == 0
+    assert message_ids("tiny-Q4_K_M.gguf") == repaired
+    assert other.run("verify", 1) == 0
+
+
+@pytest.mark.parametrize("old_install", [False, True])
+def test_retry_after_repair_manifest_failure(other, monkeypatch, old_install):
+    import mv_catalogue as mc
+
+    other.run("owner/tiny", "--yes")
+    del other.tg.messages[message_ids("tiny-Q4_K_M.gguf")[0]]
+
+    async def interrupted(*args):
+        raise mv.VaultError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mv, "post_manifest", interrupted)
+        assert other.run("repair", 1, "--yes") == 1
+    repaired = message_ids("tiny-Q4_K_M.gguf")
+    if old_install:
+        db = mv.open_db()
+        with db:
+            mc.forget(db, "repair:" + good_manifest(other)["archive_id"])
+        db.close()
+    assert other.run("repair", 1, "--yes") == 0
+    assert good_manifest(other)["storage"]["binding_revision"] == 2
+    assert other.run("repair", 1, "--yes") == 0
+    assert len(manifests(other)) == 2
+    other.second()
+    assert other.run("sync") == 0
+    assert message_ids("tiny-Q4_K_M.gguf") == repaired
+    assert other.run("verify", 1) == 0
+
+
+def test_sync_requires_contiguous_repair_history(other):
+    other.run("owner/tiny", "--yes")
+    other.second()
+    assert other.run("sync") == 0
+    before = message_ids("tiny-Q4_K_M.gguf")
+    other.first()
+    for idx in (0, 1):
+        del other.tg.messages[before[idx]]
+        assert other.run("repair", 1, "--yes") == 0
+    after = message_ids("tiny-Q4_K_M.gguf")
+    middle = manifests(other)[1]
+    del other.tg.messages[middle.id]
+    other.second()
+    assert other.run("sync") == 0
+    assert message_ids("tiny-Q4_K_M.gguf") == before
+    other.tg.messages[middle.id] = middle
+    assert other.run("sync") == 0
+    assert message_ids("tiny-Q4_K_M.gguf") == after
+    assert other.run("verify", 1) == 0

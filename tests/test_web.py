@@ -336,6 +336,8 @@ def test_looking_up_a_link_lists_the_versions(page):
     assert status == 200
     assert [(c["name"], c["suggested"]) for c in info["choices"]] == [(WEIGHTS, True), ("tiny-Q8_0.gguf", False)]
     assert info["small"]["count"] == 2 and info["commit"] == "c" * 40
+    assert info["choices"][0]["formats"] == ["GGUF"]
+    assert info["choices"][0]["quantizations"] == ["Q4_K_M"]
     status, reply = page.get("/api/inspect?link=https%3A%2F%2Fevil.example%2Fa%2Fb")
     assert status == 400 and "Hugging Face link" in reply["error"]
 

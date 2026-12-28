@@ -15,7 +15,7 @@ function searchWords(typed) {
   return link ? link[1] : typed.trim();
 }
 
-function hubAddresses({ words, sort, gguf, abliterated }) {
+function hubAddresses({ words, sort, gguf, abliterated, format, task, license }) {
   const address = (search, filters) => {
     const query = new URLSearchParams({ sort: HUB_ORDER[sort] || HUB_ORDER.downloads, limit: HUB_PAGE });
     if (search) query.set("search", search);
@@ -23,7 +23,9 @@ function hubAddresses({ words, sort, gguf, abliterated }) {
     for (const f of HUB_FIELDS) query.append("expand", f);
     return HUB_LIST + query;
   };
-  const filters = gguf ? ["gguf"] : [];
+  const filters = gguf ? ["gguf"] : Object.hasOwn(HUB_FORMATS, format) ? [format] : [];
+  if (/^[a-z][a-z0-9-]{1,64}$/.test(task || "")) filters.push(task);
+  if (/^[a-z][a-z0-9.-]{1,64}$/.test(license || "")) filters.push("license:" + license);
   if (!abliterated) return [address(words, filters)];
   // Some say it only in the name and some only in the tags, so ask for both.
   return [address(`abliterated ${words}`.trim(), filters), address(words, [...filters, "abliterated"])];
@@ -106,8 +108,11 @@ function factsFrom(info) {
   const number = (v) => (Number.isInteger(v) && v > 0 && v < 1e15 ? v : null);
   const { gguf, config, safetensors, pipeline_tag: task, tags } = info;
   const base = (Array.isArray(tags) ? tags : []).find((t) => /^base_model:\w[\w.-]{0,95}\/\w[\w.-]{0,95}$/.test(t));
-  const found = { architecture: word(gguf?.architecture) || word(config?.model_type),
-    parameters: number(gguf?.total) || number(safetensors?.total), context: number(gguf?.context_length),
+  const precision = Object.entries(safetensors?.parameters || {})
+    .filter(([k, n]) => /^(?:BF16|F(?:16|32|64)|F8_E[45]M[23]|[IU](?:8|16|32|64))$/.test(k) && number(n))
+    .map(([k]) => k).sort();
+  const found = { precision: precision.length ? precision : null, architecture: word(gguf?.architecture) || word(config?.model_type),
+    parameters: number(gguf?.total) || number(safetensors?.total), context: number(gguf?.context_length) || number(config?.max_position_embeddings),
     task: word(task), base: base && base.slice("base_model:".length) };
   return Object.fromEntries(Object.entries(found).filter(([, value]) => value));
 }
@@ -116,4 +121,21 @@ async function hubFacts(repo, commit, fetcher = (address) => fetch(address, { cr
   const name = repo.split("/").map(encodeURIComponent).join("/");
   const reply = await fetcher(`https://huggingface.co/api/models/${name}/revision/${encodeURIComponent(commit)}`);
   return reply.ok ? { facts: factsFrom(await reply.json()), at: new Date().toISOString() } : { facts: {} };
+}
+
+
+function vaultStats(models) {
+  const stats = { total: models.length, bytes: 0, verified: 0, stored: 0, incomplete: 0, damaged: 0, changed: 0 };
+  for (const m of models) {
+    if (["verified", "stored", "incomplete", "damaged"].includes(m.status)) stats[m.status]++;
+    if (["stored", "verified"].includes(m.status)) stats.bytes += m.size;
+    if (["gone", "changed"].includes(m.original?.kind)) stats.changed++;
+  }
+  return stats;
+}
+
+function matchesArchive(m, terms, format) {
+  const fields = [m.repo, m.commit, m.license, m.family, m.architecture, m.task, ...(m.weights || []),
+    ...(m.formats || []), ...(m.quantizations || [])].filter(Boolean).join(" ").toLowerCase();
+  return (!format || (m.formats || []).includes(format)) && terms.every(term => fields.includes(term));
 }

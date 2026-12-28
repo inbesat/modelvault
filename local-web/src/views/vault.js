@@ -78,7 +78,8 @@ export async function renderVaultView(ctx) {
       .filter((m) => (filter === "all" || m.status === filter))
       .filter((m) =>
         !q ||
-        m.repo.toLowerCase().includes(q) ||
+        [m.repo, m.family, m.architecture, m.license, ...(m.formats || []), ...(m.quantizations || []), ...(m.weights || [])]
+          .join(" ").toLowerCase().includes(q) ||
         String(m.id) === q ||
         (m.archive_id && m.archive_id.toLowerCase().includes(q))
       );
@@ -116,6 +117,8 @@ export async function renderVaultView(ctx) {
             partStrip(m, false),
             h("div", { class: "facts" },
               h("span", { class: "num" }, unfinished ? `${humanBytes(uploaded)} of ${humanBytes(m.size)} uploaded` : humanBytes(m.size)),
+              m.family && badge(m.family, "neutral"),
+              m.formats?.length > 0 && h("span", {}, [...m.formats, ...m.quantizations].join(" · ")),
               m.manifest_version && h("span", { class: "mono" }, `Manifest v${m.manifest_version}`),
               h("span", { class: "mono" }, `commit ${shortHash(m.commit, 8)}`),
               orig && badge(orig[0], orig[1]),
@@ -214,11 +217,11 @@ export async function renderVaultView(ctx) {
         filterTabs),
       h("div", { class: "toolbar" },
         h("div", { class: "field grow" },
-          h("label", { for: "vault-search" }, "Filter local vault by repo, #ID, or archive UUID"),
+          h("label", { for: "vault-search" }, "Search local archives"),
           h("input", {
             type: "search",
             id: "vault-search",
-            placeholder: "e.g. owner/model, 2, or archive UUID",
+            placeholder: "Repository, ID, format, licence or file",
             oninput: (e) => {
               search = e.target.value;
               redrawList();

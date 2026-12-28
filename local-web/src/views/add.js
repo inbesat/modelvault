@@ -99,6 +99,8 @@ export async function renderAddView(ctx, query) {
                 h("span", { class: "checkbox-inline" },
                   boxes[idx],
                   h("strong", {}, c.name),
+                  c.formats?.length > 0 && badge([...c.formats, ...c.quantizations,
+                    ...(c.formats.includes("Safetensors") ? info.facts?.precision || [] : [])].join(" · "), "neutral"),
                   c.count > 1 && h("span", { class: "muted-meta" }, `(${c.count} files)`),
                   c.suggested && badge("Suggested", "ok")),
                 h("span", { class: "num mono" }, humanBytes(c.size)))))),

@@ -133,6 +133,7 @@ class Progress:
         self.total, self.label = max(total, 1), label
         self.done = self.shown = self.base = 0   # base: sent in an earlier run
         self.model_id = None
+        self.stage = ""
         self.start = time.monotonic()
         self.peak = 0
         try:
@@ -153,6 +154,8 @@ class Progress:
         if os.environ.get(PROGRESS_ENV):
             payload = {"label": self.label.strip(), "done": self.done, "total": self.total,
                        "speed": round(speed), "left": round(left)}
+            if self.stage:
+                payload["stage"] = self.stage
             if self.model_id is not None:
                 payload["model_id"] = self.model_id
             print(PROGRESS_MARK + json.dumps(payload), flush=True)
@@ -581,6 +584,11 @@ async def send_part(client, channel, read, f, idx, label, progress, whole):
     name = base if len(plan) == 1 else f"{base}.part{idx + 1:03d}"
     caption = f"{label}\n{f['path']}\npart {idx + 1} of {len(plan)}"[:1000]
     for attempt in range(1, TRIES + 1):
+        progress.stage = f"Part {idx + 1} of {len(plan)}"
+        if attempt > 1:
+            progress.stage += f" · Attempt {attempt} of {TRIES}"
+        if os.environ.get(PROGRESS_ENV) and isinstance(progress, Progress):
+            progress.emit(force=True)
         trial, before = whole.copy(), progress.done
         try:
             msg_id, sha = await upload_part(client, channel, read, offset, size,
@@ -593,7 +601,11 @@ async def send_part(client, channel, read, f, idx, label, progress, whole):
             progress.done = before
             if attempt == TRIES:
                 raise VaultError(f"Upload kept failing: {e}. Run the same command to continue.")
-            await asyncio.sleep(min(2 ** attempt, 30))
+            delay = min(2 ** attempt, 30)
+            if os.environ.get(PROGRESS_ENV) and isinstance(progress, Progress):
+                progress.stage = f"Connection interrupted. Retrying part {idx + 1} in {delay}s"
+                progress.emit(force=True)
+            await asyncio.sleep(delay)
 
 
 async def upload_file(client, channel, read, f, label, progress, saved, save) -> FileHash | bool:
@@ -672,8 +684,11 @@ async def restore_part(fetch, part, out, whole, progress) -> FileHash:
             trial.update(data)
             progress.add(len(data))
             left -= len(data)
-        if keep == part["size"] and sha.hexdigest() == part["sha256"]:
-            return trial
+        if keep == part["size"]:
+            if sha.hexdigest() == part["sha256"]:
+                return trial
+            keep, progress.done = 0, before
+            continue
         try:
             out.seek(part["offset"] + keep)
             out.truncate()
@@ -1083,6 +1098,19 @@ def manifest_name(db, m) -> str:
     return f"{safe_repo}-{m['commit_id'][:8]}.modelvault.json"
 
 
+def finish_repair(db, m, archive_id: str) -> None:
+    """Commit repair bookkeeping in the same transaction as the posted manifest."""
+    key = "repair:" + archive_id
+    count = mc.recall(db, key)
+    detail = f"{count} parts uploaded again" if count else "Recovered interrupted manifest update"
+    db.execute("INSERT INTO events(model_id, at, kind, detail) VALUES(?,?,?,?)",
+               (m["id"], now(), "repaired", detail))
+    mc.fix_part_problems(db, archive_id)
+    if count:
+        mc.safe_enqueue_repair_record(db, archive_id, int(count))
+        mc.forget(db, key)
+
+
 async def post_manifest(client, db, m) -> None:
     """Save the manifest here and in the channel, and mark the model as stored.
 
@@ -1120,6 +1148,8 @@ async def post_manifest(client, db, m) -> None:
                        (msg.id, m["id"]))
             if revision == 1:
                 mc.safe_enqueue_archive_record(db, archive_id)
+            else:
+                finish_repair(db, m, archive_id)
         return
     manifest = json.dumps(make_manifest(db, m), indent=1).encode("utf-8")
     (HOME / "manifests" / name).write_bytes(manifest)
@@ -1135,6 +1165,8 @@ async def post_manifest(client, db, m) -> None:
         if snap is not None:
             db.execute("UPDATE archive_snapshots SET state='stored', last_verified_at=NULL, recorded_at=? "
                        "WHERE archive_id=?", (stamp, snap["archive_id"]))
+            if mc.recall(db, "repair:" + snap["archive_id"]):
+                finish_repair(db, m, snap["archive_id"])
 
 
 async def cmd_archive(args) -> None:
@@ -1238,7 +1270,9 @@ async def cmd_archive(args) -> None:
         if os.environ.get(PROGRESS_ENV):
             progress.emit(force=True)
         async with web_client() as http:
-            for f in todo:
+            for index, f in enumerate(todo, 1):
+                if os.environ.get(PROGRESS_ENV):
+                    progress.label = f"Upload · File {index} of {len(todo)}"
                 def save(idx, offset, size, sha, msg_id, fid=f["id"]):
                     with db:
                         db.execute("INSERT INTO parts VALUES(?,?,?,?,?,?)",
@@ -1259,6 +1293,9 @@ async def cmd_archive(args) -> None:
                         db.execute("UPDATE files SET sha256=? WHERE id=?",
                                    (whole.sha.hexdigest(), f["id"]))
         progress.finish()
+        if os.environ.get(PROGRESS_ENV):
+            progress.label, progress.stage = "Finishing upload", "Checking saved parts"
+            progress.emit(force=True)
         files = model_files(db, m["id"])
         parts = [p for f in files for p in file_parts(db, f["id"])]
         messages = await get_part_messages(client, cfg["channel"], parts)
@@ -1280,6 +1317,9 @@ async def cmd_archive(args) -> None:
                 db.execute("UPDATE files SET sha256=? WHERE id=?", (digest, f["id"]))
         with db:
             mc.seal_snapshot(db, m["id"])
+        if os.environ.get(PROGRESS_ENV):
+            progress.stage = "Saving recovery manifest"
+            progress.emit(force=True)
         await post_manifest(client, db, m)
         log_event(db, m["id"], "archived")
         import mv_details
@@ -1362,7 +1402,8 @@ async def cmd_verify(args) -> None:
     try:
         cfg = load_config()
         client = await connect(cfg)
-        for f in files:
+        for index, f in enumerate(files, 1):
+            progress.stage = f"File {index} of {len(files)}"
             parts, whole = file_parts(db, f["id"]), FileHash(f["size"])
             try:
                 messages = await get_part_messages(client, m["channel"], parts)
@@ -1467,12 +1508,34 @@ def restore_folder(chosen: str, m) -> Path:
     return Path(chosen).expanduser() / re.sub(r"[^\w.\-]+", "_", m["repo"])
 
 
-def plan_restore(folder: Path, files, replace: bool) -> list[tuple]:
+def restore_key(target: Path, f) -> str:
+    identity = [str(target.resolve()), f["model_id"], f["path"], f["sha256"]]
+    return "restore:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def saved_partial(db, target: Path, f) -> Path | None:
+    """Only reuse a scratch file this catalogue created for this exact restore."""
+    saved = mc.recall(db, restore_key(target, f))
+    if not saved:
+        return None
+    name, device, inode = json.loads(saved)
+    if not re.fullmatch(r"[0-9a-f]{32}\.modelvault-partial", name):
+        return None
+    path = target.with_name(name)
+    if not path.is_file() or path.is_symlink():
+        return None
+    stat = path.stat()
+    if stat.st_nlink != 1 or (stat.st_dev, stat.st_ino) != (device, inode):
+        return None
+    return path
+
+
+def plan_restore(db, folder: Path, files, replace: bool) -> list[tuple]:
     """(file, target, partial) for everything still to write, after checking there is room."""
     targets = safe_targets(folder, files)
     if any(t.exists() for _, t in targets):
         print("Checking the files that are already there...")
-    todo = [(f, t, t.with_name(t.name + ".modelvault-partial")) for f, t in targets if not disk_matches(t, f)]
+    todo = [(f, t, saved_partial(db, t, f)) for f, t in targets if not disk_matches(t, f)]
     different = [t for _, t, _ in todo if t.exists()]
     if different and not replace:
         print("These files already exist but are not the archived version:")
@@ -1488,7 +1551,7 @@ def plan_restore(folder: Path, files, replace: bool) -> list[tuple]:
                              f"Move them out of {folder}, or restore to another folder.")
     folder.mkdir(parents=True, exist_ok=True)
     need = sum(f["size"] for f, _, _ in todo)
-    started = sum(p.stat().st_size for _, _, p in todo if p.exists())
+    started = sum(min(f["size"], p.stat().st_size) for f, _, p in todo if p is not None)
     if need - started > shutil.disk_usage(folder).free:
         raise VaultError(f"This needs {human(need - started)}, and that drive doesn't have enough space.")
     if any(f["size"] > FAT32_LIMIT for f, _, _ in todo) and file_system(folder).upper() == "FAT32":
@@ -1508,12 +1571,24 @@ async def cmd_restore(args) -> None:
         raise VaultError("This archive isn't finished, so it can't be restored in full.")
     folder = restore_folder(args.folder, m)
     async with copies.Sources(db, m, args.source) as sources:
-        todo = plan_restore(folder, files, args.replace)
+        todo = plan_restore(db, folder, files, args.replace)
         progress = Progress(sum(f["size"] for f, _, _ in todo), "Restoring")
-        for f, target, partial in todo:
+        for index, (f, target, partial) in enumerate(todo, 1):
+            progress.stage = f"File {index} of {len(todo)}"
             target.parent.mkdir(parents=True, exist_ok=True)
             whole = FileHash(f["size"])
-            with open(partial, "r+b" if partial.exists() else "w+b") as out:
+            key = restore_key(target, f)
+            fresh = partial is None
+            if fresh:
+                partial = target.with_name(uuid.uuid4().hex + ".modelvault-partial")
+            with open(partial, "x+b" if fresh else "r+b") as out:
+                stat = os.fstat(out.fileno())
+                marker = json.dumps([partial.name, stat.st_dev, stat.st_ino])
+                if fresh:
+                    with db:
+                        mc.remember(db, key, marker)
+                elif marker != mc.recall(db, key) or stat.st_nlink != 1:
+                    raise VaultError("The partial file changed. Please restart the restore.")
                 for p in file_parts(db, f["id"]):
                     whole = await sources.restore_part(f, p, out, whole, progress)
                 out.truncate(f["size"])
@@ -1521,6 +1596,8 @@ async def cmd_restore(args) -> None:
                 partial.unlink()
                 raise DamagedError(f"{shown(f['path'])} doesn't match the original, so it was removed.")
             os.replace(partial, target)
+            with db:
+                mc.forget(db, key)
     progress.finish()
     print(f"Restored to {folder}. Every file matches the original.")
 

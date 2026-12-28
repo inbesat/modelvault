@@ -124,3 +124,29 @@ def test_formats_and_quantizations_come_from_the_file_names():
     names = mv_details.read_names(["a/Tiny-8B.Q4_K_M.gguf", "Tiny-IQ2_XXS-00001-of-00002.gguf", "tiny-bf16.gguf",
                                    "mmproj-tiny-f16.gguf", "model.safetensors", "README.md", "Q4-notes.txt"], {})
     assert names == {"family": None, "formats": ["GGUF", "Safetensors"], "quantizations": ["BF16", "IQ2_XXS", "Q4_K_M"]}
+
+
+def test_tensor_type_counts_are_sanitized():
+    info = SimpleNamespace(safetensors=SimpleNamespace(total=999, parameters={
+        "BF16": 970, "F32": 29, "U8": 0, "I32": -2, "bad": 8, "F16": "many"}))
+    assert mv_details.facts_of(info) == {"parameters": 999, "precision": ["BF16", "F32"]}
+
+
+def test_dashboard_uses_only_cached_facts(archived, monkeypatch):
+    db = mv.open_db()
+    try:
+        model = mv.find_model(db, "1")
+        mv_details.save(db, model["repo"], model["commit_id"],
+                        {"architecture": "qwen3", "parameters": 12000000}, card="private card")
+    finally:
+        db.close()
+    monkeypatch.setattr(mv, "HfApi", lambda: 1 / 0)
+    [row] = mv_web.get_vault({})["models"]
+    assert row["family"] == "Qwen" and row["parameters"] == 12000000
+    assert row["formats"] == ["GGUF"] and row["quantizations"] == ["Q4_K_M"]
+    assert "private card" not in str(row)
+    [desktop] = mv_web.get_local_vault({})["models"]
+    assert desktop["family"] == row["family"]
+    local = mv_web.get_local_model({"id": "1"})
+    assert local["facts"]["parameters"] == row["parameters"]
+    assert local["formats"] == row["formats"] and "private card" not in str(local)

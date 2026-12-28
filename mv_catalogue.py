@@ -1403,6 +1403,10 @@ def remember(db, key: str, value: str) -> None:
     db.execute("INSERT OR REPLACE INTO local_identity(key, value, created_at) VALUES(?,?,?)", (key, value, _now()))
 
 
+def forget(db, key: str) -> None:
+    db.execute("DELETE FROM local_identity WHERE key=?", (key,))
+
+
 def recall(db, key: str) -> str | None:
     row = db.execute("SELECT value FROM local_identity WHERE key=?", (key,)).fetchone()
     return row["value"] if row else None

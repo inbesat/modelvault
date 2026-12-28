@@ -229,3 +229,35 @@ def test_a_second_request_does_not_hide_the_one_that_runs(queue):
     until(lambda: "running" in states(queue))
     assert queue.current()["id"] == first
     queue.cancel(first)
+
+
+def test_promote_keeps_dependency_and_survives_reopening(queue):
+    queue.hold("Paused.")
+    first = add(queue, "a")
+    store = add(queue, "store")
+    check = add(queue, "verify", "@stored", after=store)
+    finish(queue)
+    with pytest.raises(mv_jobs.Refused):
+        queue.promote(check)
+    queue.promote(store)
+    other = queue.another()
+    assert [j["id"] for j in other.view()["jobs"]] == [store, check, first]
+    other.go_on()
+    finish(other)
+    assert states(queue) == ["done"] * 3
+    assert queue.row(check)["model_id"] == 42
+    assert other.current()["id"] == first
+    with pytest.raises(mv_jobs.Refused):
+        queue.promote(first)
+
+
+def test_second_window_sees_actual_active_transfer(queue):
+    first = add(queue, "slow")
+    until(lambda: "running" in states(queue))
+    other = queue.another()
+    assert other.current()["id"] == first
+    with pytest.raises(mv_jobs.Refused):
+        other.pause_upload(first)
+    other.stop_current()
+    finish(queue)
+    assert states(queue) == ["cancelled"]

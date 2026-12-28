@@ -53,9 +53,13 @@ def facts_of(info) -> dict:
     base = next((t[11:] for t in getattr(info, "tags", None) or []
                  if isinstance(t, str) and re.fullmatch(rf"base_model:{REPO_NAME}", t)), None)
     changed = getattr(info, "last_modified", None)
-    found = {"architecture": word(gguf.get("architecture")) or word(config.get("model_type")),
+    types = group(getattr(getattr(info, "safetensors", None), "parameters", None))
+    precision = sorted(k for k, n in types.items() if isinstance(k, str)
+                       and re.fullmatch(r"(?:BF16|F(?:16|32|64)|F8_E[45]M[23]|[IU](?:8|16|32|64))", k) and number(n))
+    found = {"precision": precision, "architecture": word(gguf.get("architecture")) or word(config.get("model_type")),
              "parameters": number(gguf.get("total")) or number(getattr(getattr(info, "safetensors", None), "total", None)),
-             "context": number(gguf.get("context_length")), "task": word(getattr(info, "pipeline_tag", None)), "base": base,
+             "context": number(gguf.get("context_length")) or number(config.get("max_position_embeddings")),
+             "task": word(getattr(info, "pipeline_tag", None)), "base": base,
              "quantized_with": word(group(config.get("quantization_config")).get("quant_method")),
              "author": word(getattr(info, "author", None)),
              "last_changed": changed.isoformat(timespec="seconds") if isinstance(changed, datetime) else None}
@@ -112,6 +116,23 @@ def saved(db, m) -> list:
     """Every saved answer for a model's version, newest first."""
     return db.execute("SELECT * FROM metadata_snapshots WHERE repo=? AND commit_id=? ORDER BY id DESC",
                       (m["repo"], m["commit_id"])).fetchall()
+
+
+def describe_list(db, models) -> None:
+    """Add local file formats and cached facts in batches without reading cards or contacting the Hub."""
+    paths, facts = {}, {}
+    for row in db.execute("SELECT model_id, path FROM files"):
+        paths.setdefault(row["model_id"], []).append(row["path"])
+    for row in db.execute("SELECT repo, commit_id, facts FROM metadata_snapshots WHERE id IN "
+                          "(SELECT MAX(id) FROM metadata_snapshots GROUP BY repo, commit_id, source) "
+                          "ORDER BY source='huggingface'"):
+        facts.setdefault((row["repo"], row["commit_id"]), {}).update(json.loads(row["facts"]))
+    for m in models:
+        info = facts.get((m["repo"], m["commit"]), {})
+        m.update(read_names(paths.get(m["id"], []), info))
+        for key in ("parameters", "architecture", "task", "context"):
+            if key in info:
+                m[key] = info[key]
 
 
 def known(db, m) -> dict:

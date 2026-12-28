@@ -59,7 +59,7 @@ BODY_LIMIT = 100_000
 PORTS = range(8377, 8387)        # the first free one, unless the owner chose
 IDLE_SECONDS = 15 * 60           # an open page asks more often than this
 FEATURES = ["sync", "download", "publish", "details", "queue", "status", "health", "versions", "saved-card", "enrich", "scan",
-            "check", "doctor"]      # the website may be newer than the ModelVault on this computer
+            "check", "doctor", "queue-controls"]      # the website may be newer than the ModelVault on this computer
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://huggingface.co; "
                                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -156,7 +156,9 @@ def telegram_ready() -> bool:
 def get_vault(_query) -> dict:
     db = mv.open_db()
     try:
-        return {"features": FEATURES, "connected": telegram_ready(), "models": mv.summaries(db), "marks": mv_search.marked(db)}
+        models = mv.summaries(db)
+        mv_details.describe_list(db, models)
+        return {"features": FEATURES, "connected": telegram_ready(), "models": models, "marks": mv_search.marked(db)}
     finally:
         db.close()
 
@@ -186,7 +188,9 @@ def get_inspect(query) -> dict:
         need(default or any(f["path"] == only for f in small), f"{only} isn't in this model.")
     return {"repo": info["repo"], "commit": info["commit"], "license": info["license"], "gated": info["gated"],
             "small": {"count": len(small), "size": sum(f["size"] for f in small)},
-            "choices": [{"name": c["name"], "size": c["size"], "count": len(c["files"]), "suggested": i in default}
+            "facts": info.get("details", {}),
+            "choices": [{"name": c["name"], "size": c["size"], "count": len(c["files"]), "suggested": i in default,
+                         **mv_details.read_names([f["path"] for f in c["files"]], {})}
                         for i, c in enumerate(choices)]}
 
 
@@ -326,6 +330,7 @@ def get_local_vault(_query) -> dict:
     db = mv.open_db()
     try:
         summaries = mv.summaries(db)
+        mv_details.describe_list(db, summaries)
         models = [{**s, **_snapshot_meta(db, s["id"])} for s in summaries]
         return {
             "features": FEATURES,
@@ -375,7 +380,9 @@ def get_local_model(query) -> dict:
             for r in candidates:
                 if r["entity_id"] == meta["archive_id"] or r["entity_id"] in run_ids:
                     outbox_rows.append(dict(r))
+        known = mv_details.known(db, m)
         return {**summary, **meta, "files": files, "timeline": events,
+                "facts": known["facts"], "formats": known["formats"], "quantizations": known["quantizations"],
                 "verification_runs": runs, "outbox_rows": outbox_rows}
     finally:
         db.close()
@@ -673,6 +680,10 @@ class Handler(_LoopbackHandler):
 
     def queue(self, body: dict) -> dict:
         jobs, what = self.server.jobs, self.path.rpartition("/")[2]
+        if what in ("next", "pause-upload"):
+            need(type(body.get("id")) is int, "Which transfer?")
+            (jobs.promote if what == "next" else jobs.pause_upload)(body["id"])
+            return {}
         if what in ("cancel", "retry"):
             need(type(body.get("id")) is int, "Which transfer?")
             return {"id": self.retry(body["id"])} if what == "retry" else jobs.cancel(body["id"]) or {}

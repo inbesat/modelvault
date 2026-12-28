@@ -94,17 +94,62 @@ def newer_binding(db, known, info: dict, message_id: int) -> str | None:
     if mc.snapshot_for_model(db, known["id"])["inventory_sha256"] != info["inventory_sha256"]:
         return None
     binding = mc.latest_binding(db, info["archive_id"])
-    if binding and binding["manifest_sha256"] == info["manifest_sha256"]:
-        db.execute("UPDATE models SET manifest_message=? WHERE id=?", (message_id, known["id"]))
-        return None
-    if message_id <= (known["manifest_message"] or 0):
-        return None
+    if binding:
+        current = binding["binding_revision"]
+        revision = info["storage"]["binding_revision"]
+        if revision < current:
+            return None
+        if binding["manifest_sha256"] == info["manifest_sha256"]:
+            if not known["manifest_message"]:
+                db.execute("UPDATE models SET manifest_message=? WHERE id=?", (message_id, known["id"]))
+            return None
+        parent = info["storage"]["supersedes_manifest_sha256"]
+        if revision == current:
+            if parent != binding["supersedes_manifest_sha256"] or message_id <= (known["manifest_message"] or 0):
+                return None
+            print(f"Two PCs repaired archive {known['id']} independently. Using the later repair. Verify it again.")
+        elif revision != current + 1 or parent != binding["manifest_sha256"]:
+            print(f"Skipped conflicting repair history for archive {known['id']}.")
+            return None
     mc.move_binding(db, known["id"], info, message_id)
     return "updated"
 
 
+def repair_history(db, manifests: list[tuple[int, dict]]) -> list[tuple[int, dict]]:
+    """Order distinct repairs by revision and reject broken links in the available history."""
+    # Reposting an old document must not give it priority over a repair.
+    unique = {}
+    for mid, doc in manifests:
+        unique.setdefault(doc["manifest_sha256"], (mid, doc))
+    chain = []
+    # An earlier channel message may have disappeared after this PC saved its binding.
+    local = mc.latest_binding(db, manifests[0][1]["archive_id"])
+    for mid, doc in sorted(unique.values(), key=lambda item: (item[1]["storage"]["binding_revision"], item[0])):
+        storage = doc["storage"]
+        if local and storage["binding_revision"] < local["binding_revision"]:
+            continue
+        if chain:
+            prev = chain[-1][1]
+            delta = storage["binding_revision"] - prev["storage"]["binding_revision"]
+            parent = storage["supersedes_manifest_sha256"]
+            if (delta > 1 or doc["inventory_sha256"] != prev["inventory_sha256"]
+                    or (delta == 1 and parent != prev["manifest_sha256"])
+                    or (delta == 0 and parent != prev["storage"]["supersedes_manifest_sha256"])):
+                print(f"Skipped conflicting manifest in message {mid}.")
+                continue
+            if delta == 0:
+                # Independent repairs of one parent converge on the later channel post.
+                chain.pop()
+        chain.append((mid, doc))
+    return chain
+
+
 def merge(db, manifests: list[tuple[int, dict]]) -> tuple[str | None, int | None]:
     """Bring one archive up to date. Returns ("added" or "updated" or None, its number here)."""
+    if manifests[0][1]["manifest_version"] == 2:
+        manifests = repair_history(db, manifests)
+        if not manifests:
+            return None, None
     last, newest = manifests[-1]
     old = newest["manifest_version"] == 1
     files = {f["path"]: (f, message_id) for message_id, info in (manifests if old else manifests[-1:])
@@ -119,10 +164,20 @@ def merge(db, manifests: list[tuple[int, dict]]) -> tuple[str | None, int | None
                for mine in contents.values() for path, f in mine.items()):
             return None, None      # the same version can't have other contents, so don't believe it
         for m in finished:
-            if old and m["manifest_version"] == 1:
+            matches = m["manifest_version"] == 1 if old else m["archive_id"] == newest["archive_id"]
+            if not matches:
+                continue
+            if mc.recall(db, "repair:" + m["archive_id"]):
+                print(f"Finish repairing archive {m['id']} before syncing its parts.")
+                return None, m["id"]
+            if old:
                 return add_files(db, m, files), m["id"]
-            if not old and m["archive_id"] == newest["archive_id"]:
-                return newer_binding(db, m, newest, last), m["id"]
+            # Follow each link from our local revision, even after several repairs offline.
+            result = None
+            for mid, doc in manifests:
+                if newer_binding(db, m, doc, mid):
+                    result = "updated"
+            return result, m["id"]
         if any(contents[m["id"]].keys() == files.keys() for m in finished if m["status"] != "damaged"):
             return None, None      # stored from both computers, and one entry is enough
         draft = next((m["id"] for m in here if m["status"] == "incomplete" and contents[m["id"]].keys() <= files.keys()
@@ -159,24 +214,24 @@ async def cmd_sync(_args) -> None:
                             []).append((message_id, info))
     db, results = mv.open_db(), []
     try:
+        progress = mv.CountProgress(len(archives), "Syncing archives")
         for group in archives.values():
             result, number = merge(db, group)
+            progress.add(1)
             if result:
                 results.append(result)
                 mv.log_event(db, number, "synced", {"added": "found in the channel",
                                                     "updated": "newer details found in the channel"}[result])
                 print(f"  {result:<8} {mv.model_label(mv.find_model(db, str(number)))}")
+        if archives:
+            progress.finish()
         with db:
             mc.remember(db, "last_sync", mv.now())
     finally:
         db.close()
-    if skipped:
-        print(f"{skipped} manifest{'' if skipped == 1 else 's'} in the channel couldn't be read, so "
-              f"{'it was' if skipped == 1 else 'they were'} skipped.")
     said = [f"{word} {models(results.count(word.lower()))}." for word in ("Added", "Updated") if word.lower() in results]
-    if said:
-        print(" ".join(said))
-    elif archives:
-        print("Nothing new. Every finished model in the channel is already on this PC's list.")
-    else:
-        print("Nothing new. There are no finished models in the channel yet.")
+    if not said:
+        said.append("Nothing new.")
+    if skipped:
+        said.append(f"{skipped} manifest{'s' if skipped != 1 else ''} skipped because they couldn't be read.")
+    print(" ".join(said))

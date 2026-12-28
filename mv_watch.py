@@ -161,6 +161,8 @@ async def replace_part(client, db, m, f, part, read, progress) -> None:
                              "so nothing was replaced.")
     with db:
         db.execute("UPDATE parts SET message_id=? WHERE file_id=? AND idx=?", (msg_id, f["id"], part["idx"]))
+        key = "repair:" + mc.snapshot_for_model(db, m["id"])["archive_id"]
+        mc.remember(db, key, str(int(mc.recall(db, key) or 0) + 1))
 
 
 async def repair_part(sources, client, db, m, f, part, progress) -> None:
@@ -202,7 +204,20 @@ async def cmd_repair(args) -> None:
                    for p in await bad_parts(client, m["channel"], mv.file_parts(db, f["id"]), scan)]
             scan.finish()
             if not bad:
-                print("Nothing needs repairing. Every part is there and matches its checksum.")
+                pending = mc.recall(db, "repair:" + archive_id)
+                # Older versions replaced parts without recording a pending repair.
+                if not pending and snap["manifest_version"] == 2 and m["status"] == "damaged":
+                    latest = mc.latest_binding(db, archive_id)
+                    if latest:
+                        doc = mc.build_v2_manifest_for_snapshot(
+                            db, m["id"], m["channel"], latest["binding_revision"],
+                            latest["supersedes_manifest_sha256"])
+                        pending = mc.manifest_sha256_of(doc) != latest["manifest_sha256"]
+                if pending:
+                    await mv.post_manifest(client, db, m)
+                    print(f"Finished the interrupted repair. Run: python modelvault.py verify {m['id']}")
+                else:
+                    print("Nothing needs repairing. Every part is there and matches its checksum.")
                 return
             with db:
                 mc.mark_model_damaged(db, m["id"])
@@ -221,10 +236,6 @@ async def cmd_repair(args) -> None:
                     await repair_part(sources, client, db, m, f, p, progress)
             progress.finish()
             await mv.post_manifest(client, db, m)
-            mv.log_event(db, m["id"], "repaired", f"{len(bad)} parts uploaded again")
-            with db:
-                mc.fix_part_problems(db, archive_id)
-                mc.safe_enqueue_repair_record(db, archive_id, len(bad))
             print(f"Repaired {len(bad)} parts. The damaged messages are still in the channel, and "
                   "you can delete them yourself.")
             print(f"To confirm the whole model: python modelvault.py verify {m['id']}")

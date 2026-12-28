@@ -33,9 +33,13 @@ The site's **Download ModelVault for Windows** button installs everything on a P
 
 Then open the website there and click **Connect to PC**. The first time, say yes when the browser asks to open ModelVault, when ModelVault asks to allow the website, and if the browser asks to reach apps on this device. After that, paste a link and choose **Store**.
 
-**Find models** searches every public model on Hugging Face, on the website and on the local page. The icon beside a model copies its link, and **Store** opens its versions. Searching works before you connect, and on a phone.
+**Find models** searches the public Hugging Face catalogue from the browser, even before connecting to the PC. Filter by format, task and licence, or hide gated repositories and repositories already saved on this PC. The latter two filters apply to each page of results. **Compare** puts up to three repositories side by side using their current Hub listings and metadata. **Store** opens the file choices. The estimate includes the extra download when you select verification.
 
-**Your vault** lists every stored model. The menu on the left narrows it to verified, damaged, unfinished, public or important ones, or those whose original is gone or changed. The box above the list searches by model or file name. A model's page shows its parameters, architecture and context length as Hugging Face gave them, its saved model card, its checks, the checksum of every file, and what changed if you stored it more than once. Whatever is running stays in sight at the bottom of the page.
+**Your vault** counts archives and distinct repositories separately. Archive size includes stored and verified archives, excluding damaged and unfinished ones. Select a count to filter the list, or combine a collection with a format and search terms. Search uses cached metadata and file names. Open an archive to filter files by path or checksum and expand an individual hash. Tensor types appear when the Hub supplied Safetensors counts. Older entries may lack that metadata. The menu on the left narrows it to verified, damaged, unfinished, public or important ones, or those whose original is gone or changed. The box above the list searches by model or file name. A model's page shows its parameters, architecture and context length as Hugging Face gave them, its saved model card, its checks, the checksum of every file, and what changed if you stored it more than once. Whatever is running stays in sight at the bottom of the page.
+
+**Managing the queue.** On the Transfers page, **Pause upload** holds the queue after stopping the active upload. **Carry on** resumes that same archive, including any requested verification. Completed parts are kept and an unfinished part starts again. **Pause after this one** lets the current job finish. **Run next** prioritizes a waiting transfer and its follow-up check. These new controls require an updated helper.
+
+**Connection help.** The website checks for the Windows helper for up to 90 seconds. If it answers but the browser needs approval, check the Windows permission window. If it cannot be reached, check the browser's local device permissions and whether the Windows app opened. Choose **Stop waiting** to cancel a connection attempt. A missing Telegram login has its own setup prompt. If the PC didn't confirm an action, reconnect and check Transfers before trying again.
 
 **Transfers** lists what is running, waiting and finished. You can start several things: they run one after another, because they share one Telegram login. The list survives closing the page or restarting the PC. What was waiting then stays on hold until you click **Carry on**, and a stopped or interrupted transfer continues from its finished parts with **Resume** (also shown in the bottom bar) or **Try again**.
 
@@ -139,6 +143,8 @@ The key is encrypted for your Windows account and only sent to GitHub. Make a se
 
 Its home page shows the newest model's largest file as cubes in 3D, with the bits of the file's checksum as the pattern, and tells how the downloads work while you scroll. Visitors who ask for less motion, or whose browser has no WebGL, get the flat pattern. `public-site/three.js` is three.js 0.188.0 cut down with esbuild to the parts that `scene.js` imports. To use another part of it, make that file again.
 
+The download commands use a separate folder in Downloads for each repository and commit. They skip matching files and stop if an existing destination has different contents. Move the conflicting file before retrying. Downloads started with the old commands stay in their original folder.
+
 Visitors can search, sort and filter by family, format, quantization, licence and file size. A filter only shows when it would separate the models. The address keeps the choices, so a filtered list can be shared. Parameters and similar facts show for models published with 1.4.0 or newer.
 
 Copy `public-site/config.example.json` to `public-site/config.json` and fill in the site's name and the address of your list. Git ignores that file, because it names the account with the models. Then put the folder on any static host, as its own project. On Vercel, run this inside `public-site`:
@@ -151,9 +157,13 @@ A model shows up a few minutes after publishing, because GitHub keeps the old li
 
 ## Recovery
 
+**An upload stopped.** Resume checks saved Telegram messages and uploads missing or incorrectly sized parts again. Run `verify` after storage to check the full contents.
+
+**A restore stopped.** Run the same restore again with the same catalogue and destination. It can reuse temporary files it recorded for that restore. Old untracked `.modelvault-partial` files are left alone and may take up extra space.
+
 **The original is gone.** Run `restore`. It reads Telegram first. If Telegram can't supply a part, it tries your drive copy, then your private Hugging Face copy, then the original. Every part must match its hash, whichever copy it came from. To choose one yourself, add `--from drive` (or `telegram`, `mirror`, `original`).
 
-**`verify` says a model is damaged.** Run `repair`. It needs one other working copy of the damaged part.
+**`verify` says a model is damaged.** Run `repair`. It needs one other working copy of the damaged part. If repair stops while saving the manifest, run it again on the same PC, then verify. Sync follows the repair revisions in order. Keep the MANIFEST messages in the channel so other computers can follow that history.
 
 **This computer is lost.** Install ModelVault on the new one and run `setup` with the same Telegram account. Press Enter when it offers your old channel. If it doesn't find it, answer `n` to a new channel and post the code it shows in the old one. Then run `sync`, which rebuilds the list from the channel. With a bot login, `sync` can't search, so search the channel for `MANIFEST` yourself, download the manifest files and run `import` on each one. After that, `restore` works as before.
 

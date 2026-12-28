@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -190,9 +191,24 @@ def cmd_open(args) -> int:
                          "Choose No if you didn't just click Connect to PC."):
             return 1
         save_settings({**now, "allowed": [*now["allowed"], code][-10:]})
-    if not helper_running():
-        mv_web.start_hidden("open")
-    return 0
+    if helper_running():
+        return 0
+    try:
+        process = mv_web.start_hidden("open")
+        # pythonw has no console. Surface early failures here instead of leaving
+        # the browser waiting for a helper that has already exited.
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return 0
+        if helper_running():  # another click started it first
+            return 0
+        tell_owner(f"ModelVault stopped during startup. Check whether another app is using port {PORT}. "
+                   "Close that app if appropriate, then click Connect to PC again.")
+    except OSError:
+        tell_owner("Windows couldn't start ModelVault. Check the installation and folder permissions, "
+                   "then click Connect to PC again.")
+    return 1
 
 
 # ---------------------------------------------------------------- answering the site
@@ -215,7 +231,10 @@ def public_model(model: dict) -> dict:
 
 def get_vault(query) -> dict:
     vault = mv_web.get_vault(query)
-    return {**vault, "models": [public_model(m) for m in vault["models"]]}
+    # A saved config alone cannot sign in after the Telegram session was removed.
+    state, _ = mv_health.telegram_state()
+    return {**vault, "connected": state == "ready", "telegram_state": state,
+            "models": [public_model(m) for m in vault["models"]]}
 
 
 def get_model(query) -> dict:
@@ -352,10 +371,15 @@ class SiteHandler(mv_web.Handler):
 
     def act(self, body: dict) -> dict:
         if self.path == "/api/disconnect":
-            if self.server.jobs.busy():
+            queue = self.server.jobs.view()
+            if any(j["state"] == "running" or (j["state"] == "queued" and not queue["hold"])
+                   for j in queue["jobs"]):
                 raise mv_web.Refused(409, "A transfer is running. Wait for it to finish, or stop it first.")
             self.server.close_soon()
             return {}
+        if self.path == "/api/queue/next" and type(body.get("id")) is int:
+            if self.server.jobs.row(body["id"])["action"] not in ACTIONS:
+                raise mv_web.Refused(403, "Change the order of this transfer on the PC.")
         if self.path in ("/api/jobs", "/api/job/stop") or self.path.startswith("/api/queue/"):
             return super().act(body)
         if self.path == "/api/open-page":

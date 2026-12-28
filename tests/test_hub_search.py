@@ -153,7 +153,7 @@ def note(job, own="Making owner/tiny public"):
     """What stands under a model's Public download heading while this command runs."""
     page = (WEB / "app.js").read_text("utf-8")
     parts = "\n".join(re.search(rf"^function {name}\(.*?^}}", page, re.S | re.M)[0]
-                      for name in ("human", "timeLeft", "numbers", "tellBusy"))
+                      for name in ("human", "timeLeft", "percentOf", "numbers", "tellBusy"))
     return js(parts + """
       const job = given.job, note = { dataset: { own: given.own } };
       tellBusy(note);
@@ -186,7 +186,8 @@ ODD = {"gguf": {"total": "many", "architecture": "<b>", "context_length": -1}, "
        "tags": ["base_model:../../x", 7]}
 
 
-@pytest.mark.parametrize("info", [TOLD, ODD, {}, {"tags": None, "gguf": None, "config": {"model_type": "qwen3_5"},
+@pytest.mark.parametrize("info", [TOLD, ODD, {}, {"config": {"max_position_embeddings": 16384},
+                                                  "safetensors": {"parameters": {"BF16": 60, "F32": 5, "X": 7}}}, {"tags": None, "gguf": None, "config": {"model_type": "qwen3_5"},
                                                   "safetensors": {"total": 2_000_000_000}}])
 def test_the_website_reads_the_same_facts_as_modelvault(info):
     about = SimpleNamespace(**info)
@@ -223,3 +224,35 @@ def test_every_part_the_script_looks_up_is_in_the_page():
     assert "byId(" not in (WEB / "pages.js").read_text("utf-8")
     wanted = set(re.findall(r'byId\("([\w-]+)"\)', script))
     assert {"shelves", "job", "connection"} <= wanted <= set(re.findall(r'id="([\w-]+)"', page))
+
+
+def test_item_progress_and_missing_estimates_never_display_byte_speed_or_nan():
+    for progress in ({"unit": "items", "label": "Scan", "done": 2, "total": 8},
+                     {"done": 0, "total": 0}):
+        _, text = note({"state": "running", "title": "Scan", "progress": progress})
+        assert "NaN" not in text and "left" not in text
+        if "unit" in progress:
+            assert "2 of 8 items" in text and "25.0%" in text
+
+
+def test_discovery_filters_and_old_gguf_link():
+    import urllib.parse
+    options = {**PLAIN, "task": "text-generation", "format": "safetensors", "license": "apache-2.0"}
+    [url] = js("return hubAddresses(given.options)", options=options)
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["filter"] == [
+        "safetensors", "text-generation", "license:apache-2.0"]
+    [url] = js("return hubAddresses(given.options)", options={**options, "gguf": True})
+    assert "filter=gguf" in url and "filter=safetensors" not in url
+
+
+def test_dashboard_excludes_incomplete_and_damaged_sizes():
+    rows = [dict(status=s, size=n, original={"kind": k}) for s, n, k in (
+        ("stored", 12, "live"), ("verified", 6, "gone"), ("incomplete", 1000, "changed"), ("damaged", 2000, "live"))]
+    assert js("return vaultStats(given.rows)", rows=rows) == {
+        "total": 4, "bytes": 18, "verified": 1, "stored": 1, "incomplete": 1, "damaged": 1, "changed": 2}
+
+
+def test_vault_search_combines_format_and_terms():
+    m = {"repo": "owner/Alpha", "formats": ["GGUF"], "quantizations": ["Q4_K_M"], "license": "MIT"}
+    assert js('return matchesArchive(given.m, ["alpha", "q4", "mit"], "GGUF")', m=m)
+    assert not js('return matchesArchive(given.m, ["alpha"], "ONNX")', m=m)

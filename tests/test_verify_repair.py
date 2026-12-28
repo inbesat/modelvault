@@ -1249,3 +1249,51 @@ def test_all_outbox_payloads_are_allowlisted_and_private(archived, capsys):
         assert len(rows) == 5
     finally:
         db.close()
+
+
+def test_legacy_repair_can_finish_after_interrupted_manifest(legacy, monkeypatch):
+    legacy.tg.corrupt(702)
+
+    async def interrupted(*args):
+        raise mv.VaultError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mv, "post_manifest", interrupted)
+        assert legacy.run("repair", 1, "--yes") == 1
+    assert legacy.run("repair", 1, "--yes") == 0
+    assert legacy.run("verify", 1) == 0
+    db = mv.open_db()
+    try:
+        model, snap = model_state(db)
+        assert model["manifest_message"] is not None and snap["manifest_version"] == 1
+        assert len(outbox(db, "repair")) == 1
+    finally:
+        db.close()
+
+
+def test_manifest_sent_before_local_repair_commit_can_be_retried(archived, monkeypatch):
+    db = mv.open_db()
+    try:
+        archived.tg.corrupt(weight_parts(db)[0]["message_id"])
+    finally:
+        db.close()
+
+    def interrupted(*args, **kwargs):
+        raise mv.VaultError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mc, "mark_snapshot_stored", interrupted)
+        assert archived.run("repair", 1, "--yes") == 1
+    assert archived.run("sync") == 0
+    assert archived.run("repair", 1, "--yes") == 0
+    assert archived.run("verify", 1) == 0
+    assert archived.run("sync") == 0
+    db = mv.open_db()
+    try:
+        model, snap = model_state(db)
+        assert model["status"] == "verified"
+        assert len(bindings(db, snap["archive_id"])) == 2
+        assert len(outbox(db, "repair")) == 1
+        assert mc.recall(db, "repair:" + snap["archive_id"]) is None
+    finally:
+        db.close()

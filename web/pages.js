@@ -36,7 +36,7 @@ function transferTime(j) {
   return j.finished_at ? when(j.finished_at) : "";
 }
 
-function transferRow(j, act) {
+function transferRow(j, act, position) {
   const bar = h("div");
   const numbersLine = h("p", { class: "numbers" });
   const track = h("div", { class: "bar", role: "progressbar", "aria-label": j.title, "aria-valuemin": "0", "aria-valuemax": "100" }, bar);
@@ -52,25 +52,33 @@ function transferRow(j, act) {
 
   function progress(now) {
     const p = now.progress;
-    const shown = now.state === "running" && p;
+    const shown = now.state !== "done" && p?.total > 0;
     track.hidden = numbersLine.hidden = !shown;
     if (!shown) return;
-    const percent = Math.min(100, (100 * p.done) / p.total);
+    const percent = percentOf(p);
     bar.style.width = `${percent}%`;
     track.setAttribute("aria-valuenow", percent.toFixed(0));
-    numbersLine.textContent = numbers(p);
+    numbersLine.textContent = now.state === "running" ? numbers(p) : lastProgressText(p);
   }
   progress(j);
   const label = (text) => ({ "aria-label": `${text}: ${j.title}` });
+  const upload = ["archive", "continue"].includes(j.action);
+  const retry = retryButtonLabel(j.action, j.state);
+  const canMove = can("queue-controls") && position > 1 && !j.after_job &&
+    !(SITE && [...PC_ONLY, "restore", "publish", "unpublish"].includes(j.action));
   const node = h("li", { class: "transfer" },
     h("h3", {}, j.model_id ? h("a", { href: modelLink(j.model_id) }, j.title) : j.title),
     h("p", { class: "facts" }, word(j.stopping ? ["Stopping...", "warn"] : TRANSFER[j.state]), h("span", { class: "muted" }, transferTime(j)),
       j.origin === "page" && SITE && h("span", { class: "muted" }, "Started on this PC")),
+    position && h("p", { class: "muted" }, j.after_job ? "Waiting for the previous transfer to finish" : `Queue position ${position}`),
     numbersLine, track, j.message && h("p", { class: j.state === "failed" ? "bad" : "" }, j.message),
     h("div", { class: "actions" },
+      canMove && h("button", { type: "button", ...label("Run next"), onclick: () => act("next", j.id) }, "Run next"),
+      j.state === "running" && !j.stopping && upload && j.model_id && can("queue-controls") &&
+        h("button", { type: "button", ...label("Pause upload"), onclick: () => act("pause-upload", j.id) }, "Pause upload"),
       j.state === "queued" && h("button", { type: "button", ...label("Cancel"), onclick: () => act("cancel", j.id) }, "Cancel"),
       j.state === "running" && !j.stopping && h("button", { type: "button", ...label("Stop"), onclick: () => act("cancel", j.id) }, "Stop"),
-      mayRetry(j) && h("button", { type: "button", ...label("Try again"), onclick: () => act("retry", j.id) }, "Try again")),
+      mayRetry(j) && h("button", { type: "button", ...label(retry), onclick: () => act("retry", j.id) }, retry)),
     j.state !== "queued" && details);
   return { node, progress };
 }
@@ -78,6 +86,12 @@ function transferRow(j, act) {
 async function transfersPage() {
   const problem = h("div", { role: "alert" });
   const hold = h("div");
+  const summary = h("p", { class: "muted", role: "status" });
+  const stale = h("p", { class: "warn", role: "status", hidden: true });
+  const notice = h("p", { role: "status", hidden: true });
+  let previousActive = null;
+  const pageId = latest;
+  let pending = false, refresh = 0;
   const now = h("ul", { class: "transfers" });
   const over = h("ul", { class: "transfers" });
   const nothing = h("p", {}, "Nothing is running or waiting. Store a model from ", h("a", { href: "#/find" }, "Find models"), " and it shows up here.");
@@ -86,23 +100,29 @@ async function transfersPage() {
   const rows = new Map();      // rows that didn't change stay, so an opened one doesn't close every second
 
   async function act(what, id) {
+    if (pending) return;
+    pending = true;
     problem.replaceChildren(...(what === "retry" && SITE ? [h("p", {}, "If this needs your yes, ModelVault is asking on this PC.")] : []));
     try {
       await api(`/api/queue/${what}`, id === undefined ? {} : { id });
       problem.replaceChildren();
     } catch (e) {
+      if (e instanceof NotConnected) return lost(e);
       problem.replaceChildren(h("p", { class: "bad" }, e.message));
+    } finally {
+      pending = false;
     }
-    await fill().catch(() => null);
     followJob();
   }
 
   function place(list, jobs) {
+    let waiting = 0;
     const nodes = jobs.map((j) => {
-      const looks = JSON.stringify([j.state, j.message, j.stopping, j.model_id]);
+      const position = j.state === "queued" ? ++waiting : null;
+      const looks = JSON.stringify([j.state, j.message, j.stopping, j.model_id, position]);
       let row = rows.get(j.id);
       if (!row || row.looks !== looks) {
-        row = { ...transferRow(j, act), looks };
+        row = { ...transferRow(j, act, position), looks };
         rows.set(j.id, row);
       }
       row.progress(j);
@@ -113,9 +133,29 @@ async function transfersPage() {
   }
 
   async function fill() {
-    const q = await api("/api/queue");
+    const request = ++refresh;
+    const q = await api("/api/queue", undefined, 10000);
+    if (request !== refresh || pageId !== latest) return;
+    stale.hidden = true;
+    const ids = new Set(q.jobs.map(j => j.id));
+    for (const id of rows.keys()) if (!ids.has(id)) rows.delete(id);
     const open = q.jobs.filter((j) => ["queued", "running"].includes(j.state));
-    const waiting = open.some((j) => j.state === "queued");
+    const waiting = open.filter((j) => j.state === "queued").length;
+    const active = open.find(j => j.state === "running");
+    if (previousActive && previousActive !== active?.id) {
+      const finished = q.jobs.find(j => j.id === previousActive);
+      notice.hidden = !finished || !["failed", "done", "interrupted"].includes(finished.state);
+      if (!notice.hidden) {
+        notice.className = finished.state === "done" ? "note" : "note problem";
+        notice.textContent = `${finished.title} · ${finished.message || TRANSFER[finished.state][0]}`;
+      }
+    }
+    previousActive = active?.id;
+    const failed = q.jobs.filter(j => j.state === "failed").length;
+    const text = [active ? "1 running" : "None running", `${waiting} waiting`, failed && `${failed} failed in recent history`].filter(Boolean).join(" · ");
+    if (summary.textContent !== text) summary.textContent = text;
+    const percent = active?.progress ? `${Math.floor(percentOf(active.progress))}% · ` : "";
+    document.title = `${percent}Transfers - ModelVault`;
     place(now, open);
     place(over, q.jobs.filter((j) => !open.includes(j)));
     nothing.hidden = open.length > 0;
@@ -127,10 +167,19 @@ async function transfersPage() {
       h("div", { class: "actions" }, h("button", { type: "button", class: "main", onclick: () => act("resume") }, "Carry on")))] : []));
   }
   await fill();
-  onTick = () => fill().catch(() => null);
+  if (latest !== pageId) return [];
+  onTick = () => fill().catch((e) => {
+    stale.textContent = `Showing the last update. ${e.message} Retrying…`;
+    stale.hidden = false;
+  });
+  clearTimeout(timer);
+  timer = setTimeout(followJob, 1000);
   return [h("div", { class: "head" }, h("div", {}, h("h1", {}, "Transfers"),
-    h("p", { class: "muted" }, "One runs at a time, because they share your Telegram login. The others wait here.")), pauseButton),
-  problem, hold, now, nothing, past];
+    summary), pauseButton),
+  h("p", { class: "muted" }, can("queue-controls")
+    ? "One transfer runs at a time. Pausing an upload holds the queue and keeps completed parts. The current part restarts when you resume."
+    : "One transfer runs at a time. The others wait here."),
+  problem, stale, hold, notice, now, nothing, past];
 }
 
 // ---------------------------------------------------------------- health

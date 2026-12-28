@@ -317,3 +317,40 @@ def test_web_and_local_web_ui_include_resume_upload_controls():
     assert "Resume Upload" in (root / "web/app.js").read_text("utf-8")
     assert "Resume Upload" in (root / "local-web/src/views/vault.js").read_text("utf-8")
     assert "Resume Upload" in (root / "local-web/src/views/localModel.js").read_text("utf-8")
+
+
+def test_pause_and_resume_same_upload_with_verification(vault, monkeypatch):
+    monkeypatch.setenv("FAKE_PAUSE", "0.12")
+    with running_page(vault, monkeypatch) as page:
+        status, started = page.post("/api/jobs", {**ARCHIVE, "then_verify": True})
+        assert status == 200
+        number = started["id"]
+        end = time.monotonic() + 25
+        while time.monotonic() < end:
+            current = page.get("/api/queue")[1]["jobs"][0]
+            if current["model_id"] and db_weight_parts():
+                break
+            time.sleep(0.05)
+        assert db_weight_parts()
+        assert "Part" in current["progress"]["stage"]
+        assert page.post("/api/queue/pause-upload", {"id": number})[0] == 200
+        while time.monotonic() < end:
+            q = page.get("/api/queue")[1]
+            if q["jobs"][0]["state"] == "queued":
+                break
+            time.sleep(0.05)
+        assert q["hold"] and [j["state"] for j in q["jobs"]] == ["queued", "queued"]
+        assert page.post("/api/jobs", {"action": "continue", "id": 1})[0] == 409
+        saved = [p["message_id"] for p in db_weight_parts()]
+    with running_page(vault, monkeypatch) as page:
+        assert page.get("/api/queue")[1]["hold"]
+        assert page.post("/api/queue/resume", {})[0] == 200
+        end = time.monotonic() + 40
+        while time.monotonic() < end:
+            q = page.get("/api/queue")[1]
+            if not any(j["state"] in ("running", "queued") for j in q["jobs"]):
+                break
+            time.sleep(0.1)
+        assert [j["state"] for j in q["jobs"]] == ["done", "done"], q
+        assert [p["message_id"] for p in db_weight_parts()][:len(saved)] == saved
+        assert db_models()[0]["status"] == "verified"

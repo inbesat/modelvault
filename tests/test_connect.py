@@ -79,7 +79,13 @@ def pc(vault, monkeypatch):
     monkeypatch.setattr(mv_connect, "ask_owner", lambda text: vault.shown.append(text) or vault.answer)
     monkeypatch.setattr(mv_connect, "tell_owner", vault.shown.append)
     monkeypatch.setattr(mv_connect, "helper_running", lambda: False)
-    monkeypatch.setattr(mv_web, "start_hidden", lambda *_argv: vault.started.append(1))
+    def started(*args):
+        vault.started.append(1)
+
+        def wait(timeout):
+            raise mv_connect.subprocess.TimeoutExpired("open", timeout)
+        return SimpleNamespace(wait=wait)
+    monkeypatch.setattr(mv_web, "start_hidden", started)
     assert vault.run("connect", SITE) == 0
     return vault
 
@@ -454,7 +460,7 @@ def test_what_the_site_can_look_up(helper):
     helper.post("/api/jobs", ARCHIVE)
     helper.wait()
     status = helper.get("/api/status")[1]
-    assert status["version"] == "1.4.0" and "queue" in status["features"] and status["catalogue"]["ok"]
+    assert status["version"] == mv.mc.TOOL_VERSION.split()[-1] and "queue" in status["features"] and status["catalogue"]["ok"]
     [health] = helper.get("/api/health")[1]["models"]
     assert health["level"] == "warn" and health["reasons"][0]["code"] == "never_verified"
     [version] = helper.get("/api/versions?id=1")[1]["versions"]
@@ -529,9 +535,12 @@ def test_the_site_can_open_setup_only_until_telegram_is_connected(helper):
     """The page's Connect Telegram button. Setup itself stays on this computer."""
     before, login = list(helper.vault.started), mv.SESSION.with_name(mv.SESSION.name + ".session")
     login.touch()
+    assert helper.get("/api/vault")[1]["connected"] is True
     assert helper.post("/api/setup", {})[0] == 409
     assert helper.vault.started == before
     login.unlink()               # the settings alone can't sign in
+    info = helper.get("/api/vault")[1]
+    assert not info["connected"] and info["telegram_state"] == "no_login"
     assert helper.post("/api/setup", {})[0] == 200
     before.append(None)
     mv.CONFIG.unlink()
@@ -737,3 +746,37 @@ def test_what_is_public_never_includes_the_key(publisher):
     status, now = publisher.get("/api/publishing")
     assert status == 200 and now["ready"] and now["repo"] == REPO and now["public"] == []
     assert KEY not in json.dumps(now)
+
+
+def test_helper_start_failure_is_visible_on_the_pc(pc, monkeypatch):
+    def failed(*args):
+        raise OSError("private path")
+
+    monkeypatch.setattr(mv_web, "start_hidden", failed)
+    assert pc.run("open", URL) == 1
+    assert "couldn't start" in pc.shown[-1] and "private path" not in pc.shown[-1]
+    monkeypatch.setattr(mv_web, "start_hidden", lambda *_: SimpleNamespace(wait=lambda timeout: 1))
+    assert pc.run("open", URL) == 1
+    assert str(mv_connect.PORT) in pc.shown[-1] and CODE not in pc.shown[-1]
+
+
+def test_two_helper_launches_can_share_the_winning_process(pc, monkeypatch):
+    checks = iter([False, True])
+    monkeypatch.setattr(mv_connect, "helper_running", lambda: next(checks))
+    monkeypatch.setattr(mv_web, "start_hidden", lambda *_: SimpleNamespace(wait=lambda timeout: 1))
+    assert pc.run("open", URL) == 0
+    assert len(pc.shown) == 1
+
+
+def test_site_queue_controls_respect_permissions_and_hold(helper):
+    queue = helper.server.jobs
+    queue.hold("Manual pause.")
+    local = queue.add(action="repair", title="Repair", argv=["repair", "1"])
+    remote = helper.post("/api/jobs", ARCHIVE)[1]["id"]
+    assert helper.post("/api/queue/next", {"id": local})[0] == 403
+    assert helper.post("/api/queue/next", {"id": True})[0] == 400
+    assert helper.post("/api/queue/next", {"id": remote})[0] == 200
+    assert helper.post("/api/queue/pause-upload", {"id": remote})[0] == 409
+    q = helper.get("/api/queue")[1]
+    assert q["hold"] and [j["id"] for j in q["jobs"]] == [remote, local]
+    assert all(j["state"] == "queued" for j in q["jobs"])

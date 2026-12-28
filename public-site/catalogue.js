@@ -115,7 +115,7 @@ function choose(models, { words = "", order = "newest", upto, ...wanted }) {
 
 // ---------------------------------------------------------------- the commands
 
-const folderName = (model) => model.repo.replace("/", "_");
+const folderName = (model) => model.repo.replace("/", "_") + "_" + model.commit;
 const partList = (f) => f.parts.map((p) => `'${p.name}:${p.sha256}'`);
 
 // Both commands do the same: fetch each part, carry on with half-finished ones, check every hash, join and check again.
@@ -127,6 +127,7 @@ function windowsCommand(model, files) {
   function Get-Model($name, $sha, $parts) {
     $target = Join-Path $to $name
     if (Test-Hash $target $sha) { Write-Host "$name is already complete"; return }
+    if (Test-Path -LiteralPath $target) { throw "Existing file differs: $target. Move it before retrying." }
     New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
     $pieces = @()
     foreach ($part in $parts) {
@@ -140,11 +141,11 @@ function windowsCommand(model, files) {
       if (-not (Test-Hash $piece $hash)) { throw "$file is incomplete. Run this again to continue. If that doesn't help, delete $piece first." }
       $pieces += $piece
     }
-    $joined = "$target.joining"
-    $out = [IO.File]::Create($joined)
+    $joined = Join-Path $to "$([guid]::NewGuid()).joining"
+    $out = [IO.File]::Open($joined, [IO.FileMode]::CreateNew)
     try { foreach ($piece in $pieces) { $in = [IO.File]::OpenRead($piece); try { $in.CopyTo($out) } finally { $in.Close() } } } finally { $out.Close() }
     if (-not (Test-Hash $joined $sha)) { throw "$name didn't pass its check." }
-    Move-Item -Force -LiteralPath $joined -Destination $target
+    [IO.File]::Move($joined, $target)
     $pieces | ForEach-Object { Remove-Item -LiteralPath $_ }
     Write-Host "$name is complete and matches its checksum"
   }
@@ -162,7 +163,7 @@ get() {
   name=$1; target="$to/$1"; sha=$2; shift 2
   if check "$target" "$sha"; then echo "$name is already complete"; return; fi
   mkdir -p "$(dirname "$target")" || exit 1
-  : > "$target.joining" || exit 1
+  if [ -e "$target" ] || [ -L "$target" ]; then echo "Existing file differs: $target. Move it before retrying."; exit 1; fi
   for part in "$@"; do
     file=\${part%%:*}; hash=\${part#*:}; piece="$to/$file.download"
     for from in ${model.sources.map((s) => `'${s}'`).join(" ")}; do
@@ -172,9 +173,10 @@ get() {
     done
     check "$piece" "$hash" || { echo "$file is incomplete. Run this again to continue. If that doesn't help, delete $piece first."; exit 1; }
   done
-  for part in "$@"; do cat "$to/\${part%%:*}.download" >> "$target.joining" || exit 1; done
-  check "$target.joining" "$sha" || { echo "$name didn't pass its check."; exit 1; }
-  mv -f "$target.joining" "$target" || exit 1
+  joined=$(mktemp "$to/.joining.XXXXXXXX") || exit 1
+  for part in "$@"; do cat "$to/\${part%%:*}.download" >> "$joined" || exit 1; done
+  check "$joined" "$sha" || { echo "$name didn't pass its check."; exit 1; }
+  mv -n "$joined" "$target" && [ ! -e "$joined" ] || exit 1
   for part in "$@"; do rm -f "$to/\${part%%:*}.download"; done
   echo "$name is complete and matches its checksum"
 }

@@ -177,6 +177,9 @@ def run_command(kind, entry, home):
     command = js(f"{kind}Command(given, given.files)", entry)
     if kind == "windows":
         env = {**os.environ, "HOMEDRIVE": home.drive, "HOMEPATH": str(home)[len(home.drive):], "USERPROFILE": str(home)}
+        # A parent PowerShell 7 module path can hide Windows PowerShell's Get-FileHash.
+        env.pop("PSModulePath", None)
+        env.pop("PSMODULEPATH", None)
         argv = [shutil.which("powershell"), "-NoProfile", "-NonInteractive", "-Command", "-"]
     else:
         env, argv = {**os.environ, "HOME": home.as_posix()}, [git_bash(), "-s"]
@@ -191,7 +194,7 @@ SHELLS = [pytest.param("windows", marks=pytest.mark.skipif(not shutil.which("pow
 @pytest.mark.parametrize("kind", SHELLS)
 def test_the_command_rebuilds_every_file(downloads, published, tmp_path, kind):
     entry, files, asked = downloads
-    folder = tmp_path / "Downloads" / "owner_tiny"
+    folder = tmp_path / "Downloads" / ("owner_tiny_" + entry["commit"])
     folder.mkdir(parents=True)
     first = "tiny-Q4_K_M.gguf.part001"
     (folder / f"{first}.download").write_bytes(files[first][:700_000])          # an earlier run was interrupted
@@ -209,7 +212,7 @@ def test_the_command_never_keeps_a_damaged_file(downloads, tmp_path, kind):
     files[name] = b"x" + files[name][1:]
     said = run_command(kind, entry, tmp_path)
     assert "incomplete" in said
-    assert not (tmp_path / "Downloads" / "owner_tiny" / "tiny-Q4_K_M.gguf").exists()
+    assert not (tmp_path / "Downloads" / ("owner_tiny_" + entry["commit"]) / "tiny-Q4_K_M.gguf").exists()
 
 
 # ---------------------------------------------------------------- the site's files
@@ -327,3 +330,18 @@ def test_an_empty_site_says_so_on_every_page():
     _, home, everything, model = pages([])
     assert "No models have been published yet" in home[1] and "No models have been published yet" in everything[1]
     assert "isn't here" in model[1]
+
+
+@pytest.mark.parametrize("kind", SHELLS)
+def test_download_keeps_other_revisions_and_refuses_overwrite(downloads, tmp_path, kind):
+    entry, _, asked = downloads
+    name = entry["files"][0]["path"]
+    current = tmp_path / "Downloads" / ("owner_tiny_" + entry["commit"]) / name
+    current.parent.mkdir(parents=True)
+    current.write_bytes(b"my local edits")
+    assert "Existing file differs" in run_command(kind, entry, tmp_path)
+    assert current.read_bytes() == b"my local edits" and not asked
+    other = {**entry, "commit": "a" * 40, "files": entry["files"][:1]}
+    run_command(kind, other, tmp_path)
+    assert (tmp_path / "Downloads" / ("owner_tiny_" + other["commit"]) / name).is_file()
+    assert current.read_bytes() == b"my local edits"

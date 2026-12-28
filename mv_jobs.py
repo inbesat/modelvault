@@ -133,6 +133,11 @@ class Queue:
         db = self.open()
         try:
             with db:
+                db.execute("BEGIN IMMEDIATE")
+                if action == "continue" and model_id is not None and db.execute(
+                        "SELECT 1 FROM jobs WHERE model_id=? AND action IN ('archive','continue') "
+                        "AND state IN ('running','queued')", (model_id,)).fetchone():
+                    raise Refused(409, TWIN)
                 number = db.execute(
                     "INSERT INTO jobs(action, title, model_id, repo, argv, same_as, origin, after_job, retry_of, created_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?)", (action, title, model_id, repo, json.dumps(argv),
@@ -192,8 +197,8 @@ class Queue:
             db.close()
 
     def stop_current(self) -> None:
-        with self.guard:
-            number = self.run.id if self.run else self.last      # `last` may not have started yet
+        current = self.current()
+        number = current["id"] if current else None
         if number is not None:
             self.cancel(number)
 
@@ -201,8 +206,51 @@ class Queue:
         self.set_hold(reason)
 
     def go_on(self) -> None:
-        self.set_hold("")
+        db = self.open()
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if mc.recall(db, "pausing"):
+                    raise Refused(409, "Wait for the upload to pause first.")
+                mc.remember(db, "queue_hold", "")
+        finally:
+            db.close()
         self.wake()
+
+    def pause_upload(self, number: int) -> None:
+        """Stop at a saved checkpoint without dropping the job or its follow-up check."""
+        db = self.open()
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                changed = db.execute(
+                    "UPDATE jobs SET cancel_requested=1 WHERE id=? AND state='running' AND cancel_requested=0 "
+                    "AND action IN ('archive','continue') AND model_id IS NOT NULL", (number,)).rowcount
+                if not changed:
+                    raise Refused(409, "Only a running upload with a saved archive can be paused.")
+                mc.remember(db, "pausing", str(number))
+                mc.remember(db, "queue_hold", "You paused the upload. Completed parts are saved.")
+        finally:
+            db.close()
+
+    def promote(self, number: int) -> None:
+        db = self.open()
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute("SELECT 1 FROM jobs WHERE id=? AND state='queued' AND after_job IS NULL",
+                                  (number,)).fetchone():
+                    raise Refused(409, "Choose a waiting transfer without a dependency.")
+                mc.remember(db, "queue_next", str(number))
+        finally:
+            db.close()
+
+    @staticmethod
+    def waiting(db):
+        priority = mc.recall(db, "queue_next")
+        return db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY "
+                          "CASE WHEN id=? THEN 0 WHEN after_job=? THEN 1 ELSE 2 END, id",
+                          (priority, priority)).fetchall()
 
     # ------------------------------------------------------------ looking
 
@@ -227,7 +275,8 @@ class Queue:
     def view(self) -> dict:
         db = self.open()
         try:
-            rows = db.execute("SELECT * FROM jobs WHERE state IN ('queued', 'running') ORDER BY id").fetchall()
+            db.execute("BEGIN")
+            rows = db.execute("SELECT * FROM jobs WHERE state='running'").fetchall() + self.waiting(db)
             over = db.execute("SELECT * FROM jobs WHERE state NOT IN ('queued', 'running') ORDER BY id DESC LIMIT 100").fetchall()
             hold = mc.recall(db, "queue_hold")
         finally:
@@ -238,9 +287,15 @@ class Queue:
         """The running transfer, or the last one this window ran, in the shape version 1.3.0 of the website expects."""
         with self.guard:
             number = self.run.id if self.run else self.last
-        if number is None:
-            return None
-        row, hold = self.shown(self.row(number), log=True), self.view()["hold"]
+        db = self.open()
+        try:
+            running = db.execute("SELECT * FROM jobs WHERE state='running' LIMIT 1").fetchone()
+            row = running or db.execute("SELECT * FROM jobs WHERE id=?", (number,)).fetchone()
+            if not row:
+                return None
+            row, hold = self.shown(row, log=True), mc.recall(db, "queue_hold")
+        finally:
+            db.close()
         resumable = row["state"] in ("cancelled", "interrupted", "failed") and not (row["after_job"] and not row["started_at"])
         if hold and row["state"] == "queued":
             row |= {"state": "stopped", "message": hold}
@@ -286,6 +341,7 @@ class Queue:
             with db:
                 db.execute("UPDATE jobs SET state='interrupted', finished_at=?, message=? WHERE state='running'",
                                  (mv.now(), CLOSED))
+                mc.forget(db, "pausing")
                 waiting = db.execute("SELECT COUNT(*) FROM jobs WHERE state='queued'").fetchone()[0]
                 if hold and waiting and not mc.recall(db, "queue_hold"):
                     mc.remember(db, "queue_hold", "ModelVault was closed while transfers were waiting.")
@@ -296,9 +352,10 @@ class Queue:
         """The oldest transfer that may start, marking those that can't any more. Needs the lock."""
         db = self.open()
         try:
+            db.execute("BEGIN IMMEDIATE")
             if mc.recall(db, "queue_hold"):
                 return None
-            for row in db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id").fetchall():
+            for row in self.waiting(db):
                 before = db.execute("SELECT * FROM jobs WHERE id=?", (row["after_job"],)).fetchone() if row["after_job"] else None
                 if before and before["state"] in ("queued", "running"):
                     continue
@@ -312,7 +369,7 @@ class Queue:
                                    (mv.now(), "Skipped, because the transfer before it didn't finish.", row["id"]))
                     continue
                 with db:
-                    taken = db.execute("UPDATE jobs SET state='running', started_at=?, argv=?, model_id=? "
+                    taken = db.execute("UPDATE jobs SET state='running', started_at=?, argv=?, model_id=?, message='' "
                                        "WHERE id=? AND state='queued'", (mv.now(), json.dumps(argv), stored, row["id"])).rowcount
                 if taken:
                     return db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
@@ -385,6 +442,17 @@ class Queue:
             if stored is None and state == "done" and (hit := STORED.search("\n".join(run.log))):
                 stored = int(hit[1])
             with db:
+                db.execute("BEGIN IMMEDIATE")
+                if mc.recall(db, "pausing") == str(row["id"]):
+                    mc.forget(db, "pausing")
+                    if state == "cancelled" and stored is not None:
+                        argv = ["archive", row["repo"], "--resume-id", str(stored), "--yes"]
+                        db.execute("UPDATE jobs SET state='queued', cancel_requested=0, argv=?, started_at=NULL, "
+                                   "progress=?, model_id=?, message='Paused. Completed parts are saved.' WHERE id=?",
+                                   (json.dumps(argv), json.dumps(run.progress), stored, row["id"]))
+                        mc.remember(db, "queue_next", str(row["id"]))
+                        return
+                    mc.remember(db, "queue_hold", "The upload ended while pausing. Check its result before continuing.")
                 db.execute("UPDATE jobs SET state=?, finished_at=?, message=?, log=?, progress=?, model_id=? WHERE id=?",
                            (state, mv.now(), message, "\n".join(run.log), json.dumps(run.progress) if run.progress else None,
                             stored, row["id"]))
