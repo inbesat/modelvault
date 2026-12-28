@@ -22,6 +22,7 @@ from telethon import errors
 
 import modelvault as mv
 import mv_catalogue as mc
+import mv_details
 import mv_watch
 
 API, UPLOADS = "https://api.github.com", "https://uploads.github.com"
@@ -111,6 +112,13 @@ def describe(db, m) -> dict:
     slug = re.sub(r"[^A-Za-z0-9]+", "-", m["repo"]).strip("-")[:60]
     return {"id": f"{slug}-{hashlib.sha256(contents.encode()).hexdigest()[:12]}", "repo": m["repo"],
             "commit": m["commit_id"], "license": m["license"], "size": sum(f["size"] for f in found), "files": found}
+
+
+def about_model(db, m) -> dict:
+    """What is known about the model itself, for the public page. Only facts that were saved, and nothing from this PC."""
+    found = mv_details.known(db, m)
+    facts = {"family": found["family"], **{name: found["facts"].get(name) for name in ("architecture", "parameters", "context", "task", "base")}}
+    return {name: value for name, value in facts.items() if value}
 
 
 def refusal(db, m) -> str | None:
@@ -433,6 +441,8 @@ async def publish(db, args) -> None:
             raise mv.VaultError("GitHub no longer has every file. Run the same command to continue.")
         if release["draft"]:
             await github.ask("PATCH", f"/releases/{release['id']}", json={"draft": False})
+        if about := about_model(db, m):
+            entry["about"] = about
         entry |= {"published": mv.now(), "sources": [f"https://github.com/{github.repo}/releases/download/{entry['id']}/"]}
         await github.change_list(lambda entries: [entry, *(e for e in entries if e["id"] != entry["id"])], f"Add {m['repo']}")
     mv.log_event(db, m["id"], "published", f"in {github.repo}")

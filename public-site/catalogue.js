@@ -27,9 +27,22 @@ function isModel(m) {
     && Array.isArray(m.sources) && m.sources.length > 0 && m.sources.every((s) => typeof s === "string" && SAFE.source.test(s));
 }
 
+// What the model is, as far as its publisher's own data said. Newer entries have it. Odd values are left out.
+const ABOUT = {
+  family: (v) => typeof v === "string" && /^[\w. -]{1,40}$/.test(v), architecture: (v) => typeof v === "string" && /^[\w.-]{1,80}$/.test(v),
+  parameters: (v) => Number.isSafeInteger(v) && v > 0, context: (v) => Number.isSafeInteger(v) && v > 0,
+  task: (v) => typeof v === "string" && /^[\w.-]{1,80}$/.test(v), base: (v) => typeof v === "string" && SAFE.repo.test(v),
+};
+
+function readAbout(about) {
+  const given = about && typeof about === "object" ? about : {};
+  return Object.fromEntries(Object.entries(ABOUT).filter(([name, fine]) => fine(given[name])).map(([name]) => [name, given[name]]));
+}
+
 function readList(doc) {
   if (!doc || doc.version !== 1 || !Array.isArray(doc.models)) throw new Error("The list of models can't be read.");
-  return doc.models.filter(isModel).map((m) => ({ ...m, size: m.files.reduce((sum, f) => sum + f.size, 0) }));
+  return doc.models.filter(isModel).map((m) => ({ ...m, size: m.files.reduce((sum, f) => sum + f.size, 0),
+    ...("about" in m ? { about: readAbout(m.about) } : {}) }));
 }
 
 function human(n) {
@@ -44,6 +57,63 @@ function matches(model, words) {
   const text = [model.repo, model.license, ...model.files.map((f) => f.path)].join(" ").toLowerCase();
   return words.toLowerCase().split(/\s+/).every((w) => text.includes(w));
 }
+
+// ---------------------------------------------------------------- filters and order
+
+const FORMATS = { gguf: "GGUF", safetensors: "Safetensors", onnx: "ONNX", bin: "PyTorch", pt: "PyTorch", pth: "PyTorch", ckpt: "PyTorch",
+  h5: "TensorFlow", msgpack: "Flax", tflite: "TFLite" };
+const QUANT = /(?:^|[-_.])((?:I?Q\d+(?:_[0-9A-Z]{1,3}){0,3})|TQ\d_\d|BF16|F16|F32)(?=[-_.]|$)/gi;
+const HELPER = /(^|\/)(mtp|draft)[-_.][^/]*$|(^|[-_./])(lora|imatrix)([-_.]|$)|mmproj/i;      // GGUF files that go with a model and aren't one
+
+const formatOf = (path) => FORMATS[path.split("/").pop().split(".").slice(1).pop()?.toLowerCase()];
+
+/** What a GGUF file's name says about how far it was made smaller, such as Q4_K_M. */
+function quantOf(path) {
+  const name = path.split("/").pop();
+  if (!/\.gguf$/i.test(name) || HELPER.test(path)) return null;
+  const found = [...name.replace(/-\d{5}-of-\d{5}(?=\.)/, "").slice(0, -5).matchAll(QUANT)];
+  return found.length > 0 ? found.at(-1)[1].toUpperCase() : null;
+}
+
+const different = (values) => [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+
+function traits(m) {
+  const main = m.files.filter((f) => formatOf(f.path) && !HELPER.test(f.path));
+  return { format: different(m.files.map((f) => formatOf(f.path))), quant: different(m.files.map((f) => quantOf(f.path))),
+    licence: [m.license], family: different([m.about?.family]), sizes: (main.length > 0 ? main : m.files).map((f) => f.size) };
+}
+
+const LIMITS = [1, 2, 4, 8, 16, 32, 64];      // GB for one model file, which about has to fit in memory
+
+const ORDERS = {
+  newest: ["Newest first", (a, b) => String(b.published || "").localeCompare(String(a.published || ""))],
+  name: ["Name", (a, b) => a.repo.localeCompare(b.repo)],
+  small: ["Smallest first", (a, b) => a.size - b.size],
+  large: ["Largest first", (a, b) => b.size - a.size],
+};
+
+/** The filters that would really separate these models, with their choices. */
+function usefulFilters(models) {
+  const all = models.map(traits);
+  const found = {};
+  for (const name of ["family", "format", "quant", "licence"]) {
+    const values = different(all.flatMap((t) => t[name]));
+    if (values.some((v) => !all.every((t) => t[name].includes(v)))) found[name] = values;
+  }
+  const limits = LIMITS.filter((gb) => new Set(all.map((t) => t.sizes.some((s) => s <= gb * 1e9))).size === 2);
+  if (limits.length > 0) found.upto = limits.map(String);
+  return found;
+}
+
+function choose(models, { words = "", order = "newest", upto, ...wanted }) {
+  return models.filter((m) => {
+    const t = traits(m);
+    return (!words || matches(m, words)) && (!upto || t.sizes.some((s) => s <= Number(upto) * 1e9))
+      && ["family", "format", "quant", "licence"].every((name) => !wanted[name] || t[name].includes(wanted[name]));
+  }).sort((ORDERS[order] || ORDERS.newest)[1]);
+}
+
+// ---------------------------------------------------------------- the commands
 
 const folderName = (model) => model.repo.replace("/", "_");
 const partList = (f) => f.parts.map((p) => `'${p.name}:${p.sha256}'`);
