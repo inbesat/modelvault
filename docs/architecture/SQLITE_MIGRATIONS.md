@@ -207,6 +207,15 @@ next_attempt_at, created_at)` and `sync_outbox_entity` on `(entity_kind,
 entity_id)`. Payload is already privacy-filtered canonical JSON; see
 [`SYNC_OUTBOX.md`](SYNC_OUTBOX.md) and [`PRIVACY_ALLOWLIST.md`](PRIVACY_ALLOWLIST.md).
 
+**Milestone E0 note (planned E1 additions; not implemented in E0):** migration
+1 above remains unchanged as the Phase 1/Milestone D baseline. A future additive
+migration (E1) will add the singleton `sync_workspace_binding` table, nullable
+`workspace_id`/`user_id`/`device_id` ownership columns on `sync_outbox` (NULL for
+unbound/legacy rows), the deliberate `held` state and sanitized
+failure/blocked metadata, and the separate replaceable `remote_cache.db`
+scaffold. Existing Phase 1 outbox rows stay unbound and are never silently
+assigned. See [`SYNC_CONTRACT.md`](SYNC_CONTRACT.md) §3 and §6.
+
 ### Indexes added
 - `models(repo, channel, status)` and `models(repo)` for resume/dedupe/lookup.
 - `events(model_id, id)` for timelines.

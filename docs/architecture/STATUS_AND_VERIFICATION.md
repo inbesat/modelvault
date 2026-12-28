@@ -137,8 +137,10 @@ verification and records no run. The command re-raises so existing `verify` CLI
 behavior remains unchanged: `main` prints the clean `VaultError`/connection
 message and returns 1; successful output still says the archive is verified.
 Every recorded run enqueues a sanitized `verification.record` outbox row (see
-[`SYNC_OUTBOX.md`](SYNC_OUTBOX.md)). The legacy test suite's observable state
-expectations remain:
+[`SYNC_OUTBOX.md`](SYNC_OUTBOX.md)); if the run belongs to a legacy v1 snapshot,
+any such outbox row is held with `legacy_v1_excluded` and never published
+automatically (Section 5 and [`SYNC_CONTRACT.md`](SYNC_CONTRACT.md) §6.4). The
+legacy test suite's observable state expectations remain:
 - corrupted/missing part => `models.status='damaged'`;
 - network cut during verify => `models.status` stays `stored` (and now an `error`
   run is recorded);
@@ -153,9 +155,10 @@ expectations remain:
   `verified_at`/`last_verified_at` even before asking; declining leaves the archive
   damaged. On successful replacement and manifest post, it reissues the manifest
   binding, sets snapshot/model state `stored`, clears the verification cache, logs
-  a `repaired` event, and enqueues a sanitized `repair.record` outbox row. It never
-  deletes old channel messages or mutates the logical archive inventory. Repair is
-  never a verification run and never sets `verified`.
+  a `repaired` event, and enqueues a sanitized `repair.record` outbox row (held
+  `legacy_v1_excluded` if the snapshot is legacy v1). It never deletes old channel
+  messages or mutates the logical archive inventory. Repair is never a
+  verification run and never sets `verified`.
 - Repair of a legacy v1 snapshot may reissue a v1 manifest and the legacy cache
   filename so unknown hashes are not fabricated; new archives always write v2.
 - A passing verify after repair is a new `verification_runs` row and is the only
@@ -182,10 +185,13 @@ expectations remain:
   new archives always post v2. The owner's real archive #1 is not touched or
   tested during development; its status stays STORED, not VERIFIED, until a real
   full read-back is run by the owner.
-- Shared publication of legacy rows requires a valid shared archive payload later;
-  Phase 1 only leaves local legacy snapshots marked `manifest_version=1` so a
-  future publisher can handle them explicitly rather than leaking or inventing
-  data.
+- Shared publication of legacy v1 rows is **excluded from automatic publication**
+  in Milestone E: local legacy snapshots remain marked `manifest_version=1`,
+  migration/v1 import create no archive outbox row, and any pre-existing or later
+  verification/repair outbox row for a v1 archive is held with
+  `legacy_v1_excluded` and never sent automatically. No hashes are invented. Any
+  future explicit legacy conversion/publication requires a valid v2 inventory and
+  separate owner approval (see [`SYNC_CONTRACT.md`](SYNC_CONTRACT.md) §6.4).
 
 ## 6. Copy health and source availability (unchanged, made explicit)
 

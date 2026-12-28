@@ -2,6 +2,8 @@
 
 **Status:** review checkpoint for owner decision. This review does **not** start Milestones E/F/G/H, connect to a hosted Supabase project, publish outbox rows, modify `web/` or Vercel, rebuild the installer, or touch real vault/Telegram/Hugging Face data.
 
+**Post-review update (28 December 2026):** the runtime gate S3 below was subsequently closed on a disposable local **PostgreSQL 17.12** database against Milestone D test commit `ad8352f4b678a192306e46598476fd26918b4444` (test-only correction of `supabase/tests/rls_tests.sql`; parent `5cbc3404c8b8822b3823d164294362cda56af12b`). Results: complete `rls_tests.sql` exited 0 and reached `rls_tests.sql completed successfully (transaction rolled back)`; opt-in PostgreSQL pytest `1 passed, 18 deselected`; static schema tests `18 passed, 1 skipped`; full Python suite `627 passed, 1 skipped`. S3 is therefore closed for disposable local runtime; a hosted Supabase deployment remains unexecuted and unverified. Milestone E0 then finalized the synchronization contract in [`architecture/SYNC_CONTRACT.md`](architecture/SYNC_CONTRACT.md) as a documentation-only change; no E1-E6 implementation or hosted configuration exists.
+
 **Reviewed baseline:**
 
 - `ModelVault-App`, branch `feature/shared-catalogue-foundation`, Milestone D commit
@@ -16,12 +18,16 @@
 
 Milestone D is a coherent **local/test-only** shared-catalogue foundation: its
 tables, workspace-scoped constraints, append-only evidence rules, privacy
-allowlist and static contract tests are useful groundwork. It is **not runtime
-verified**: there was no local PostgreSQL/Supabase runtime in this environment,
-so the opt-in RLS integration test was skipped. No Milestone E/F/G work should
-begin until the runtime RLS/RPC suite runs and passes, and until the owner
-decides the unresolved taxonomy, provenance, availability, pagination and auth
-questions below.
+allowlist and static contract tests are useful groundwork. At the review
+baseline it was **not runtime verified** because there was no local
+PostgreSQL/Supabase runtime in that environment, so the opt-in RLS integration
+test was skipped. That runtime gate has since been closed on disposable local
+PostgreSQL 17.12 as recorded in the post-review update above. At the review
+baseline no Milestone E/F/G work was to begin until the runtime RLS/RPC suite
+ran and passed and until the owner decided the unresolved taxonomy, provenance,
+availability, pagination and auth questions below; the runtime gate has since
+passed and Milestone E0 documentation was separately approved, while the
+remaining owner decisions stay open.
 
 Antigravity's frontend preparation is substantially useful and its reports
 honestly disclose manual browser/accessibility gaps. Its key bridge findings
@@ -38,6 +44,12 @@ restore-engine gaps and the browser-only pairing model).
 
 - Milestone D static contract tests: **18 passed, 1 skipped**; the skipped test
   is the opt-in local PostgreSQL runtime test.
+- Post-review disposable local PostgreSQL 17.12 runtime suite at commit
+  `ad8352f4b678a192306e46598476fd26918b4444`: `rls_tests.sql` **exit 0**
+  (`rls_tests.sql completed successfully (transaction rolled back)`); opt-in
+  PostgreSQL pytest **1 passed, 18 deselected**; static schema tests
+  **18 passed, 1 skipped**; full Python suite **627 passed, 1 skipped**. This
+  closes S3 for local runtime only; no hosted Supabase project was used.
 - Full existing Python suite after the bridge fix: **627 passed, 1 skipped**
   using an isolated temporary `MODELVAULT_HOME` and local/fake services only.
 - Targeted bridge/web/setup tests: `tests/test_connect.py`,
@@ -62,12 +74,14 @@ restore-engine gaps and the browser-only pairing model).
   passing; the reports explicitly mark manual screen-reader, Firefox/Safari,
   physical-device, zoom and forced-colors checks as not executed.
 
-### Checks not performed / not verified
+### Checks not performed / not verified at the review baseline
 
-- **Runtime PostgreSQL/Supabase RLS, RPC, trigger and cross-workspace tests were
-  not run.** `supabase/tests/rls_tests.sql` and the opt-in pytest remain the
-  gate. Static SQL inspection must not be reported as runtime security
-  verification.
+- At the review baseline **runtime PostgreSQL/Supabase RLS, RPC, trigger and
+  cross-workspace tests were not run**; the opt-in pytest was skipped. **Closed
+  for disposable local PostgreSQL 17.12 on 28 December 2026 at commit
+  `ad8352f4b678a192306e46598476fd26918b4444`** as recorded above. Hosted
+  Supabase runtime RLS/RPC/trigger/cross-workspace behavior has still not been
+  executed or verified.
 - No hosted Supabase project, Telegram account, Hugging Face API, real
   `.modelvault`/Archive #1 data, installer build, Vercel deployment or production
   website change was used.
@@ -103,10 +117,12 @@ local IDs outside the shared database.
   Its `path_key` column is indexed/checked but **intentionally has no unique
   constraint** (per `docs/architecture/SCHEMA.md`, which correctly explains
   Windows-collision handling).
-- **Documentation bug:** `docs/architecture/SHARED_CATALOGUE_FOUNDATION.md`
-  section 3 overstates that table as `unique (revision_id, path)` and
-  `(revision_id, path_key)`. The SQL and `SCHEMA.md` are authoritative; the
-  foundation summary needs correction in a later documentation cleanup.
+- **Documentation bug (corrected in Milestone E0):** at the review baseline
+  `docs/architecture/SHARED_CATALOGUE_FOUNDATION.md` section 3 overstated that
+  table as unique on `(revision_id, path)` and `(revision_id, path_key)`. The
+  SQL and `SCHEMA.md` are authoritative; the foundation summary now states
+  `UNIQUE (workspace_id, revision_id, path)` and no unique constraint on
+  `path_key`.
 - `models` has `model_type` text, but no `categories`, `source_availability`,
   `field_provenance`, `modalities` or `multimodal` columns/tables.
 - `variant_files.role` carries roles such as `weights`, `mmproj`, `config`,
@@ -222,15 +238,21 @@ local IDs outside the shared database.
   must render `Unknown` unless evidence establishes a claim. Fix before using
   the adapter against real rows.
 - `FRONTEND_INTEGRATION_GUIDE.md` states Milestone D must have “real RLS tests
-  passing” as a precondition for integration. That prerequisite is not met
-  yet: the static tests pass, but the runtime RLS suite remains skipped. The
-  guide's precondition is therefore correct, not satisfied.
+  passing” as a precondition for integration. At the review baseline that
+  prerequisite was not met: the static tests passed, but the runtime RLS suite
+  remained skipped. **Post-review update:** the disposable local PostgreSQL 17.12
+  runtime suite has since passed at commit `ad8352f4b678a192306e46598476fd26918b4444`
+  (see top update), satisfying the Milestone D local-runtime precondition;
+  hosted deployment and auth/adapter gates remain open.
 
 ### 5.3 Missing considerations to carry forward
 
-- **Runtime RLS is the main missing verification.** Static policy checks cannot
-  prove that `SEPARATE`/`SECURITY DEFINER` helpers, column grants, composite
-  FKs, triggers, or `security_invoker` behave as intended in PostgreSQL.
+- **Runtime RLS was the main review-baseline verification gap.** Static policy
+  checks cannot prove that `SEPARATE`/`SECURITY DEFINER` helpers, column grants,
+  composite FKs, triggers, or `security_invoker` behave as intended in
+  PostgreSQL. This gap is closed for disposable local PostgreSQL 17.12 by the
+  post-review runtime run; hosted runtime behavior remains unverified until a
+  separately approved hosted deployment.
 - **Bootstrap workspace creation needs hosting policy.** `create_workspace`
   lets any authenticated caller create a workspace; D docs flag this as
   local/test-only. Before hosted launch, gate or rate-limit it through an
@@ -267,7 +289,7 @@ local IDs outside the shared database.
 |---|---|---|---|
 | **S1** | Website-origin `POST /api/setup` reached inherited local setup action and could launch a hidden setup server. | **Resolved in `a6c5c78`** | Keep exhaustive POST allowlist; regression tests must continue to assert `404` and zero `start_hidden` calls. |
 | **S2** | Website `/api/vault` and `/api/model` exposed raw `copies[].location` (drive paths/private mirror names). | **Resolved in `a6c5c78`** | Keep server-side sanitization on every website-facing route; local page keeps raw values only on loopback; test unknown fields/values fallback to neutral `other`/`unknown`. |
-| **S3** | Runtime RLS/RPC/trigger behavior not executed against PostgreSQL. | **Blocked / unverified** | Run disposable local PostgreSQL bootstrap + migrations + `rls_tests.sql` (or opt-in pytest) and record PostgreSQL version, exit status and full output before E/F/G. |
+| **S3** | Runtime RLS/RPC/trigger behavior not executed against PostgreSQL at review baseline. | **Resolved for disposable local runtime (28 Dec 2026)** | Run on disposable local PostgreSQL 17.12 against commit `ad8352f4b678a192306e46598476fd26918b4444`: `rls_tests.sql` exit 0, opt-in pytest `1 passed, 18 deselected`, static `18 passed, 1 skipped`, full suite `627 passed, 1 skipped`. Hosted deployment remains unexecuted/unverified and requires separate explicit approval. |
 | **S4** | Pairing token authorizes browser fingerprint, not a user/workspace/device; no expiry/revocation workflow; shared browser/XSS risk. | **Reviewed, not implemented** | Real auth sessions (U9), user/workspace/device-bound pairing with expiry/revocation; do not add `restore` to `ACTIONS`. |
 | **S5** | `chosen_folder` accepts arbitrary absolute paths, including UNC/device/system/protected locations; no reparse/cloud/length/writability checks. | **Reviewed, not implemented** | Hardening before any web-triggered restore/export; move validation into preflight and keep native confirmation/folder selection in Phase 6. |
 | **S6** | Restore engine lacks retry/FloodWait, accurate resume ETA base, safe mkdir ordering, headroom/partial clamping, restore event, consistent DB close, manifest discovery/binding convergence and snapshot cross-checks. | **Reviewed, not implemented** | Address as independent local-engine changes with fake Telegram tests; keep restore/install preview-only until approved. |
@@ -283,8 +305,9 @@ Keep this invariant in every adapter and publisher test.
 
 ## 7. Adapter recommendations
 
-Implement the catalogue adapter only after S3 is closed and owner decisions are
-recorded. Recommended shape:
+Implement the catalogue adapter only after S3 is closed (closed for disposable
+local PostgreSQL 17.12 on 28 December 2026) and the remaining owner decisions
+are recorded. Recommended shape:
 
 1. **Auth and connection:** real authenticated session through the approved
    client (owner chooses vendored client vs minimal REST/GoTrue helper), using
@@ -332,7 +355,7 @@ recorded. Recommended shape:
 
 | Stage | Depends on | Not allowed to start until |
 |---|---|---|
-| **D runtime closure** | Local disposable PostgreSQL runtime; static schema already present | `rls_tests.sql` / opt-in pytest passes; record output and PostgreSQL version; owner reviews S3 and docs discrepancy. |
+| **D runtime closure (closed 28 Dec 2026)** | Local disposable PostgreSQL runtime; static schema already present | Satisfied on disposable PostgreSQL 17.12 at commit `ad8352f4b678a192306e46598476fd26918b4444` (`rls_tests.sql` exit 0, opt-in pytest passed, static/full suites passed); hosted deployment remains a separate approval gate. |
 | **E — one-way outbox publisher** | D runtime closure; audited local `sync_outbox` payloads; `local_model_shared_map`; feature flag off by default | No hosted credentials in repo, sanitized-payload tests pass, offline/timeout/401/403/429/5xx tests prove local archive/verify/restore unaffected, idempotency tests pass, owner approves staging/prod target. |
 | **F — website auth + read-only catalogue** | D runtime closure; owner decisions U1–U9 (especially U1, U2, U3, U5, U7, U9); E for real published data (seeded local/Supabase test data may be used for read-only adapter tests); CSP/vercel/installer decision | Auth client packaging and allowed origins approved; adapter contract updated; private path/copy tests pass; installer packaging approved; no restore/install execution exposed. |
 | **G — collaborative curation + two-device convergence** | F auth/role UI and runtime RLS write tests; S7 decision on collection hard delete/activity; E publisher for cross-device catalogue sync; device lifecycle RPCs | Write RLS tests pass for owner/editor/viewer/cross-workspace; collection event/soft-delete behavior approved; device register/rename/revoke and merge flows tested; no silent overwrites or retries breaking local evidence. |
@@ -362,8 +385,10 @@ work, it inherits the same gate and is not started by this review.
    sanitized, local page raw) and authorize the prep-doc wording update.
 9. **U9 auth/pairing:** choose auth client packaging and CSP/website changes;
    require real user/workspace/device-bound pairing before writes/restore.
-10. **S3 runtime verification:** provide or approve a disposable local
-    PostgreSQL database and run the RLS/RPC suite; record results before E/F.
+10. **S3 runtime verification:** **completed** on disposable local PostgreSQL
+    17.12 at commit `ad8352f4b678a192306e46598476fd26918b4444` (results in the
+    post-review update). Hosted Supabase deployment remains its own explicit
+    approval gate before any hosted enablement.
 11. **S7 collections:** decide whether hard delete is revoked and whether
     collection/classification activity events must be emitted.
 12. **S5/S6 restore scope:** confirm these are deferred to Phase 6 and not
@@ -376,19 +401,23 @@ work, it inherits the same gate and is not started by this review.
 
 1. **Freeze D checkpoint.** Record this review and `a6c5c78`; keep `main`
    untouched; do not touch Antigravity's worktree.
-2. **Close runtime RLS gate (S3).** Use a disposable local PostgreSQL database,
-   run bootstrap → three migrations → `rls_tests.sql`, or the opt-in pytest;
-   record exact command, PostgreSQL version, exit status and output. Fix only
-   concrete runtime failures with additive, reviewed changes.
+2. **Close runtime RLS gate (S3).** **Done 28 December 2026** on disposable
+   local PostgreSQL 17.12 at commit `ad8352f4b678a192306e46598476fd26918b4444`:
+   bootstrap → three migrations → `rls_tests.sql` exited 0, opt-in pytest
+   `1 passed, 18 deselected`. For any later SQL change, rerun the disposable
+   local suite and record PostgreSQL version, exit status and result.
 3. **Make owner decisions U1–U9 and S7/S9/S10.** Update contract docs and tests
    first; correct the frontend U3 defaults and U8 wording; do not silently
    expand the schema.
 4. **Add only approved additive D changes** (if any): categories, provenance/
    availability metadata, activity query/collection events, search/facet
    queries. Re-run static and runtime RLS tests for every change.
-5. **Milestone E:** implement the feature-flagged-off publisher against the
-   existing sanitized outbox and local map; test outage/auth/rate-limit/retry/
-   idempotency/privacy behavior before enabling any real target.
+5. **Milestone E:** E0 finalized the synchronization contract on 28 December 2026
+   as a documentation-only step; E1-E6 remain for later approval. When approved,
+   implement binding/auth/change capture/pull/publisher incrementally, with the
+   publisher feature-flagged off by default against the existing sanitized
+   outbox and local map; test outage/auth/rate-limit/retry/idempotency/privacy
+   behavior before enabling any real target.
 6. **Milestone F:** implement auth + read-only catalogue adapter and local
    bridge adapter; update CSP/vercel/web/installer only with approval; run
    privacy, XSS, packaging and adapter contract tests; keep restore/install
@@ -409,6 +438,6 @@ Do not begin Milestones E–H from this checkpoint.
 | Category | Items |
 |---|---|
 | **Implemented and tested locally** | D local/test-only migrations/schema/RLS/RPC/query files and static contract tests; synthetic live-HTTP confirmation of bridge fixes; narrow `SiteHandler` POST allowlist and `public_copies`/`public_model` wrappers in `mv_connect.py`; regression tests in `tests/test_connect.py` and `tests/test_setup_page.py`; full existing Python suite passes; Antigravity prep files remain read-only. |
-| **Implemented but not runtime-verified** | PostgreSQL migrations, RLS policies, triggers, security-definer RPCs, cross-workspace constraints and `catalogue_summary` runtime behavior; `supabase/tests/rls_tests.sql` and opt-in pytest remain unexecuted/unverified. |
+| **Runtime-verified on disposable local PostgreSQL 17.12** | PostgreSQL migrations, RLS policies, triggers, security-definer RPCs, cross-workspace constraints and `catalogue_summary` runtime behavior at commit `ad8352f4b678a192306e46598476fd26918b4444`: `rls_tests.sql` exit 0, opt-in pytest `1 passed, 18 deselected`, static `18 passed, 1 skipped`, full suite `627 passed, 1 skipped`. Hosted Supabase deployment remains unexecuted/unverified. |
 | **Reviewed, not implemented** | Frontend U1–U7/U9 contract gaps (schema fields, lazy adapter, paging, search, collection events); S4 pairing/auth; S5 destination denylist; S6 restore engine/manifest discovery; S7 hard-delete/event decision; S8 site GET audit; S9 workspace bootstrap/hosting policy; S10 installer packaging; doc corrections. |
 | **Proposed for approval** | All owner decisions in Section 9, additive D corrections, Milestone E publisher feature flag and Milestone F/G/Phase 6 sequence in Section 10. |
