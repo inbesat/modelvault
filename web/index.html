@@ -14,17 +14,29 @@
 <body class="app">
   <a class="skip" href="#view" id="skip">Skip to content</a>
   <header>
-    <a class="name" href="#/">ModelVault</a>
+    <a class="name" href="#/"><img src="/icon.svg" width="22" height="22" alt=""><span>ModelVault</span></a>
     <nav aria-label="Main">
+      <span class="nav-group" aria-hidden="true">This computer</span>
       <a href="#/" data-page="vault">Vault</a>
       <a href="#/find" data-page="find">Find models</a>
+      <span class="nav-group" data-needs="queue" aria-hidden="true" hidden>Activity &amp; health</span>
       <a href="#/transfers" data-page="transfers" data-needs="queue" hidden>Transfers</a>
       <a href="#/health" data-page="health" data-needs="health" hidden>Health</a>
       <a href="#/pc" data-page="pc" data-needs="status" hidden>This PC</a>
     </nav>
     <nav id="shelves" aria-label="Show in your vault" hidden></nav>
-    <p id="connection" hidden><span id="connection-state" role="status"></span>
-      <button type="button" id="disconnect">Disconnect</button></p>
+    <div class="sidebar-foot">
+      <div class="theme-row">
+        <label for="theme-select">Theme</label>
+        <select id="theme-select" aria-label="Color theme">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </div>
+      <p id="connection" hidden><span class="status-pill"><i class="status-dot" aria-hidden="true"></i><span id="connection-state" role="status"></span></span>
+        <button type="button" id="disconnect">Disconnect</button></p>
+    </div>
   </header>
   <div class="page">
   <main id="view" tabindex="-1">

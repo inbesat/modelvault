@@ -314,12 +314,28 @@ const onFind = () => location.hash.startsWith("#/find");
 function showConnection() {
   byId("connection").hidden = !SITE || !connected;
   document.querySelector("nav a").textContent = connected ? "Vault" : "Connect to PC";
-  for (const a of document.querySelectorAll("nav [data-needs]")) a.hidden = !connected || !can(a.dataset.needs);
+  for (const el of document.querySelectorAll("nav [data-needs]")) el.hidden = !connected || !can(el.dataset.needs);
   if (SITE) {
     byId("connection-state").textContent = connected ? "This PC is connected" : "";
     byId("about").textContent = "Models go from Hugging Face through your PC to your Telegram channel, never through this website. "
       + "Keep the PC on and awake until a transfer finishes. You can close this page.";
   }
+}
+
+const themeSelect = byId("theme-select");
+function applyTheme(choice) {
+  const value = ["light", "dark"].includes(choice) ? choice : "system";
+  if (value === "system") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", value);
+  if (themeSelect) themeSelect.value = value;
+}
+if (themeSelect) {
+  try { applyTheme(localStorage.getItem("theme")); } catch { applyTheme("system"); }
+  themeSelect.addEventListener("change", (e) => {
+    const value = e.target.value;
+    applyTheme(value);
+    try { localStorage.setItem("theme", value); } catch {}
+  });
 }
 
 function lost() {
