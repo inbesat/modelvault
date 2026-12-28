@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import modelvault as mv
+import mv_health
 import mv_jobs
 import mv_publish
 import mv_web
@@ -352,7 +353,7 @@ class SiteHandler(mv_web.Handler):
             self.open_page()
             return {}
         if self.path == "/api/setup":      # the page's Connect Telegram button, which opens setup on this computer
-            if mv_web.telegram_ready():
+            if mv_health.telegram_state()[0] == "ready":
                 raise mv_web.Refused(409, "Telegram is already connected on this PC.")
             return super().act(body)
         if self.path == "/api/github":     # its Set up publishing button, which opens a page on this computer

@@ -220,3 +220,12 @@ def test_the_lock_is_free_again_afterwards(tmp_path):
     assert b.take()
     b.give_back()
     assert Path(tmp_path / "x").exists()
+
+
+def test_a_second_request_does_not_hide_the_one_that_runs(queue):
+    first = add(queue, "slow")
+    add(queue, "later", after=first)
+    assert queue.current()["id"] == first
+    until(lambda: "running" in states(queue))
+    assert queue.current()["id"] == first
+    queue.cancel(first)

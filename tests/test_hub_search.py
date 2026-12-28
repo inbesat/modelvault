@@ -207,17 +207,19 @@ def test_each_list_in_the_menu_holds_the_right_models():
     page = (WEB / "app.js").read_text("utf-8")
     parts = "\n".join([re.search(r"^const SHELVES = .*?;$", page, re.S | re.M)[0],
                        re.search(r"^function onShelf\(.*?^}", page, re.S | re.M)[0]])
-    models = [{"id": 1, "status": "verified", "important": True}, {"id": 2, "status": "stored"},
+    models = [{"id": 1, "status": "verified", "important": True, "original": {"kind": "gone"}},
+              {"id": 2, "status": "stored", "original": {"kind": "live"}},
               {"id": 3, "status": "damaged"}, {"id": 4, "status": "incomplete"}]
     shown = js(parts + """
       const published = new Set([2]);
       return Object.fromEntries(SHELVES.map(([shelf]) => [shelf, given.models.filter((m) => onShelf(m, shelf)).map((m) => m.id)]));
       """, models=models)
     assert shown == {"": [1, 2, 3, 4], "verified": [1], "stored": [2], "damaged": [3], "incomplete": [4],
-                     "public": [2], "important": [1]}
+                     "public": [2], "lost": [1], "important": [1]}
 
 
 def test_every_part_the_script_looks_up_is_in_the_page():
     script, page = ((WEB / name).read_text("utf-8") for name in ("app.js", "index.html"))
+    assert "byId(" not in (WEB / "pages.js").read_text("utf-8")
     wanted = set(re.findall(r'byId\("([\w-]+)"\)', script))
     assert {"shelves", "job", "connection"} <= wanted <= set(re.findall(r'id="([\w-]+)"', page))

@@ -150,7 +150,7 @@ def test_only_the_page_files_are_served(page, path):
 
 
 def test_the_script_never_inserts_html():
-    script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "search.js"))
+    script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "pages.js", "search.js"))
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
 
 

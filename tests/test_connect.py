@@ -502,9 +502,13 @@ def test_nothing_else_is_there(helper, method, path):
 
 def test_the_site_can_open_setup_only_until_telegram_is_connected(helper):
     """The page's Connect Telegram button. Setup itself stays on this computer."""
-    before = list(helper.vault.started)
+    before, login = list(helper.vault.started), mv.SESSION.with_name(mv.SESSION.name + ".session")
+    login.touch()
     assert helper.post("/api/setup", {})[0] == 409
     assert helper.vault.started == before
+    login.unlink()               # the settings alone can't sign in
+    assert helper.post("/api/setup", {})[0] == 200
+    before.append(None)
     mv.CONFIG.unlink()
     assert helper.get("/api/vault")[1]["connected"] is False
     assert helper.post("/api/setup", {})[0] == 200

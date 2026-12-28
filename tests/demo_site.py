@@ -68,6 +68,7 @@ isolated.check(mv.HOME)
 if __name__ == "__main__":
     if "--new" not in sys.argv:
         mv.CONFIG.write_text(json.dumps({"api_id": 1, "api_hash": "fake", "channel": -1001}), "utf-8")
+        mv.SESSION.with_name(mv.SESSION.name + ".session").touch()      # an empty stand-in for the login
     mv_connect.save_settings({"site": SITE, "allowed": []})
     mv_connect.PORT = int(HELPER)
     mv_web.SCRIPT = HERE / "fake_cli.py"

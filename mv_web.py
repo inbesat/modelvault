@@ -34,6 +34,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "modelvault.py"
 FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
+         "/pages.js": ("pages.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
 BODY_LIMIT = 100_000
 PORTS = range(8377, 8387)        # the first free one, unless the owner chose

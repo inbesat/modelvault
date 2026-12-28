@@ -140,7 +140,7 @@ class Queue:
         finally:
             db.close()
         with self.guard:
-            if self.run is None:
+            if self.thread is None:      # nothing else is on its way
                 self.last = number
         self.wake()
         return number
