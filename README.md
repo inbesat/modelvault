@@ -37,7 +37,7 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 **Your vault** lists every stored model. The menu on the left narrows it to verified, damaged, unfinished, public or important ones, or those whose original is gone or changed. The box above the list searches by model or file name. A model's page shows its parameters, architecture and context length as Hugging Face gave them, its saved model card, its checks, the checksum of every file, and what changed if you stored it more than once. Whatever is running stays in sight at the bottom of the page.
 
-**Transfers** lists what is running, waiting and finished. You can start several things: they run one after another, because they share one Telegram login. The list survives closing the page or restarting the PC. What was waiting then stays on hold until you click **Carry on**, and an interrupted transfer continues from its finished parts with **Try again**.
+**Transfers** lists what is running, waiting and finished. You can start several things: they run one after another, because they share one Telegram login. The list survives closing the page or restarting the PC. What was waiting then stays on hold until you click **Carry on**, and a stopped or interrupted transfer continues from its finished parts with **Resume** (also shown in the bottom bar) or **Try again**.
 
 **Health** lists the models that need attention and the button that helps. **Quick scan** asks Telegram whether every part is still there and downloads nothing. Only **Verify** checks what is inside the parts. **This PC** shows the version and the Telegram connection, and tests the connections.
 
