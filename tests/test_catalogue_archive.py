@@ -564,3 +564,20 @@ def test_reissued_manifest_uses_next_binding_revision_and_overwrites_cache(archi
     assert archive_outbox == [old_outbox]
     assert db.execute("SELECT COUNT(*) FROM verification_runs").fetchone()[0] == 0
     db.close()
+
+
+def test_storing_the_same_version_again_continues_an_interrupted_upload(model):
+    """The website always names the files, so its Store button has to find the unfinished upload too."""
+    again = ("archive", "owner/tiny", "--pick", "tiny-Q4_K_M.gguf", "--yes")
+    model.tg.offline_from = 9
+    assert model.run(*again) == 1
+    model.tg.offline_from = None
+    sent = len(model.tg.messages)
+    assert sent
+    assert model.run(*again) == 0
+    db = mv.open_db()
+    [m] = db.execute("SELECT * FROM models").fetchall()
+    parts = db.execute("SELECT COUNT(*) FROM parts").fetchone()[0]
+    db.close()
+    assert m["status"] == "stored"
+    assert len(model.tg.messages) == parts + 1, "nothing was uploaded twice, and there is one manifest"

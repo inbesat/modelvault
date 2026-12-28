@@ -5,56 +5,35 @@ this computer. It never posts, edits or deletes anything in Telegram.
 """
 from __future__ import annotations
 
-import json
 import re
-from datetime import datetime
 from pathlib import Path
 
 from telethon import errors
 
 import modelvault as mv
+import mv_catalogue as mc
 
-LARGEST = 20_000_000      # far above any real manifest, and small enough to hold in memory
+LARGEST = mc.MAX_MANIFEST_BYTES      # far above any real manifest, and small enough to hold in memory
 REPO = re.compile(r"[A-Za-z0-9_][\w.\-]*(/[\w.\-]+)?", re.ASCII)
 
 
-def number(value, least: int = 0) -> bool:
-    return type(value) is int and value >= least
-
-
-def code(value, length: int) -> bool:
-    return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None
-
-
-def file_is_right(f: dict) -> bool:
-    if not (number(f["size"]) and number(f["part_size"], 1) and isinstance(f["path"], str)):
-        return False
-    hashes = [(f["sha256"], 64), (f["git_sha1"], 40)]
-    if all(h is None for h, _ in hashes) or not all(h is None or code(h, n) for h, n in hashes):
-        return False
-    if f["size"] / f["part_size"] > 1_000_000:
-        return False
-    parts = [(p["idx"], p["offset"], p["size"]) for p in f["parts"]]
-    return (parts == [(i, *place) for i, place in enumerate(mv.split_parts(f["size"], f["part_size"]))]
-            and all(code(p["sha256"], 64) and number(p["message_id"], 1) for p in f["parts"]))
-
-
 def read_manifest(data: bytes, channel: int) -> dict | None:
-    """The manifest in a channel file, or None if anything about it is wrong."""
+    """What a manifest in the channel says, or None if anything about it is wrong.
+
+    ModelVault 1.0 and 1.1 wrote version 1. Later ones write version 2, which gives each archive its own id.
+    """
     try:
-        d = json.loads(data)
-        datetime.fromisoformat(d["created"])
-        right = (d["modelvault"] == 1 and d["channel"] == channel and d["files"] and code(d["commit"], 40)
-                 and REPO.fullmatch(d["repo"]) and not any(set(name) == {"."} for name in d["repo"].split("/"))
-                 and (d["license"] is None or isinstance(d["license"], str))
-                 and all(file_is_right(f) for f in d["files"]))
-        if right:
-            mv.safe_targets(Path(mv.HOME), d["files"])
-            if len({f["path"] for f in d["files"]}) == len(d["files"]):
-                return d
-    except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError, mv.VaultError):
-        pass
-    return None
+        info = mc.validate_manifest(mc.parse_manifest_bytes(data))
+        if info["channel"] != channel or not REPO.fullmatch(info["repo"]):
+            return None
+        mv.safe_targets(Path(mv.HOME), info["files"])
+    except (mv.VaultError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+    if info["storage"]:
+        places = {(p["path"], p["idx"]): p["message_id"] for p in info["storage"]["part_messages"]}
+        for f in info["files"]:
+            f["parts"] = [{**p, "message_id": places[f["path"], p["idx"]]} for p in f["parts"]]
+    return info
 
 
 async def channel_manifests(client, channel: int) -> tuple[list[tuple[int, dict]], int]:
@@ -88,43 +67,78 @@ def put_file(db, model_id: int, f: dict) -> None:
                    [(file_id, p["idx"], p["offset"], p["size"], p["sha256"], p["message_id"]) for p in f["parts"]])
 
 
-def wanted(db, known, mine, f: dict, message_id: int) -> bool:
-    """Whether the channel's version of a file should replace what this computer has."""
-    if mine is None:
-        return True
-    if any(mine[k] != f[k] for k in ("size", "sha256", "git_sha1")):
-        return False      # the same version can't have other contents, so don't believe it
-    parts = mv.file_parts(db, mine["id"])
-    if [p["message_id"] for p in parts] == [p["message_id"] for p in f["parts"]]:
-        return False
-    return not mv.file_complete(db, mine) or message_id > (known["manifest_message"] or 0)
+def same_contents(a, b) -> bool:
+    """Older manifests leave out the SHA-256 of small files, so compare the hashes that both have."""
+    both = [k for k in ("sha256", "git_sha1") if a[k] and b[k]]
+    return a["size"] == b["size"] and bool(both) and all(a[k] == b[k] for k in both)
 
 
-def merge(db, manifests: list[tuple[int, dict]]) -> str | None:
-    """Bring one version of one model up to date. Returns "added", "updated" or None."""
+def add_files(db, known, files: dict) -> str | None:
+    """Version 1 manifests of one version belong together, and each lists only the files its computer knew about."""
+    mine = {f["path"]: [p["message_id"] for p in mv.file_parts(db, f["id"])] for f in mv.model_files(db, known["id"])}
+    seen = known["manifest_message"] or 0
+    change = [f for path, (f, message_id) in files.items()
+              if path not in mine or (message_id > seen and mine[path] != [p["message_id"] for p in f["parts"]])]
+    if not change:
+        return None
+    for f in change:
+        put_file(db, known["id"], f)
+    db.execute("UPDATE models SET status='stored', verified_at=NULL, manifest_message=? WHERE id=?",
+               (max(seen, *(message_id for _, message_id in files.values())), known["id"]))
+    mc.write_v1_snapshot(db, mv.find_model(db, str(known["id"])))
+    return "updated"
+
+
+def newer_binding(db, known, info: dict, message_id: int) -> str | None:
+    """A version 2 archive never changes, except for where its parts are after a repair."""
+    if mc.snapshot_for_model(db, known["id"])["inventory_sha256"] != info["inventory_sha256"]:
+        return None
+    binding = mc.latest_binding(db, info["archive_id"])
+    if binding and binding["manifest_sha256"] == info["manifest_sha256"]:
+        db.execute("UPDATE models SET manifest_message=? WHERE id=?", (message_id, known["id"]))
+        return None
+    if message_id <= (known["manifest_message"] or 0):
+        return None
+    mc.move_binding(db, known["id"], info, message_id)
+    return "updated"
+
+
+def merge(db, manifests: list[tuple[int, dict]]) -> tuple[str | None, int | None]:
+    """Bring one archive up to date. Returns ("added" or "updated" or None, its number here)."""
     last, newest = manifests[-1]
-    # Each computer lists only the files it knew about, so look at every manifest and not only the last.
-    files = {f["path"]: (f, message_id) for message_id, d in manifests for f in d["files"]}
-    key = (newest["repo"], newest["commit"], newest["channel"])
+    old = newest["manifest_version"] == 1
+    files = {f["path"]: (f, message_id) for message_id, info in (manifests if old else manifests[-1:])
+             for f in info["files"]}
+    key = (newest["repo"], newest["revision"], newest["channel"])
+    here = db.execute("SELECT m.*, s.archive_id, s.manifest_version FROM models m LEFT JOIN archive_snapshots s "
+                      "ON s.model_id=m.id WHERE m.repo=? AND m.commit_id=? AND m.channel=? ORDER BY m.id", key).fetchall()
+    finished = [m for m in here if m["status"] != "incomplete"]
     with db:
-        known = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=?", key).fetchone()
-        if known is None:
-            model_id = db.execute("INSERT INTO models(repo, commit_id, channel, license, created, status, manifest_message) "
-                                 "VALUES(?,?,?,?,?,'stored',?)",
-                                 (*key, newest["license"], manifests[0][1]["created"], last)).lastrowid
+        contents = {m["id"]: {f["path"]: f for f in mv.model_files(db, m["id"])} for m in here}
+        if any(path in files and not same_contents(f, files[path][0])
+               for mine in contents.values() for path, f in mine.items()):
+            return None, None      # the same version can't have other contents, so don't believe it
+        for m in finished:
+            if old and m["manifest_version"] == 1:
+                return add_files(db, m, files), m["id"]
+            if not old and m["archive_id"] == newest["archive_id"]:
+                return newer_binding(db, m, newest, last), m["id"]
+        if any(contents[m["id"]].keys() == files.keys() for m in finished if m["status"] != "damaged"):
+            return None, None      # stored from both computers, and one entry is enough
+        draft = next((m["id"] for m in here if m["status"] == "incomplete" and contents[m["id"]].keys() <= files.keys()
+                      and not mc.was_checked(db, m["archive_id"])), None)
+        owner = None if old else mc.snapshot_by_id(db, newest["archive_id"])
+        if owner and owner["model_id"] != draft:
+            return None, None      # the id belongs to another model
+        number = mc.model_row(db, {**newest, "created_at": manifests[0][1]["created_at"]}, draft)
+        if old:
             for f, _ in files.values():
-                put_file(db, model_id, f)
-            return "added"
-        mine = {f["path"]: f for f in mv.model_files(db, known["id"])}
-        change = [f for path, (f, message_id) in files.items() if wanted(db, known, mine.get(path), f, message_id)]
-        for f in change:
-            put_file(db, known["id"], f)
-        if not change:
-            return None
-        done = all(mv.file_complete(db, f) for f in mv.model_files(db, known["id"]))
-        db.execute("UPDATE models SET status=?, verified_at=NULL, manifest_message=? WHERE id=?",
-                   ("stored" if done else "incomplete", max(last, known["manifest_message"] or 0), known["id"]))
-        return "updated"
+                put_file(db, number, f)
+            mc.write_v1_snapshot(db, mv.find_model(db, str(number)))
+        else:
+            mc.import_v2_manifest(db, newest, number)
+        db.execute("UPDATE models SET manifest_message=? WHERE id=?", (last, number))
+    return "updated" if draft else "added", number
 
 
 def models(n: int) -> str:
@@ -139,19 +153,19 @@ async def cmd_sync(_args) -> None:
         manifests, skipped = await channel_manifests(client, cfg["channel"])
     finally:
         await client.disconnect()
-    versions: dict[tuple, list] = {}
-    for message_id, d in manifests:
-        versions.setdefault((d["repo"], d["commit"]), []).append((message_id, d))
+    archives: dict[tuple, list] = {}
+    for message_id, info in manifests:
+        archives.setdefault((info["archive_id"],) if info["archive_id"] else (info["repo"], info["revision"]),
+                            []).append((message_id, info))
     db, results = mv.open_db(), []
     try:
-        for (repo, commit), group in versions.items():
-            if result := merge(db, group):
+        for group in archives.values():
+            result, number = merge(db, group)
+            if result:
                 results.append(result)
-                m = db.execute("SELECT id FROM models WHERE repo=? AND commit_id=? AND channel=?",
-                               (repo, commit, cfg["channel"])).fetchone()
-                mv.log_event(db, m["id"], "synced", {"added": "found in the channel",
-                                                     "updated": "newer details found in the channel"}[result])
-                print(f"  {result:<8} {repo} @ {commit[:12]}")
+                mv.log_event(db, number, "synced", {"added": "found in the channel",
+                                                    "updated": "newer details found in the channel"}[result])
+                print(f"  {result:<8} {mv.model_label(mv.find_model(db, str(number)))}")
     finally:
         db.close()
     if skipped:
@@ -160,7 +174,7 @@ async def cmd_sync(_args) -> None:
     said = [f"{word} {models(results.count(word.lower()))}." for word in ("Added", "Updated") if word.lower() in results]
     if said:
         print(" ".join(said))
-    elif versions:
+    elif archives:
         print("Nothing new. Every finished model in the channel is already on this PC's list.")
     else:
         print("Nothing new. There are no finished models in the channel yet.")

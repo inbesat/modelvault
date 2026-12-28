@@ -420,16 +420,21 @@ def test_windows_says_where_downloads_go():
 
 
 @pytest.mark.parametrize("method, path", [("GET", "/"), ("GET", "/app.js"), ("GET", "/api/nothing"),
-                                          ("POST", "/api/mark"), ("POST", "/api/setup"), ("POST", "/api/nothing")])
+                                          ("POST", "/api/mark"), ("POST", "/api/nothing")])
 def test_nothing_else_is_there(helper, method, path):
     body = {"repo": "a/b", "important": True} if method == "POST" else None
     assert helper.raw(method, path, body)[0] == 404
 
 
-def test_the_site_cannot_open_setup(helper):
+def test_the_site_can_open_setup_only_until_telegram_is_connected(helper):
+    """The page's Connect Telegram button. Setup itself stays on this computer."""
     before = list(helper.vault.started)
-    assert helper.post("/api/setup", {})[0] == 404
+    assert helper.post("/api/setup", {})[0] == 409
     assert helper.vault.started == before
+    mv.CONFIG.unlink()
+    assert helper.get("/api/vault")[1]["connected"] is False
+    assert helper.post("/api/setup", {})[0] == 200
+    assert len(helper.vault.started) == len(before) + 1
 
 
 def test_the_site_sees_copies_without_locations(helper):

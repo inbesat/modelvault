@@ -1084,13 +1084,16 @@ async def cmd_archive(args) -> None:
             return
         existing = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=? ORDER BY id",
                               (info["repo"], info["commit"], cfg["channel"])).fetchall()
-        duplicate = next((row for row in existing
-                          if row["status"] != "incomplete"
-                          and same_selection(db, row["id"], chosen)
+        same = [row for row in existing if same_selection(db, row["id"], chosen)]
+        duplicate = next((row for row in same if row["status"] != "incomplete"
                           and all(file_complete(db, f) for f in model_files(db, row["id"]))), None)
         if duplicate is not None:
             print(f"Already in the vault as number {duplicate['id']}.")
             return
+        m = next((row for row in same if row["status"] == "incomplete"), None)
+        if m:
+            print("Continuing the unfinished upload of these files.")
+    if m is None:
         stamp = now()
         with db:
             cur = db.execute("INSERT INTO models(repo, commit_id, license, channel, created, status) "

@@ -295,6 +295,10 @@ class SiteHandler(mv_web.Handler):
             if body.get("action") not in ACTIONS:
                 raise mv_web.Refused(403, "The website can't do that. Use the terminal on this computer.")
             return super().act(body)
+        if self.path == "/api/setup":      # the page's Connect Telegram button, which opens setup on this computer
+            if mv_web.telegram_ready():
+                raise mv_web.Refused(409, "Telegram is already connected on this PC.")
+            return super().act(body)
         raise mv_web.Refused(404, "Nothing here.")
 
 

@@ -86,15 +86,15 @@ def test_a_version_added_on_the_other_pc_is_added_here(other, capsys):
     other.run("verify", 1)
     other.second()
     other.run("archive", "owner/two", "--pick", "a-Q8_0.gguf", "--yes")
-    # Each PC only knew its own version, so the newest manifest alone would lose one.
-    for switch in (other.first, other.second):
+    # Every choice of files is an archive of its own, so each PC ends up with both.
+    for switch, mine in ((other.first, "verified"), (other.second, "stored")):
         switch()
         capsys.readouterr()
         assert other.run("sync") == 0
-        assert "Updated 1 model" in capsys.readouterr().out
-        [m] = rows()
-        assert sorted(m["weights"]) == [] and m["size"] == 3 * mv.BLOCK and m["status"] == "stored"
-        assert other.run("verify", 1) == 0
+        assert "Added 1 model" in capsys.readouterr().out
+        assert sorted(m["size"] for m in rows()) == [mv.BLOCK, 2 * mv.BLOCK]
+        assert [m["status"] for m in rows()] == [mine, "stored"]
+        assert other.run("verify", 2) == 0
 
 
 def test_a_repair_on_the_other_pc_reaches_this_one(other):
@@ -150,6 +150,26 @@ def good_manifest(vault):
     return json.loads(manifests(vault)[-1].data)
 
 
+def old(d):
+    """The same manifest the way ModelVault 1.0 and 1.1 wrote it."""
+    places = {(p["path"], p["idx"]): p["message_id"] for p in d["storage"]["part_messages"]}
+    return {"modelvault": 1, "repo": d["repo"], "commit": d["source"]["revision"], "license": d["source"]["license"],
+            "channel": d["storage"]["channel"], "created": d["created_at"],
+            "files": [{**{k: f[k] for k in ("path", "size", "git_sha1", "part_size")},
+                       "sha256": None if f["git_sha1"] else f["sha256"],
+                       "parts": [{**p, "message_id": places[f["path"], p["idx"]]} for p in f["parts"]]}
+                      for f in d["files"]]}
+
+
+def only_old_manifests(vault):
+    """The channel and the list as they are for someone who used 1.1 until now."""
+    for m in manifests(vault):
+        m.data = json.dumps(old(json.loads(m.data))).encode()
+        m.document.size = len(m.data)
+    mv.DB_FILE.unlink()
+    assert vault.run("sync") == 0
+
+
 def broken(change):
     def make(d):
         change(d)
@@ -191,6 +211,27 @@ def part(d):
     lambda d: d.pop("repo"),
 ])
 def test_a_manifest_that_is_not_right_is_skipped(archived, change, capsys):
+    bad = old(good_manifest(archived))
+    change(bad)
+    archived.tg.messages.clear()
+    post(archived, bad)
+    mv.DB_FILE.unlink()
+    assert archived.run("sync") == 0
+    assert rows() == [] and "1 manifest" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.update(manifest_version=3),
+    lambda d: d.update(repo="owner/other"),
+    lambda d: d.update(archive_id="1"),
+    lambda d: d["source"].update(license="mit"),
+    lambda d: d["storage"].update(channel=-5),
+    lambda d: d["storage"]["part_messages"].pop(),
+    lambda d: d["storage"]["part_messages"][0].update(message_id=0),
+    lambda d: d["files"][0].update(path="../evil.exe"),
+    lambda d: next(f for f in d["files"] if f["parts"])["parts"][0].update(sha256="0" * 64),
+])
+def test_a_new_manifest_that_is_not_right_is_skipped(archived, change, capsys):
     bad = good_manifest(archived)
     change(bad)
     archived.tg.messages.clear()
@@ -228,7 +269,7 @@ def test_ordinary_messages_are_ignored(archived, capsys):
 
 def test_a_manifest_cannot_change_a_known_hash(archived):
     """The version id fixes the contents, so a different hash for the same version is a lie."""
-    bad = good_manifest(archived)
+    bad = old(good_manifest(archived))
     for f in bad["files"]:
         if f["sha256"]:
             f["sha256"] = "0" * 64
@@ -236,6 +277,7 @@ def test_a_manifest_cannot_change_a_known_hash(archived):
     before = message_ids("tiny-Q4_K_M.gguf")
     post(archived, bad)
     assert archived.run("sync") == 0
+    assert len(rows()) == 1
     assert message_ids("tiny-Q4_K_M.gguf") == before
     assert archived.run("verify", 1) == 0
 
@@ -262,4 +304,134 @@ def test_history_says_where_it_came_from(other, capsys):
     capsys.readouterr()
     assert other.run("history", 1) == 0
     assert "found in the channel" in capsys.readouterr().out
-    assert CHANNEL == good_manifest(other)["channel"]
+    assert CHANNEL == good_manifest(other)["storage"]["channel"]
+
+
+# ---------------------------------------------------------------- models stored before the new manifests
+
+def test_a_model_stored_by_an_older_version_still_works(archived, tmp_path):
+    only_old_manifests(archived)
+    assert [m["status"] for m in rows()] == ["stored"]
+    assert archived.run("verify", 1) == 0
+    assert archived.run("restore", 1, tmp_path / "out") == 0
+    before = rows()
+    assert archived.run("sync") == 0
+    assert rows() == before and before[0]["status"] == "verified"
+
+
+def test_a_repair_of_an_old_model_reaches_the_other_pc(other):
+    other.run("owner/tiny", "--yes")
+    only_old_manifests(other)
+    other.second()
+    other.run("sync")
+    other.first()
+    other.tg.corrupt(message_ids("tiny-Q4_K_M.gguf")[1])
+    assert other.run("repair", 1, "--yes") == 0
+    good = message_ids("tiny-Q4_K_M.gguf")
+    other.second()
+    assert other.run("sync") == 0
+    assert message_ids("tiny-Q4_K_M.gguf") == good
+    assert other.run("verify", 1) == 0
+
+
+def test_versions_an_older_version_added_to_one_model_stay_together(model):
+    model.hub.add("owner/two", {"a-Q4_K_M.gguf": blob(mv.BLOCK, 5), "a-Q8_0.gguf": blob(2 * mv.BLOCK, 6)})
+    for name in ("a-Q4_K_M.gguf", "a-Q8_0.gguf"):
+        model.run("archive", "owner/two", "--pick", name, "--yes")
+    only_old_manifests(model)
+    [m] = rows()
+    assert m["size"] == 3 * mv.BLOCK
+    assert model.run("verify", 1) == 0
+
+
+# ---------------------------------------------------------------- the same model from both computers
+
+def test_the_same_files_stored_from_both_pcs_are_listed_once(other):
+    other.run("owner/tiny", "--yes")
+    other.second()
+    other.run("owner/tiny", "--yes")
+    for switch in (other.first, other.second):
+        switch()
+        assert other.run("sync") == 0
+        assert len(rows()) == 1 and other.run("verify", 1) == 0
+
+
+def test_a_good_copy_from_the_other_pc_is_added_when_this_one_is_damaged(other):
+    other.run("owner/tiny", "--yes")
+    other.tg.corrupt(message_ids("tiny-Q4_K_M.gguf")[1])
+    assert other.run("verify", 1) == 1
+    other.second()
+    other.run("owner/tiny", "--yes")
+    other.first()
+    assert other.run("sync") == 0
+    assert [m["status"] for m in rows()] == ["damaged", "stored"]
+    assert other.run("verify", 2) == 0
+
+
+def test_both_pcs_repairing_the_same_model_end_up_the_same(other):
+    other.run("owner/tiny", "--yes")
+    other.second()
+    other.run("sync")
+    for part_number, switch in enumerate((other.first, other.second)):      # neither hears of the other's repair
+        switch()
+        other.tg.corrupt(message_ids("tiny-Q4_K_M.gguf")[part_number])
+        assert other.run("repair", 1, "--yes") == 0
+    newest = message_ids("tiny-Q4_K_M.gguf")
+    other.first()
+    assert other.run("sync") == 0
+    assert message_ids("tiny-Q4_K_M.gguf") == newest and other.run("verify", 1) == 0
+    other.tg.corrupt(newest[0])
+    assert other.run("repair", 1, "--yes") == 0
+    assert other.run("verify", 1) == 0
+
+
+def test_a_model_added_from_its_manifest_file_is_not_added_again(archived, tmp_path):
+    file = tmp_path / "x.modelvault.json"
+    file.write_bytes(manifests(archived)[-1].data)
+    mv.DB_FILE.unlink()
+    assert archived.run("import", file) == 0
+    assert archived.run("verify", 1) == 0
+    assert archived.run("sync") == 0
+    assert [m["status"] for m in rows()] == ["verified"]
+
+
+def test_an_archive_id_used_for_another_model_is_ignored(archived):
+    import mv_catalogue
+    d = good_manifest(archived)
+    source = {**d["source"], "repo": "owner/other"}
+    copy = mv_catalogue.build_v2_manifest(d["archive_id"], d["created_at"], source, d["files"], d["storage"])
+    post(archived, copy)
+    assert archived.run("sync") == 0
+    assert [m["repo"] for m in rows()] == ["owner/tiny"]
+
+
+def test_an_unfinished_upload_of_other_files_is_left_alone(other):
+    other.hub.add("owner/two", {"a-Q4_K_M.gguf": blob(mv.BLOCK, 5), "a-Q8_0.gguf": blob(20 * mv.BLOCK, 6)})
+    other.tg.offline_from = 9
+    assert other.run("archive", "owner/two", "--pick", "a-Q8_0.gguf", "--yes") == 1
+    other.tg.offline_from = None
+    other.second()
+    other.run("archive", "owner/two", "--pick", "a-Q4_K_M.gguf", "--yes")
+    other.first()
+    assert other.run("sync") == 0
+    assert [m["status"] for m in rows()] == ["incomplete", "stored"]
+    assert other.run("owner/two", "--yes") == 0
+    assert [m["status"] for m in rows()] == ["stored", "stored"]
+    assert other.run("verify", 1) == other.run("verify", 2) == 0
+
+
+def test_a_model_that_was_posted_but_not_noted_here_is_finished(archived):
+    """The connection or the PC can stop right after the manifest was sent."""
+    import mv_catalogue
+    db = mv.open_db()
+    with db:
+        db.execute("UPDATE models SET status='incomplete', manifest_message=NULL")
+        db.execute("UPDATE archive_snapshots SET state='incomplete', manifest_sha256=NULL")
+        db.execute("DELETE FROM archive_storage_bindings")
+    db.close()
+    assert archived.run("sync") == 0
+    assert [m["status"] for m in rows()] == ["stored"]
+    assert archived.run("verify", 1) == 0
+    db = mv.open_db()
+    assert mv_catalogue.latest_binding(db, good_manifest(archived)["archive_id"])["binding_revision"] == 1
+    db.close()

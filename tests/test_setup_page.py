@@ -296,7 +296,7 @@ def test_a_port_used_by_something_else_is_explained(account, opened, monkeypatch
     other.server_close()
 
 
-def test_only_the_local_page_can_open_setup(vault, monkeypatch):
+def test_the_website_cannot_open_setup_once_telegram_is_connected(vault, monkeypatch):
     started = []
     monkeypatch.setattr(mv_web, "start_hidden", lambda *argv: started.append(argv))
     local = object.__new__(mv_web.Handler)
@@ -309,5 +309,5 @@ def test_only_the_local_page_can_open_setup(vault, monkeypatch):
     site.path = "/api/setup"
     with pytest.raises(mv_web.Refused) as refused:
         site.act({})
-    assert refused.value.status == 404
+    assert refused.value.status == 409
     assert started == []

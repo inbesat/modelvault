@@ -208,30 +208,37 @@ def _migrate_1(db: sqlite3.Connection, baseline_schema: str) -> None:
         state = m["status"]
         if state not in states:
             raise ValueError(f"unsupported legacy model status: {state!r}")
-        archive_id = str(uuid.uuid4())
-        files = []
-        for f in db.execute("SELECT * FROM files WHERE model_id=? ORDER BY id", (m["id"],)).fetchall():
-            stored = db.execute("SELECT * FROM parts WHERE file_id=? ORDER BY idx",
-                                (f["id"],)).fetchall()
-            complete = len(stored) == len(_split_parts(f["size"], f["part_size"]))
-            files.append((f, stored, complete))
-        part_count = sum(len(stored) for _, stored, _ in files)
-        total_bytes = sum(f["size"] for f, _, _ in files)
+        write_v1_snapshot(db, m)
+
+
+def write_v1_snapshot(db, m) -> None:
+    """Record what a model from a v1 manifest or an old catalogue holds now, without inventing hashes."""
+    files = []
+    for f in db.execute("SELECT * FROM files WHERE model_id=? ORDER BY id", (m["id"],)).fetchall():
+        stored = db.execute("SELECT * FROM parts WHERE file_id=? ORDER BY idx", (f["id"],)).fetchall()
+        complete = len(stored) == len(_split_parts(f["size"], f["part_size"]))
+        files.append((f, stored, complete))
+    known = snapshot_for_model(db, m["id"])
+    archive_id = known["archive_id"] if known is not None else str(uuid.uuid4())
+    totals = (len(files), sum(len(stored) for _, stored, _ in files), sum(f["size"] for f, _, _ in files),
+              m["status"], m["verified_at"] if m["status"] == "verified" else None)
+    if known is not None:
+        db.execute("UPDATE archive_snapshots SET file_count=?, part_count=?, total_bytes=?, state=?, "
+                   "last_verified_at=? WHERE archive_id=?", (*totals, archive_id))
+        db.execute("DELETE FROM archive_snapshot_files WHERE archive_id=?", (archive_id,))
+    else:
         db.execute(
             "INSERT INTO archive_snapshots(archive_id, model_id, repo, commit_id, license, "
             "source_provider, gated, created_at, manifest_version, manifest_sha256, "
             "inventory_sha256, file_count, part_count, total_bytes, state, last_verified_at, "
             "recorded_at) VALUES(?,?,?,?,?,'huggingface',NULL,?,1,NULL,NULL,?,?,?,?,?,?)",
-            (archive_id, m["id"], m["repo"], m["commit_id"], m["license"], m["created"],
-             len(files), part_count, total_bytes, state,
-             m["verified_at"] if state == "verified" else None, m["created"]))
-        for f, stored, complete in files:
-            db.execute(
-                "INSERT INTO archive_snapshot_files(archive_id, path, path_key, size, sha256, "
-                "git_sha1, part_size, part_count, parts_sha256) VALUES(?,?,?,?,?,?,?,?,?)",
-                (archive_id, f["path"], path_key(f["path"]), f["size"], f["sha256"],
-                 f["git_sha1"], f["part_size"], len(stored),
-                 parts_digest(stored) if complete else None))
+            (archive_id, m["id"], m["repo"], m["commit_id"], m["license"], m["created"], *totals, m["created"]))
+    for f, stored, complete in files:
+        db.execute(
+            "INSERT INTO archive_snapshot_files(archive_id, path, path_key, size, sha256, "
+            "git_sha1, part_size, part_count, parts_sha256) VALUES(?,?,?,?,?,?,?,?,?)",
+            (archive_id, f["path"], path_key(f["path"]), f["size"], f["sha256"],
+             f["git_sha1"], f["part_size"], len(stored), parts_digest(stored) if complete else None))
 
 
 MIGRATIONS = [(1, "catalogue_foundation", _migrate_1)]
@@ -1066,6 +1073,24 @@ def _insert_snapshot(db, *, model_id: int, archive_id: str, repo: str, commit_id
              f["git_sha1"], f["part_size"], f["part_count"], f["parts_sha256"]))
 
 
+def was_checked(db, archive_id) -> bool:
+    return db.execute("SELECT 1 FROM verification_runs WHERE archive_id=?", (archive_id,)).fetchone() is not None
+
+
+def model_row(db, info: dict, draft: int | None = None) -> int:
+    """A list entry for a manifest. An unfinished one here can be reused: it keeps its number and history."""
+    if draft is None:
+        return db.execute("INSERT INTO models(repo, commit_id, license, channel, created, status) "
+                          "VALUES(?,?,?,?,?,'stored')", (info["repo"], info["revision"], info["license"],
+                                                         info["channel"], info["created_at"])).lastrowid
+    db.execute("DELETE FROM archive_snapshots WHERE model_id=?", (draft,))
+    db.execute("DELETE FROM parts WHERE file_id IN (SELECT id FROM files WHERE model_id=?)", (draft,))
+    db.execute("DELETE FROM files WHERE model_id=?", (draft,))
+    db.execute("UPDATE models SET license=?, created=?, status='stored', verified_at=NULL WHERE id=?",
+               (info["license"], info["created_at"], draft))
+    return draft
+
+
 def import_v1_manifest(db, info: dict) -> int:
     if info.get("manifest_version") != 1:
         raise _vault_error("That isn't a version 1 manifest.")
@@ -1074,10 +1099,7 @@ def import_v1_manifest(db, info: dict) -> int:
     if db.execute("SELECT 1 FROM models WHERE repo=? AND commit_id=? AND channel=?",
                   (repo, revision, channel)).fetchone():
         raise _vault_error("That model is already in the catalogue.")
-    cur = db.execute(
-        "INSERT INTO models(repo, commit_id, license, channel, created, status) "
-        "VALUES(?,?,?,?,?,'stored')", (repo, revision, license_, channel, created))
-    model_id = cur.lastrowid
+    model_id = model_row(db, info)
     messages = {(f["path"], p["idx"]): p["message_id"]
                 for f in info["files"] for p in f["parts"]}
     _insert_manifest_rows(db, model_id, info["files"], messages)
@@ -1089,7 +1111,7 @@ def import_v1_manifest(db, info: dict) -> int:
     return model_id
 
 
-def import_v2_manifest(db, info: dict) -> int:
+def import_v2_manifest(db, info: dict, model_id: int | None = None) -> int:
     if info.get("manifest_version") != 2:
         raise _vault_error("That isn't a version 2 manifest.")
     archive_id = info["archive_id"]
@@ -1108,10 +1130,8 @@ def import_v2_manifest(db, info: dict) -> int:
     license_, channel = info["license"], info["channel"]
     created = info["created_at"]
     gated = 1 if info["gated"] else 0
-    cur = db.execute(
-        "INSERT INTO models(repo, commit_id, license, channel, created, status) "
-        "VALUES(?,?,?,?,?,'stored')", (repo, revision, license_, channel, created))
-    model_id = cur.lastrowid
+    if model_id is None:
+        model_id = model_row(db, info)
     messages = {(m["path"], m["idx"]): m["message_id"]
                 for m in info["storage"]["part_messages"]}
     _insert_manifest_rows(db, model_id, info["files"], messages)
@@ -1127,6 +1147,23 @@ def import_v2_manifest(db, info: dict) -> int:
                    supersedes_manifest_sha256=info["storage"]["supersedes_manifest_sha256"],
                    created_at=recorded)
     return model_id
+
+
+def move_binding(db, model_id: int, info: dict, message_id: int) -> None:
+    """Point a known archive at the messages in a newer manifest of it, after a repair on another computer."""
+    archive_id, storage = info["archive_id"], info["storage"]
+    db.executemany(
+        "UPDATE parts SET message_id=? WHERE idx=? AND file_id=(SELECT id FROM files WHERE model_id=? AND path=?)",
+        [(p["message_id"], p["idx"], model_id, p["path"]) for p in storage["part_messages"]])
+    # Both computers may have repaired it. The next repair has to follow the manifest used now.
+    db.execute("DELETE FROM archive_storage_bindings WHERE archive_id=? AND binding_revision>=?",
+               (archive_id, storage["binding_revision"]))
+    stamp = _now()
+    record_binding(db, archive_id, storage["channel"], storage["binding_revision"], info["manifest_sha256"],
+                   message_id, storage["supersedes_manifest_sha256"], created_at=stamp)
+    mark_snapshot_stored(db, archive_id, info["manifest_sha256"], when=stamp)
+    db.execute("UPDATE models SET status='stored', verified_at=NULL, manifest_message=? WHERE id=?",
+               (message_id, model_id))
 
 
 # ---------------------------------------------------------------- sync outbox (local only)

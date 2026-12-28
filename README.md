@@ -42,7 +42,7 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 - You can close the page during a transfer, but the PC has to stay on and awake.
 - It works on Windows, not on phones. To undo it, run `connect --remove`.
 
-**A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so click **Sync** or run `sync` to add models stored from the other one.
+**A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so click **Sync** or run `sync` to add models stored from the other one. Keep both PCs on the same version: 1.1.0 and older can't read models stored by a newer one.
 
 ## The Windows setup file
 

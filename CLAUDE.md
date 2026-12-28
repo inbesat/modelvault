@@ -44,7 +44,10 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - Improve `modelvault.py`; do not rewrite it. New features go in small modules beside it.
   `mv_watch` check, history, repair; `mv_search` search and marks; `mv_copies` mirror, export and
   reading from any copy; `mv_web` + `web/` local page; `mv_schedule` daily check;
-  `mv_connect` the website's Connect button; `mv_sync` adds models other PCs stored in the channel.
+  `mv_connect` the website's Connect button; `mv_sync` adds models other PCs stored in the channel;
+  `mv_catalogue` upgrades the local database and reads and writes manifests (version 1 up to 1.1.0, version 2 after).
+- `supabase/` and `docs/architecture/` came with pull request 1. Nothing connects to Supabase, and creating a hosted
+  project needs the owner's go-ahead. Where those documents say the website can't open setup or sync, this file wins.
 - On 27 December 2026 the owner approved a public website, listed under "Not now" in the PDF. It is `web/`
   as static files. All work happens on the visitor's own PC through `mv_connect`. Putting it online still
   needs the owner's go-ahead. Remote workers are still "Not now".
