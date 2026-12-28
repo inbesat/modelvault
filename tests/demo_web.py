@@ -5,21 +5,20 @@
 import json
 import os
 import sys
-import tempfile
 from argparse import Namespace
 from pathlib import Path
 
-os.environ["MODELVAULT_HOME"] = tempfile.mkdtemp(prefix="modelvault-demo-")
-os.environ.setdefault("FAKE_PAUSE", "0.4")
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
+import isolated
+
+isolated.new_home("demo")      # before modelvault is loaded
+os.environ.setdefault("FAKE_PAUSE", "0.4")
 
 import modelvault as mv
 import mv_web
 from fake_cli import install
 
-# A demo writes made-up settings, so it must never run on a real vault.
-if mv.HOME != Path(os.environ["MODELVAULT_HOME"]):
-    sys.exit(f"Stopped: ModelVault was loaded before the demo's own folder was set, and would have used {mv.HOME}.")
+isolated.check(mv.HOME)
 
 if __name__ == "__main__":
     mv.CONFIG.write_text(json.dumps({"api_id": 1, "api_hash": "fake", "channel": -1001}), "utf-8")

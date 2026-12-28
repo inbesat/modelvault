@@ -9,16 +9,17 @@ Add --new to start without Telegram and try the setup page. tests/fake_login.py 
 import json
 import os
 import sys
-import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).parent
-os.environ["MODELVAULT_HOME"] = tempfile.mkdtemp(prefix="modelvault-site-demo-")
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+import isolated
+
+isolated.new_home("site-demo")      # before modelvault is loaded
 os.environ["FAKE_SITE_PORT"] = HELPER = "8491"      # not 8391, where the real ModelVault may be running
 os.environ.setdefault("FAKE_PAUSE", "0.4")
-sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 import modelvault as mv
 import mv_connect
@@ -62,9 +63,7 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-# A demo writes made-up settings, so it must never run on a real vault.
-if mv.HOME != Path(os.environ["MODELVAULT_HOME"]):
-    sys.exit(f"Stopped: ModelVault was loaded before the demo's own folder was set, and would have used {mv.HOME}.")
+isolated.check(mv.HOME)
 
 if __name__ == "__main__":
     if "--new" not in sys.argv:

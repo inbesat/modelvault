@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
 
+import isolated
 import modelvault as mv
 from fake_github import FakeGitHub
 from fake_login import FakeLogin
@@ -69,6 +70,7 @@ def ask_github(request):
 
 def install() -> None:
     """Point ModelVault at the fakes for the rest of this process."""
+    isolated.check(mv.HOME)
     hub, tg = make_hub(), FakeTelegram()
     if STORE.exists():
         tg.messages = pickle.loads(STORE.read_bytes())
