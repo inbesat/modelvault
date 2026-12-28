@@ -15,10 +15,12 @@ from pathlib import Path
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
 
 import modelvault as mv
+from fake_github import FakeGitHub
 from fake_login import FakeLogin
 from fakes import FakeHub, FakeTelegram, yield_to_loop
 
 STORE = mv.HOME / "fake-channel.bin"
+PUBLIC = mv.HOME / "fake-github.bin"
 MB = 1_000_000
 
 
@@ -56,6 +58,15 @@ def make_hub() -> FakeHub:
     return hub
 
 
+def ask_github(request):
+    """One fake GitHub for every process, kept in a file between requests."""
+    github = pickle.loads(PUBLIC.read_bytes()) if PUBLIC.exists() else FakeGitHub()
+    reply = github.handle(request)
+    github.requests.clear()
+    PUBLIC.write_bytes(pickle.dumps(github))
+    return reply
+
+
 def install() -> None:
     """Point ModelVault at the fakes for the rest of this process."""
     hub, tg = make_hub(), FakeTelegram()
@@ -77,7 +88,10 @@ def install() -> None:
     mv.PART_SIZE = 3 * mv.BLOCK
     mv.TelegramClient = FakeLogin
     mv.connect, mv.HfApi, mv.get_token = connect, lambda: hub, lambda: None
-    mv.httpx.AsyncClient = lambda **kw: real_client(transport=mv.httpx.MockTransport(hub.handle), **kw)
+
+    def internet(request):
+        return ask_github(request) if request.url.host.endswith("github.com") else hub.handle(request)
+    mv.httpx.AsyncClient = lambda **kw: real_client(transport=mv.httpx.MockTransport(internet), **kw)
     asyncio.sleep = lambda _s: yield_to_loop(0)
 
 

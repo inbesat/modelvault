@@ -1,6 +1,7 @@
 """The website's Connect button: who may use this computer, and for what."""
 import json
 import os
+import pickle
 import threading
 import time
 from pathlib import Path
@@ -9,7 +10,9 @@ import pytest
 
 import modelvault as mv
 import mv_connect
+import mv_publish
 import mv_web
+from fake_github import KEY, REPO
 from test_web import ARCHIVE, ROOT, Page
 
 SITE = "https://vault.example"
@@ -568,3 +571,69 @@ def test_a_hidden_helper_starts_and_can_stop_a_transfer(vault, monkeypatch):
         process.wait(10)
     finally:
         process.kill()
+
+
+# ---------------------------------------------------------------- making a model public
+
+PUBLISH = {"action": "publish", "id": 1}
+
+
+@pytest.fixture
+def publisher(helper):
+    mv_publish.save_settings(REPO, KEY)
+    assert helper.post("/api/jobs", {**ARCHIVE, "picks": ["tiny-Q4_K_M.gguf"]})[0] == 200
+    assert helper.wait()["state"] == "done"
+    helper.vault.shown.clear()
+    return helper
+
+
+def public_repo():
+    return pickle.loads((mv.HOME / "fake-github.bin").read_bytes())
+
+
+def test_the_site_can_publish_only_after_a_yes_on_the_pc(publisher):
+    publisher.vault.answer = False
+    status, reply = publisher.post("/api/jobs", PUBLISH)
+    assert status == 409 and "nothing was published" in reply["error"]
+    assert not (mv.HOME / "fake-github.bin").exists()
+    publisher.vault.answer = True
+    assert publisher.post("/api/jobs", PUBLISH)[0] == 200
+    assert publisher.wait()["state"] == "done"
+    [question] = set(publisher.vault.shown)
+    assert "public" in question and REPO in question and "Anyone" in question
+    assert [m["repo"] for m in public_repo().listed] == ["owner/tiny-abliterated"]
+
+
+def test_the_site_can_take_a_model_down_after_a_yes(publisher):
+    publisher.post("/api/jobs", PUBLISH)
+    publisher.wait()
+    publisher.vault.answer = False
+    assert publisher.post("/api/jobs", {"action": "unpublish", "id": 1})[0] == 409
+    assert len(public_repo().listed) == 1
+    publisher.vault.answer = True
+    assert publisher.post("/api/jobs", {"action": "unpublish", "id": 1})[0] == 200
+    assert publisher.wait()["state"] == "done"
+    assert public_repo().listed == [] and not public_repo().releases
+
+
+def test_a_model_that_may_not_be_public_isnt_even_asked_about(publisher):
+    db = mv.open_db()
+    with db:
+        db.execute("UPDATE models SET license='llama3.1'")
+    db.close()
+    status, reply = publisher.post("/api/jobs", PUBLISH)
+    assert status == 409 and "licence" in reply["error"] and publisher.vault.shown == []
+
+
+def test_the_site_can_open_the_key_page_only_once(helper):
+    before = len(helper.vault.started)
+    assert helper.post("/api/github", {})[0] == 200
+    assert len(helper.vault.started) == before + 1
+    mv_publish.save_settings(REPO, KEY)
+    assert helper.post("/api/github", {})[0] == 409
+
+
+def test_what_is_public_never_includes_the_key(publisher):
+    status, now = publisher.get("/api/publishing")
+    assert status == 200 and now["ready"] and now["repo"] == REPO and now["public"] == []
+    assert KEY not in json.dumps(now)

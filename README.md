@@ -35,7 +35,8 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 **Find models** searches every public model on Hugging Face, on the website and on the local page. The icon beside a model copies its link, and **Store** opens its versions. Searching works before you connect, and on a phone.
 
-- The website can store, continue, verify, sync, list and search. It can't delete, replace or repair anything.
+- The website can store, continue, verify, sync, list and search. It can't delete, replace or repair anything in your channel.
+- **Make it public** and **Take it down** on a model's page are described below. ModelVault asks on the PC each time.
 - **Sync** adds models that another PC stored in the channel to this PC's list. It only reads the channel. Models that are still uploading appear after they finish.
 - **Download** saves a stored model to `ModelVault` in this PC's Downloads folder and checks every file. ModelVault asks on the PC each time and shows the size, the free space and the folder. The website can't choose the folder or replace files that are already there. To use another folder, open the local page or run `restore`.
 - ModelVault runs in the background with no window. It closes when you click **Disconnect**, or after 15 minutes without use. It never closes during a transfer.
@@ -86,12 +87,45 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 | `python modelvault.py schedule` | Adds a daily `check` to Windows Task Scheduler. Asks first |
 | `python modelvault.py sync` | Adds models that another PC stored in the channel |
 | `python modelvault.py import <manifest>` | Adds a model back to the catalogue |
+| `python modelvault.py publish <number>` | Makes a stored model public on GitHub. Shows the size and licence, then asks |
+| `python modelvault.py unpublish <number>` | Takes a public model down again. Asks first |
+| `python modelvault.py published` | Lists the public models |
 | `python modelvault.py setup` | Connects Telegram |
+| `python modelvault.py setup --github` | Chooses the public GitHub repo for `publish` |
 | `python modelvault.py selftest` | Tests the connection with dummy data |
 
 If a transfer stops, run the same command again. Finished parts are kept.
 
 `mirror` needs a Hugging Face token with write access. Log in with `.venv\Scripts\hf auth login`.
+
+## Making models public
+
+Everything you store stays private in Telegram. `publish` copies one model from there to a public GitHub repo, where anyone can download it without an account. It is streamed through memory, like archiving, and only becomes public once GitHub's checksum of every file matches yours. `unpublish` deletes the public copy and keeps the private one.
+
+Set it up once on each PC:
+
+1. Make an empty public repo on GitHub. It should hold nothing but models. ModelVault keeps the list of them there, in `models.json`.
+2. Run `.venv\Scripts\python modelvault.py setup --github`, or choose **Set up publishing** on a model's page.
+3. The page that opens explains how to make a key that can only change that one repo. Paste it there, never into a chat.
+
+The key is encrypted for your Windows account and only sent to GitHub. Make a separate key for each PC, so you can cancel one without stopping the other. Every PC with a key for the repo can take down any model in it.
+
+- **ModelVault refuses models that were gated**, that Hugging Face disabled, or whose licence isn't on its short list of licences that clearly allow sharing, such as Apache 2.0 and MIT. Llama and Gemma licences add conditions, so those models are refused too.
+- Files over 1.89 GB are published in parts, because GitHub allows less than 2 GB per file. The download site gives visitors a command that joins and checks them.
+- A model can have up to 1000 files and parts. GitHub sets no limit on total size or downloads for releases, but it can take down a repo or restrict an account, for example after a complaint.
+- Publishing uses twice the model's size in data: once down from Telegram, once up to GitHub.
+
+### The public download site
+
+`public-site` is a separate website for visitors. It reads `models.json` from the models repo and links to the files on GitHub. It never connects to ModelVault or Telegram, and doesn't mention them.
+
+Copy `public-site/config.example.json` to `public-site/config.json` and fill in the site's name and the address of your list. Git ignores that file, because it names the account with the models. Then put the folder on any static host, as its own project. On Vercel, run this inside `public-site`:
+
+```powershell
+vercel deploy --prod
+```
+
+A model shows up a few minutes after publishing, because GitHub keeps the old list for a while.
 
 ## Recovery
 
@@ -121,7 +155,7 @@ Your settings and catalogue are in the `.modelvault` folder in your user folder.
 ## Keeping it private
 
 - Anyone who has the `.modelvault` folder can use your Telegram login. Don't share it, sync it or commit it. The API hash in it is encrypted for your Windows account, but Telegram's session file isn't.
-- Keep the channel private.
+- Keep the channel private. `publish` never shares it: only the model's files, their names, sizes and checksums become public.
 - The web page only listens on this computer, and its link stops working when you close the terminal window.
 - The Connect button only answers the one website you named in `connect`, and only browsers you allowed. Whoever can change that website could store models in your channel, so protect the account that hosts it.
 
@@ -132,4 +166,4 @@ Your settings and catalogue are in the `.modelvault` folder in your user folder.
 .venv\Scripts\python -m pytest
 ```
 
-The tests use fake versions of Telegram and Hugging Face and never touch the real ones. To see the web page on fake data, run `.venv\Scripts\python tests\demo_web.py`. For the website with its Connect button, run `tests\demo_site.py`.
+The tests use fake versions of Telegram, Hugging Face and GitHub and never touch the real ones. To see the web page on fake data, run `.venv\Scripts\python tests\demo_web.py`. For the website with its Connect button, run `tests\demo_site.py`. For the public download site, run `tests\demo_public.py`.

@@ -18,6 +18,9 @@ this computer's disk unless you run `restore`.
     python modelvault.py export <number> <drive>  checked second copy on an external drive
     python modelvault.py mirror <number>       private second copy on Hugging Face
     python modelvault.py copies <number>       check the second copies
+    python modelvault.py publish <number>      let anyone download it, from a public GitHub repo
+    python modelvault.py unpublish <number>    take it down again
+    python modelvault.py published             what is public
     python modelvault.py search [words]        find abliterated models
     python modelvault.py mark <link>           mark as important (also: unmark, marks)
     python modelvault.py web                   the same things on a local web page
@@ -894,6 +897,8 @@ async def use_channel(client, app: dict, channel: int) -> None:
 
 def cmd_setup(args):
     HOME.mkdir(parents=True, exist_ok=True)
+    if args.github:
+        return later("mv_setup_github", "cmd_github_page")(args)
     return later("mv_setup", "cmd_setup_page")(args) if args.web else setup_in_terminal()
 
 
@@ -1447,6 +1452,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("setup")
     s.add_argument("--web", action="store_true", help="answer the questions on a page in the browser")
+    s.add_argument("--github", action="store_true", help="choose the public GitHub repo for `publish`, on a page in the browser")
     s.set_defaults(run=cmd_setup)
     s = sub.add_parser("selftest")
     s.add_argument("--mb", type=int, default=100, help="size of the dummy file (default 100)")
@@ -1483,6 +1489,15 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("copies")
     s.add_argument("model")
     s.set_defaults(run=later("mv_copies", "cmd_copies"))
+    s = sub.add_parser("publish")
+    s.add_argument("model")
+    s.add_argument("--yes", action="store_true", help="publish without asking")
+    s.set_defaults(run=later("mv_publish", "cmd_publish"))
+    s = sub.add_parser("unpublish")
+    s.add_argument("model", help="its number, or the name `published` shows")
+    s.add_argument("--yes", action="store_true", help="take it down without asking")
+    s.set_defaults(run=later("mv_publish", "cmd_unpublish"))
+    sub.add_parser("published").set_defaults(run=later("mv_publish", "cmd_published"))
     s = sub.add_parser("check")
     s.add_argument("model", nargs="?", help="one model, or leave out for all")
     s.set_defaults(run=later("mv_watch", "cmd_check"))
@@ -1530,7 +1545,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
             "check", "history", "repair", "search", "mark", "unmark", "marks",
-            "export", "mirror", "copies", "web", "connect", "open", "schedule", "sync"}
+            "export", "mirror", "copies", "web", "connect", "open", "schedule", "sync",
+            "publish", "unpublish", "published"}
 
 
 def main(argv: list[str] | None = None) -> int:

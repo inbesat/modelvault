@@ -1,5 +1,6 @@
 import http.client
 import json
+import pickle
 import re
 import threading
 import time
@@ -8,7 +9,9 @@ from pathlib import Path
 import pytest
 
 import modelvault as mv
+import mv_publish
 import mv_web
+from fake_github import KEY, REPO
 
 ROOT = Path(__file__).parent
 WEIGHTS = "tiny-Q4_K_M.gguf"
@@ -323,3 +326,15 @@ def test_a_taken_port_is_explained(page):
 def test_the_result_is_shown_without_terminal_instructions(stored):
     message = stored.get("/api/job")[1]["job"]["message"]
     assert message.startswith("Stored as number 1") and "modelvault.py" not in message
+
+
+def test_a_model_can_be_made_public_and_taken_down(stored):
+    assert stored.get("/api/publishing")[1] == {"ready": False, "repo": None, "public": [], "blocked": {}, "problem": None}
+    mv_publish.save_settings(REPO, KEY)
+    assert stored.post("/api/jobs", {"action": "publish", "id": 1})[0] == 200
+    assert stored.wait()["state"] == "done"
+    [public] = pickle.loads((mv.HOME / "fake-github.bin").read_bytes()).listed
+    assert public["repo"] == "owner/tiny-abliterated"
+    assert "made public" in [e["word"] for e in stored.get("/api/model?id=1")[1]["timeline"]]
+    assert stored.post("/api/jobs", {"action": "unpublish", "id": 1})[0] == 200
+    assert stored.wait()["state"] == "done"

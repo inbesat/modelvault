@@ -72,6 +72,10 @@ class Setup:
         finally:
             self.busy.release()
 
+    @property
+    def finished(self) -> bool:
+        return self.step == "done"
+
     def view(self) -> dict:
         return {"step": self.step, "saved": self.app is not None, "name": self.name, "bot": self.bot,
                 "channels": [{"id": str(i), "title": title} for i, title in self.channels.items()],
@@ -176,11 +180,9 @@ class Setup:
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
-STEPS = ("use", "login", "code", "password", "look", "channel", "create")
-
-
 class SetupHandler(mv_web.Handler):
     files = FILES
+    steps = ("use", "login", "code", "password", "look", "channel", "create")
     expired = "This page is from an earlier session. Open the ModelVault setup again."
 
     @property
@@ -194,18 +196,18 @@ class SetupHandler(mv_web.Handler):
 
     def act(self, body: dict) -> dict:
         step = self.path.removeprefix("/api/")
-        if step not in STEPS:
+        if step not in self.steps:
             raise Refused(404, "Nothing here.")
         return self.server.setup.run(getattr(self.server.setup, step), body)
 
 
 class SetupServer(mv_web.Server):
-    def __init__(self, port: int):
-        super().__init__(port, SetupHandler)
-        self.setup, self.last_used, self.closing = Setup(), time.monotonic(), False
+    def __init__(self, port: int, handler=SetupHandler, setup=None):
+        super().__init__(port, handler)
+        self.setup, self.last_used, self.closing = setup or Setup(), time.monotonic(), False
 
     def service_actions(self) -> None:
-        limit = FINISHED_SECONDS if self.setup.step == "done" else IDLE_SECONDS
+        limit = FINISHED_SECONDS if self.setup.finished else IDLE_SECONDS
         if not self.closing and time.monotonic() - self.last_used >= limit:
             self.closing = True      # shutdown() waits for this loop, so it can't be called from it
             threading.Thread(target=self.shutdown, daemon=True).start()
@@ -217,19 +219,20 @@ def address(server) -> str:
     return f"http://127.0.0.1:{server.server_address[1]}/#token={server.token}"
 
 
-def note():
-    return mv.HOME / "setup-page.json"
+def note(port: int):
+    return mv.HOME / f"setup-page-{port}.json"
 
 
 def remember(server) -> None:
     """So that opening the setup twice shows the same page instead of starting a second login."""
-    note().write_text(json.dumps({"port": server.server_address[1], "address": address(server)}), "utf-8")
+    port = server.server_address[1]
+    note(port).write_text(json.dumps({"port": port, "address": address(server)}), "utf-8")
 
 
-def already_open() -> str | None:
+def already_open(port: int) -> str | None:
     try:
-        saved = json.loads(note().read_text("utf-8"))
-        return saved["address"] if saved["port"] == PORT else None
+        saved = json.loads(note(port).read_text("utf-8"))
+        return saved["address"] if saved["port"] == port else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -242,13 +245,18 @@ def show(page: str) -> None:
 
 
 def cmd_setup_page(_args) -> None:
+    serve_page(PORT, SetupServer)
+
+
+def serve_page(port: int, make_server) -> None:
+    """Show a setup page until it is finished or nobody has used it for a while."""
     try:
-        server = SetupServer(PORT)
+        server = make_server(port)
     except OSError:
-        if page := already_open():
+        if page := already_open(port):
             show(page)
             return
-        problem = f"Port {PORT} is already in use by another program, so the setup page can't open."
+        problem = f"Port {port} is already in use by another program, so the setup page can't open."
         if sys.stdout is None:       # started from the Start menu, where there is no window to print in
             mv_connect.tell_owner(problem)
         raise mv.VaultError(problem)
@@ -257,6 +265,6 @@ def cmd_setup_page(_args) -> None:
         show(address(server))
         server.serve_forever()
     finally:
-        note().unlink(missing_ok=True)
+        note(server.server_address[1]).unlink(missing_ok=True)
         server.setup.close()
         server.server_close()

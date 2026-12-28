@@ -25,3 +25,6 @@ htmlcov/
 # The Windows setup file and what it is made from
 build/
 dist/
+
+# Names the account that holds the public models, so it stays on the PC that publishes the site
+public-site/config.json

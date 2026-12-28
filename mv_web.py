@@ -22,6 +22,7 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qs, urlsplit
 
 import modelvault as mv
+import mv_publish
 import mv_search
 import mv_watch
 
@@ -31,7 +32,7 @@ FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
 BODY_LIMIT = 100_000
-FEATURES = ["sync", "download"]      # the website may be newer than the ModelVault on this computer
+FEATURES = ["sync", "download", "publish"]      # the website may be newer than the ModelVault on this computer
 # As options, because the Python that comes with the Windows setup file ignores PYTHON... variables.
 PYTHON_OPTIONS = ["-u", "-X", "utf8"]
 HEADERS = {
@@ -158,7 +159,8 @@ def job_command(db, body: dict) -> tuple[str, list[str]]:
                                      *(f"--pick={p}" for p in picks)]
     if action == "sync":
         return "Reading the channel", ["sync"]
-    need(action in ("continue", "verify", "check", "repair", "copies", "restore", "export"), "Unknown action.")
+    need(action in ("continue", "verify", "check", "repair", "copies", "restore", "export", "publish", "unpublish"),
+         "Unknown action.")
     m = known_model(db, body)
     name, number = m["repo"], str(m["id"])
     if action == "continue":
@@ -168,6 +170,8 @@ def job_command(db, body: dict) -> tuple[str, list[str]]:
         replace = ["--replace"] if body.get("replace") is True else []
         title = "Restoring" if action == "restore" else "Copying to a drive:"
         return f"{title} {name}", [action, number, chosen_folder(body), *replace]
+    if action in ("publish", "unpublish"):       # the page has already asked
+        return f"Making {name} public" if action == "publish" else f"Taking down {name}", [action, number, "--yes"]
     titles = {"verify": "Verifying", "check": "Checking the original of", "repair": "Repairing",
               "copies": "Checking second copies of"}
     return f"{titles[action]} {name}", [action, number, *(["--yes"] if action == "repair" else [])]
@@ -233,6 +237,14 @@ def get_card(query) -> dict:
     return {"text": None if card is None else mv_search.card_text(card).strip()}
 
 
+def get_publishing(_query) -> dict:
+    db = mv.open_db()
+    try:
+        return mv_publish.state(db)
+    finally:
+        db.close()
+
+
 def post_mark(body) -> dict:
     need(isinstance(body.get("repo"), str) and isinstance(body.get("important"), bool), "Which model?")
     db = mv.open_db()
@@ -244,7 +256,7 @@ def post_mark(body) -> dict:
 
 
 GETS = {"/api/vault": get_vault, "/api/model": get_model, "/api/inspect": get_inspect,
-        "/api/evidence": get_evidence, "/api/card": get_card}
+        "/api/evidence": get_evidence, "/api/card": get_card, "/api/publishing": get_publishing}
 
 
 # ---------------------------------------------------------------- server
@@ -372,6 +384,9 @@ class Handler(BaseHTTPRequestHandler):
             return post_mark(body)
         if self.path == "/api/setup":
             start_hidden("setup", "--web")
+            return {}
+        if self.path == "/api/github":
+            start_hidden("setup", "--github")
             return {}
         raise Refused(404, "Nothing here.")
 

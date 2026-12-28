@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Set up publishing - ModelVault</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/github.js" defer></script>
+</head>
+<body class="setup">
+  <header><span class="name">ModelVault</span></header>
+  <main>
+    <noscript><p>This page needs JavaScript.</p></noscript>
+    <h1 id="title" tabindex="-1">Set up publishing</h1>
+    <p id="problem" class="bad" role="alert"></p>
+    <p id="wait" class="muted" role="status">Loading...</p>
+
+    <form id="form" hidden>
+      <p>Models you publish go to a public GitHub repo, where anyone can download them. Everything else stays in your private channel.</p>
+      <div class="field"><label for="repo">Address of the public repo</label>
+        <input type="text" id="repo" name="repo" autocomplete="off" spellcheck="false" placeholder="https://github.com/name/models" required></div>
+      <div class="field"><label for="key">Key for that repo</label>
+        <input type="password" id="key" name="key" autocomplete="off"></div>
+      <details open><summary>How do I make the key?</summary>
+        <ol class="steps">
+          <li>Log in to GitHub as the account that owns the repo.</li>
+          <li><a id="make" href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Open GitHub's page for a new key</a>.
+            The name, the time and the permission are filled in.</li>
+          <li>Under <strong>Repository access</strong>, choose <strong>Only select repositories</strong> and pick only the models repo.</li>
+          <li>Check that <strong>Contents</strong> says <strong>Read and write</strong>, then choose <strong>Generate token</strong> and copy it here.</li>
+        </ol>
+        <p>Make a separate key for each PC. If one leaks, you can cancel it on GitHub without stopping the other.</p></details>
+      <div class="next"><button class="main">Save</button>
+        <p>The key is kept on this PC and only sent to GitHub.</p></div>
+    </form>
+
+    <div id="done" hidden>
+      <p>Models you publish from this PC go to <a id="link" target="_blank" rel="noopener noreferrer"></a>.</p>
+      <p id="expires" hidden></p>
+      <p>You can close this page and go back to ModelVault.</p>
+      <div class="next"><button type="button" id="change">Change the repo or key</button>
+        <button type="button" id="remove">Remove the key from this PC</button></div>
+    </div>
+  </main>
+  <footer><p>This page runs on this PC only.</p></footer>
+</body>
+</html>

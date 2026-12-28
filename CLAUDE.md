@@ -45,6 +45,7 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
   `mv_watch` check, history, repair; `mv_search` search and marks; `mv_copies` mirror, export and
   reading from any copy; `mv_web` + `web/` local page; `mv_schedule` daily check;
   `mv_connect` the website's Connect button; `mv_sync` adds models other PCs stored in the channel;
+  `mv_publish` makes a model public on GitHub and takes it down; `mv_setup_github` the page for its repo and key;
   `mv_catalogue` upgrades the local database and reads and writes manifests (version 1 up to 1.1.0, version 2 after).
 - `supabase/` and `docs/architecture/` came with pull request 1. Nothing connects to Supabase, and creating a hosted
   project needs the owner's go-ahead. Where those documents say the website can't open setup or sync, this file wins.
@@ -58,14 +59,22 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
   verify, sync and look things up. Keep `ACTIONS` in `mv_connect.py` that short.
 - On 27 December 2026 the owner approved downloading a stored model from the website. The helper asks on the PC every
   time and picks the folder itself. Never let the website choose the folder or replace files.
+- On 28 December 2026 the owner chose a public download site with the models themselves, where the PDF planned a page
+  without weights. `publish` copies a model from Telegram to releases of one public GitHub repo on a separate account.
+  `public-site/` reads that repo's `models.json`. Publishing a model or putting the site online needs the owner's go-ahead.
+- Never write the name of the models repo or its account into this repo, which is public. It belongs in the PC's settings
+  and in `public-site/config.json`, which Git ignores. `public-site/` and the models repo must never mention ModelVault,
+  the owner's main account or Telegram.
+- `publish` refuses gated models and licences outside `SHAREABLE`. Don't add a way around that.
+- The website may ask to publish or take down a model, but the helper asks on the PC every time.
 - On 27 December 2026 the owner approved a Telegram setup page and a Windows setup file. `mv_setup.py` serves
   `setup-page/` on 127.0.0.1 only. Never put boxes for login details in `web/`, which is public. The owner may type
   login details there as well as in the terminal, but still never in the chat.
 - `installer/build.py` makes `dist/ModelVault-Setup.exe`. Publishing it needs the owner's go-ahead. After changing
   `requirements.txt`, update `installer/packages.txt` too. The Python inside ignores `PYTHON...` variables.
 - `tests/demo_web.py` shows the local page on fake data, `tests/demo_site.py` the website,
-  and with `--new` the Telegram setup page.
+  and with `--new` the Telegram setup page. `tests/demo_public.py` shows the public site.
 - Set up: `python -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements-dev.txt`
 - Test: `.venv\Scripts\python -m pytest`
-- Tests use the fake Telegram and Hugging Face in `tests/fakes.py`, with
+- Tests use the fake Telegram and Hugging Face in `tests/fakes.py` and GitHub in `tests/fake_github.py`, with
   `MODELVAULT_HOME` pointing at a temp folder. They must never reach the real network.

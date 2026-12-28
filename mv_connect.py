@@ -3,7 +3,8 @@
 A website can't start programs, so `connect` teaches Windows the modelvault:// link once.
 The site's button opens that link, the owner allows it, and a small server with no window
 answers on 127.0.0.1. It only answers that site, and only to store, verify, sync and look things up.
-It can also save a stored model to the Downloads folder, but asks on this computer every time.
+It can also save a stored model to the Downloads folder, make it public or take it down, but asks on this
+computer every time.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import modelvault as mv
+import mv_publish
 import mv_web
 
 try:
@@ -31,7 +33,7 @@ except ImportError:
 PORT = 8391                      # web/app.js and web/vercel.json name it too
 IDLE_SECONDS = 15 * 60           # an open page asks more often than this
 KEY = r"Software\Classes\modelvault"
-ACTIONS = ("archive", "continue", "verify", "sync")      # "restore" is separate, because it asks first
+ACTIONS = ("archive", "continue", "verify", "sync")      # restore, publish and unpublish are separate, because they ask first
 COPY_KINDS = {"drive": "External drive copy", "mirror": "Private Hugging Face copy"}
 COPY_STATUSES = ("ready", "pending", "partial", "damaged")
 
@@ -106,8 +108,8 @@ def cmd_connect(args) -> None:
             for name, value in values.items():
                 winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
     print(f"Ready. Open {site} on this computer and click Connect to PC.\n"
-          "Only that website can use ModelVault here. It can't delete or replace anything, and ModelVault asks you "
-          "before it saves a model on this computer.\n"
+          "Only that website can use ModelVault here. It can't delete or replace anything in your channel, and ModelVault "
+          "asks you before it saves a model on this computer, makes one public or takes one down.\n"
           "To undo this: python modelvault.py connect --remove")
     if not mv.CONFIG.exists():
         print("Telegram isn't connected on this computer yet. Run: python modelvault.py setup")
@@ -180,8 +182,8 @@ def cmd_open(args) -> int:
     if code not in now["allowed"]:
         if not ask_owner(f"Allow {now['site']} to use ModelVault on this computer?\n\n"
                          "It can store Hugging Face models in your Telegram channel, verify them and list them. "
-                         "It can't delete or replace anything, and ModelVault asks you again before it saves a "
-                         "model on this computer.\n\n"
+                         "It can't delete or replace anything in your channel, and ModelVault asks you again before it "
+                         "saves a model on this computer, makes one public or takes one down.\n\n"
                          "Choose No if you didn't just click Connect to PC."):
             return 1
         save_settings({**now, "allowed": [*now["allowed"], code][-10:]})
@@ -255,10 +257,13 @@ class SiteHandler(mv_web.Handler):
             self.send_header(name, value)
         self.end_headers()
 
-    def download(self, body: dict) -> None:
-        """Save a stored model on this computer. The site only names it: the folder is chosen here."""
+    def free(self) -> None:
         if self.server.jobs.busy():
             raise mv_web.Refused(409, "Something is already running. Wait for it to finish, or stop it first.")
+
+    def download(self, body: dict) -> None:
+        """Save a stored model on this computer. The site only names it: the folder is chosen here."""
+        self.free()
         db = mv.open_db()
         try:
             m = mv_web.known_model(db, body)
@@ -266,16 +271,41 @@ class SiteHandler(mv_web.Handler):
             size, folder = sum(f["size"] for f in mv.model_files(db, m["id"])), download_folder(db, m)
         finally:
             db.close()
+        drive = folder.anchor
+        room = f" ({drive} has {mv.human(shutil.disk_usage(drive).free)} free)" if os.path.exists(drive) else ""
+        self.start_if_allowed(f"Download {m['repo']} to this computer?\n\n"
+                              f"Size: {mv.human(size)}{room}\nFolder: {mv.restore_folder(str(folder), m)}\n\n"
+                              "Choose No if you didn't just click Download on the website.", "nothing was downloaded",
+                              f"Downloading {m['repo']}", ["restore", str(m["id"]), str(folder)])
+
+    def publishing(self, body: dict) -> None:
+        """Make a stored model public, or take it down."""
+        self.free()
+        db = mv.open_db()
+        try:
+            title, argv = mv_web.job_command(db, body)
+            m = mv_web.known_model(db, body)
+            size, cfg = mv_publish.describe(db, m)["size"], mv_publish.load_settings()
+            if body["action"] == "publish" and (reason := mv_publish.refusal(db, m)):
+                raise mv_web.Refused(409, f"This model can't be made public. {reason}")
+        finally:
+            db.close()
+        if body["action"] == "publish":
+            question, no = (f"Make {m['repo']} public?\n\nAnyone will be able to download it from {cfg['repo']} on GitHub.\n"
+                            f"Size: {mv.human(size)}, downloaded from Telegram and uploaded again."), "nothing was published"
+        else:
+            question, no = (f"Take down {m['repo']}?\n\nIt will be deleted from {cfg['repo']} on GitHub. "
+                            "Your private copy in Telegram stays."), "nothing was taken down"
+        self.start_if_allowed(f"{question}\n\nChoose No if you didn't just click this on the website.", no, title, argv)
+
+    def start_if_allowed(self, question: str, no: str, title: str, argv: list[str]) -> None:
+        """Ask on this computer, and only start the command after a yes."""
         if not self.server.asking.acquire(blocking=False):
             raise mv_web.Refused(409, "ModelVault is already showing a question on this PC. Answer that one first.")
         try:
-            drive = folder.anchor
-            free = f" ({drive} has {mv.human(shutil.disk_usage(drive).free)} free)" if os.path.exists(drive) else ""
-            if not ask_owner(f"Download {m['repo']} to this computer?\n\n"
-                             f"Size: {mv.human(size)}{free}\nFolder: {mv.restore_folder(str(folder), m)}\n\n"
-                             "Choose No if you didn't just click Download on the website."):
-                raise mv_web.Refused(409, "You chose No on this PC, so nothing was downloaded.")
-            self.server.jobs.start(f"Downloading {m['repo']}", ["restore", str(m["id"]), str(folder)])
+            if not ask_owner(question):
+                raise mv_web.Refused(409, f"You chose No on this PC, so {no}.")
+            self.server.jobs.start(title, argv)
         finally:
             self.server.last_used = time.monotonic()
             self.server.asking.release()
@@ -292,12 +322,19 @@ class SiteHandler(mv_web.Handler):
             if body.get("action") == "restore":
                 self.download(body)
                 return {}
+            if body.get("action") in ("publish", "unpublish"):
+                self.publishing(body)
+                return {}
             if body.get("action") not in ACTIONS:
                 raise mv_web.Refused(403, "The website can't do that. Use the terminal on this computer.")
             return super().act(body)
         if self.path == "/api/setup":      # the page's Connect Telegram button, which opens setup on this computer
             if mv_web.telegram_ready():
                 raise mv_web.Refused(409, "Telegram is already connected on this PC.")
+            return super().act(body)
+        if self.path == "/api/github":     # its Set up publishing button, which opens a page on this computer
+            if mv_publish.settings_file().exists():
+                raise mv_web.Refused(409, "Publishing is already set up on this PC. To change it, open ModelVault there.")
             return super().act(body)
         raise mv_web.Refused(404, "Nothing here.")
 

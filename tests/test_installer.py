@@ -26,8 +26,9 @@ def test_everything_modelvault_imports_is_included():
 
 def test_every_page_file_is_included():
     import mv_setup
+    import mv_setup_github
     import mv_web
-    for name, _ in (*mv_web.FILES.values(), *mv_setup.FILES.values()):
+    for name, _ in (*mv_web.FILES.values(), *mv_setup.FILES.values(), *mv_setup_github.FILES.values()):
         assert (ROOT / "web" / name).resolve().relative_to(ROOT).as_posix() in names()
 
 

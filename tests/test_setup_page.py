@@ -276,7 +276,7 @@ def test_the_command_opens_the_page_and_keeps_its_key_off_the_screen(account, op
     assert mv.main(["setup", "--web"]) == 0
     assert re.fullmatch(r"http://127\.0\.0\.1:\d+/#token=[\w-]{43}", opened[0])
     assert "token" not in "".join(capsys.readouterr())
-    assert not (mv.HOME / "setup-page.json").exists()
+    assert not list(mv.HOME.glob("setup-page*.json"))
 
 
 def test_a_second_start_shows_the_page_that_is_already_open(account, opened, monkeypatch):

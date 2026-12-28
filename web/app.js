@@ -108,7 +108,7 @@ function word([text, kind]) {
 }
 
 function facts(m) {
-  return h("p", { class: "facts" },
+  return h("p", { class: "facts", "data-model": String(m.id) },
     word(STATUS[m.status]),
     h("span", {}, human(m.size)),
     m.original && word(ORIGINAL[m.original.kind]),
@@ -385,6 +385,8 @@ async function vaultPage() {
     return h("li", {}, h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)), strip(m), facts(m),
       SITE && features.includes("download") && m.status !== "incomplete" && h("div", { class: "actions" }, downloader(m, problem)), problem);
   };
+  const list = h("ul", { class: "models" }, v.models.slice().reverse().map(row));
+  if (v.models.length > 0 && canPublish()) markPublic(list);
   return [
     h("h1", {}, "Your vault"),
     v.connected ? linkForm() : telegramNote(),
@@ -395,7 +397,7 @@ async function vaultPage() {
     v.models.length === 0
       ? h("p", { class: "muted" }, v.connected ? "No models are on this PC's list yet. Paste a link above to store one, or click Sync if another PC already has."
         : "No models are on this PC's list yet.")
-      : h("ul", { class: "models" }, v.models.slice().reverse().map(row)),
+      : list,
     wanted.length > 0 && h("section", {}, h("h2", {}, "Marked important, not archived"),
       h("ul", { class: "models" }, wanted.map((repo) => h("li", {}, h("a", { href: addLink(repo) }, repo))))),
   ];
@@ -494,6 +496,65 @@ function downloadSection(m) {
       : updateNote());
 }
 
+const canPublish = () => !SITE || features.includes("publish");
+
+function publishSection(m) {
+  const box = h("div", {}, h("p", { class: "muted", role: "status" }, "Checking what is public..."));
+  const problem = h("div", { role: "alert" });
+  const waiting = SITE ? "ModelVault is asking you on this PC. Choose Yes there to continue." : "";
+
+  // The website's question appears on the PC. Here the page asks it.
+  function act(text, action, question, main) {
+    return h("button", { type: "button", class: main && "main", "data-starts": "1", disabled: Boolean(job && job.state === "running"),
+      onclick: () => (SITE || confirm(question)) && start({ action, id: m.id }, problem, waiting) }, text);
+  }
+
+  function setUp(text) {
+    const status = h("p", { role: "status" });
+    return h("div", { class: "next" }, h("button", { type: "button", onclick: async () => {
+      try {
+        await api("/api/github", {});
+        status.textContent = "A page is opening in your browser. Come back here and reload when it says publishing is set up.";
+      } catch (e) {
+        status.textContent = e.message;
+      }
+    } }, text), status);
+  }
+
+  async function fill() {
+    let now;
+    try {
+      now = await api("/api/publishing");
+    } catch (e) {
+      if (e instanceof NotConnected) return lost();
+      box.replaceChildren(h("p", { class: "bad" }, e.message));
+      return undefined;
+    }
+    const nodes = !now.ready ? [h("p", {}, "You can let anyone download this model from a public GitHub repo. That isn't set up on this PC yet."),
+      setUp("Set up publishing")]
+      : now.problem ? [h("p", { class: "bad" }, now.problem), !SITE && setUp("Change the repo or key")]
+        : now.public.includes(m.id) ? [h("p", {}, word(["Public.", "good"]), ` Anyone can download it from ${now.repo} on GitHub.`),
+          h("div", { class: "actions" }, act("Take it down", "unpublish",
+            `Take down ${m.repo}?\n\nIt will be deleted from ${now.repo} on GitHub. Your private copy in Telegram stays.`))]
+          : now.blocked[m.id] ? [h("p", {}, "This model can't be made public. ", now.blocked[m.id])]
+            : [h("p", {}, `Uploads ${human(m.size)} to ${now.repo} on GitHub, where anyone can download it. It only becomes public once every file's checksum matches.`),
+              h("div", { class: "actions" }, act("Make it public", "publish", `Make ${m.repo} public?\n\nAnyone will be able to download it.`))];
+    box.replaceChildren(...nodes.filter(Boolean));
+    return undefined;
+  }
+  fill();
+  return h("section", {}, h("h2", {}, "Public download"), box, problem);
+}
+
+// Asked separately, because GitHub can be slow and the vault should show without it.
+async function markPublic(list) {
+  const now = await api("/api/publishing").catch(() => null);
+  for (const id of (now && now.public) || []) {
+    const line = list.querySelector(`.facts[data-model="${id}"]`);
+    if (line) line.append(word(["Public", "good"]));
+  }
+}
+
 async function modelPage(query) {
   const m = await api(`/api/model?id=${encodeURIComponent(query.get("id") || "")}`);
   const errors = h("div", { role: "alert" });
@@ -509,6 +570,7 @@ async function modelPage(query) {
     h("h1", {}, m.repo), facts(m), strip(m, true), nextStep(m, errors), errors,
     SITE && m.status !== "incomplete" && downloadSection(m),
     !SITE && m.status !== "incomplete" && restoreSection(m, errors),
+    m.status !== "incomplete" && canPublish() && publishSection(m),
     !SITE && m.status !== "incomplete" && h("section", {}, h("h2", {}, "Second copies"),
       m.copies.length === 0 ? h("p", {}, "None yet. To make one on a drive, use the restore section above.")
         : h("ul", { class: "timeline" }, m.copies.map((c) => h("li", {},

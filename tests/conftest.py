@@ -11,6 +11,7 @@ os.environ["MODELVAULT_HOME"] = tempfile.mkdtemp(prefix="modelvault-tests-")
 import pytest
 
 import modelvault as mv
+from fake_github import FakeGitHub
 from fakes import FakeHub, FakeTelegram, yield_to_loop
 
 CHANNEL = -1001
@@ -34,7 +35,7 @@ def no_internet(monkeypatch):
 @pytest.fixture
 def vault(tmp_path, monkeypatch):
     """A connected vault with small parts, a fake channel and a fake hub."""
-    home, tg, hub = tmp_path / "home", FakeTelegram(), FakeHub()
+    home, tg, hub, github = tmp_path / "home", FakeTelegram(), FakeHub(), FakeGitHub()
     home.mkdir()
     monkeypatch.setattr(mv, "HOME", home)
     monkeypatch.setattr(mv, "CONFIG", home / "config.json")
@@ -57,13 +58,16 @@ def vault(tmp_path, monkeypatch):
     monkeypatch.setattr(mv, "HfApi", lambda: hub)
     monkeypatch.setattr(mv, "get_token", lambda: None)
     real_client = mv.httpx.AsyncClient
+
+    def internet(request):
+        return (github if request.url.host.endswith("github.com") else hub).handle(request)
     monkeypatch.setattr(mv.httpx, "AsyncClient",
-                        lambda **kw: real_client(transport=mv.httpx.MockTransport(hub.handle), **kw))
+                        lambda **kw: real_client(transport=mv.httpx.MockTransport(internet), **kw))
     monkeypatch.setattr(asyncio, "sleep", lambda _s: yield_to_loop(0))
 
     def run(*argv):
         return mv.main([str(a) for a in argv])
-    return SimpleNamespace(home=home, tg=tg, hub=hub, run=run, tmp=tmp_path)
+    return SimpleNamespace(home=home, tg=tg, hub=hub, github=github, run=run, tmp=tmp_path)
 
 
 @pytest.fixture
