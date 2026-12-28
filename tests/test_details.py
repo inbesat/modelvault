@@ -45,7 +45,7 @@ def test_storing_a_model_keeps_its_details_after_the_original_is_gone(model):
 
 def test_a_model_stored_earlier_gets_its_details_once(archived, monkeypatch):
     db = mv.open_db()
-    db.execute("DROP TABLE details")
+    db.execute("DELETE FROM metadata_snapshots")
     db.commit()
     db.close()
     describe(archived.hub)
@@ -56,11 +56,11 @@ def test_a_model_stored_earlier_gets_its_details_once(archived, monkeypatch):
 
 def test_nothing_is_saved_when_hugging_face_cant_be_asked(archived):
     db = mv.open_db()
-    db.execute("DROP TABLE details")
+    db.execute("DELETE FROM metadata_snapshots")
     db.commit()
     db.close()
     archived.hub.offline = True
-    assert ask() == {"facts": {}, "at": None}
+    assert ask()["facts"] == {} and ask()["at"] is None
     archived.hub.offline = False
     describe(archived.hub)
     assert ask()["facts"] == TINY
@@ -68,3 +68,59 @@ def test_nothing_is_saved_when_hugging_face_cant_be_asked(archived):
 
 def test_the_website_can_ask_for_details_too():
     assert "details" in mv_web.FEATURES and "/api/details" in mv_connect.SiteHandler.gets
+
+
+# ---------------------------------------------------------------- more than one answer, and none at all
+
+def about(number=1):
+    db = mv.open_db()
+    try:
+        return mv_details.known(db, mv.find_model(db, str(number)))
+    finally:
+        db.close()
+
+
+def test_the_model_card_is_saved_with_the_model(archived):
+    found = about()
+    assert found["card"] == "# tiny\n" and found["card_from"] == "huggingface" and found["answers"] == 1
+
+
+def test_a_different_answer_is_kept_beside_the_first(archived):
+    before = about()
+    describe(archived.hub)
+    assert archived.run("enrich", 1) == 0
+    after = about()
+    assert after["facts"] == TINY and before["facts"] == {}
+    assert after["answers"] == 2
+    archived.run("enrich", 1)
+    assert about()["answers"] == 2
+
+
+def test_details_come_from_the_archive_when_the_original_is_gone(model, capsys):
+    model.files["README.md"] = b"---\nlicense: mit\nbase_model: owner/base\npipeline_tag: text-generation\n---\n# Hello\n"
+    model.files["config.json"] = b'{"model_type": "qwen3", "max_position_embeddings": 4096}'
+    model.run("owner/tiny", "--yes")
+    db = mv.open_db()
+    with db:
+        db.execute("DELETE FROM metadata_snapshots")
+    db.close()
+    del model.hub.repos["owner/tiny"]
+    before = dict(model.tg.messages)
+    assert model.run("enrich") == 0
+    assert "from the archive itself" in capsys.readouterr().out
+    found = about()
+    assert found["facts"] == {"architecture": "qwen3", "context": 4096, "task": "text-generation", "base": "owner/base"}
+    assert found["family"] == "Qwen" and found["card"].endswith("# Hello\n") and found["source"] == "archive"
+    assert model.tg.messages == before
+
+
+def test_nothing_is_guessed(archived):
+    assert about()["family"] is None and about()["facts"] == {}
+    assert mv_details.facts_in_files("no metadata here", "[1, 2") == {}
+    assert mv_details.facts_in_files("---\nbase_model: ../../x\n---\n", '{"model_type": 7}') == {}
+
+
+def test_formats_and_quantizations_come_from_the_file_names():
+    names = mv_details.read_names(["a/Tiny-8B.Q4_K_M.gguf", "Tiny-IQ2_XXS-00001-of-00002.gguf", "tiny-bf16.gguf",
+                                   "mmproj-tiny-f16.gguf", "model.safetensors", "README.md", "Q4-notes.txt"], {})
+    assert names == {"family": None, "formats": ["GGUF", "Safetensors"], "quantizations": ["BF16", "IQ2_XXS", "Q4_K_M"]}

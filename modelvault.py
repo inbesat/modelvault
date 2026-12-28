@@ -13,6 +13,7 @@ this computer's disk unless you run `restore`.
     python modelvault.py verify <number>       read it all back and check hashes
     python modelvault.py restore <number> <folder>
     python modelvault.py check [number]        are the originals still on Hugging Face?
+    python modelvault.py enrich [number]       save what a model is, for models stored earlier
     python modelvault.py history <number>      everything that happened to a model
     python modelvault.py repair <number>       upload only the bad parts again
     python modelvault.py export <number> <drive>  checked second copy on an external drive
@@ -1183,6 +1184,8 @@ async def cmd_archive(args) -> None:
             mc.seal_snapshot(db, m["id"])
         await post_manifest(client, db, m)
         log_event(db, m["id"], "archived")
+        import mv_details
+        await mv_details.from_hub(db, m)       # the model card too, because the page can disappear
         print(f"\nStored as number {m['id']}: {human(progress.total - already)} sent in this run, "
               "and every part is in the channel at the right size.")
         print(f"For a full check (downloads it all again): python modelvault.py verify {m['id']}")
@@ -1273,6 +1276,8 @@ async def cmd_verify(args) -> None:
                         whole.update(data)
                 except DamagedError:
                     failure_summary = "part hash mismatch"
+                    with db:
+                        mc.note_part_problem(db, archive_id, f["path"], p["idx"], "changed")
                     raise
                 checked_parts += 1
                 checked_bytes += p["size"]
@@ -1307,6 +1312,8 @@ async def cmd_verify(args) -> None:
         started_at=started_at, finished_at=finished_at)
     if result == "passed":
         progress.finish()
+        with db:
+            mc.fix_part_problems(db, archive_id)
         log_event(db, m["id"], "verified")
         print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
         return
@@ -1504,6 +1511,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("check")
     s.add_argument("model", nargs="?", help="one model, or leave out for all")
     s.set_defaults(run=later("mv_watch", "cmd_check"))
+    s = sub.add_parser("enrich")
+    s.add_argument("model", nargs="?", help="one model, or leave out for every model without details")
+    s.set_defaults(run=later("mv_details", "cmd_enrich"))
     s = sub.add_parser("history")
     s.add_argument("model")
     s.set_defaults(run=later("mv_watch", "cmd_history"))
@@ -1549,7 +1559,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
             "check", "history", "repair", "search", "mark", "unmark", "marks",
             "export", "mirror", "copies", "web", "connect", "open", "schedule", "sync",
-            "publish", "unpublish", "published"}
+            "publish", "unpublish", "published", "enrich"}
 
 
 def main(argv: list[str] | None = None) -> int:

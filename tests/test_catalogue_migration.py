@@ -101,7 +101,7 @@ def test_path_key_and_canonical_helpers():
 
 def test_fresh_database_gets_foundation_without_backup(vault):
     db = mv.open_db()
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert db.execute("PRAGMA user_version").fetchone()[0] == mc.SCHEMA_VERSION
     assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert not (vault.home / "backups").exists()
 
@@ -112,6 +112,7 @@ def test_fresh_database_gets_foundation_without_backup(vault):
         "schema_migrations", "local_identity", "local_model_shared_map",
         "archive_snapshots", "archive_snapshot_files", "archive_storage_bindings",
         "verification_runs", "sync_outbox",
+        "metadata_snapshots", "upstream_checks", "part_problems", "part_scans", "jobs",
     }
     assert "models_new" not in tables
     assert [(r["name"], r["type"], r["notnull"], r["pk"]) for r in db.execute(
@@ -125,7 +126,7 @@ def test_fresh_database_gets_foundation_without_backup(vault):
     assert [r["name"] for r in db.execute("PRAGMA table_info(parts)")] == [
         "file_id", "idx", "offset", "size", "sha256", "message_id"]
 
-    [migration] = db.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
+    migration, *_later = db.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
     assert (migration["version"], migration["name"]) == (1, "catalogue_foundation")
     assert migration["applied_at"].endswith("+00:00")
     [identity] = db.execute("SELECT * FROM local_identity").fetchall()
@@ -152,7 +153,7 @@ def test_v1_database_upgrade_preserves_rows_and_backfills_snapshots(tmp_path):
     before = build_v1(path)
 
     db = mc.ensure_schema(path)
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert db.execute("PRAGMA user_version").fetchone()[0] == mc.SCHEMA_VERSION
     assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
@@ -276,7 +277,7 @@ def test_fresh_and_upgraded_v1_schemas_match(tmp_path):
     upgraded = mc.ensure_schema(old_path)
     assert schema_signature(fresh) == schema_signature(upgraded)
     for db in (fresh, upgraded):
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == mc.SCHEMA_VERSION
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     fresh.close()
     upgraded.close()
@@ -343,3 +344,39 @@ def test_newer_catalogue_version_is_refused_without_changes(tmp_path):
     assert check.execute("PRAGMA user_version").fetchone()[0] == 99
     check.close()
     assert not (path.parent / "backups").exists()
+
+
+def version_1_database(path):
+    """What ModelVault 1.3.0 leaves on a computer, plus the unreleased table for model details."""
+    db = sqlite3.connect(path, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    mc._apply_migration(db, 1, "catalogue_foundation", mc._migrate_1, mv.SCHEMA)
+    db.execute("INSERT INTO models VALUES(1,'owner/tiny',?,'mit',-1,?,'verified',?,9)", ("a" * 40, TS1, TS2))
+    for kind, detail in (("live", ""), ("gone", "it doesn't exist or is private"), ("archived", "")):
+        db.execute("INSERT INTO events(model_id, at, kind, detail) VALUES(1,?,?,?)", (TS3, kind, detail))
+    db.execute("CREATE TABLE details(repo TEXT, commit_id TEXT, facts TEXT, at TEXT, PRIMARY KEY(repo, commit_id))")
+    db.execute("INSERT INTO details VALUES('owner/tiny',?,?,?)", ("a" * 40, '{"architecture": "llama"}', TS4))
+    return db
+
+
+def test_a_database_from_1_3_0_keeps_its_details_and_checks(tmp_path):
+    path = tmp_path / "vault.db"
+    version_1_database(path).close()
+    db = mc.ensure_schema(path)
+    [saved] = db.execute("SELECT * FROM metadata_snapshots").fetchall()
+    assert (saved["facts"], saved["source"], saved["captured_at"]) == ('{"architecture": "llama"}', "huggingface", TS4)
+    assert [r["state"] for r in db.execute("SELECT * FROM upstream_checks ORDER BY id")] == [
+        "available", "missing_or_private"]
+    assert db.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 3
+    assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='details'").fetchone()
+    assert len(list((tmp_path / "backups").glob("vault-v1-*.db"))) == 1
+    db.close()
+
+
+def test_two_windows_can_upgrade_the_same_database(tmp_path):
+    path = tmp_path / "vault.db"
+    late = version_1_database(path)      # this one saw version 1 before the other upgraded it
+    mc.ensure_schema(path).close()
+    mc._apply_migration(late, 2, "again", mc._migrate_2, mv.SCHEMA)
+    assert late.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 2
+    late.close()
