@@ -71,7 +71,30 @@ def page(vault, monkeypatch):
     server.server_close()
 
 
+@pytest.fixture
+def desktop_page(vault, monkeypatch):
+    monkeypatch.setattr(mv_web, "SCRIPT", ROOT / "fake_cli.py")
+    monkeypatch.setenv("MODELVAULT_HOME", str(vault.home))
+    from fake_cli import make_hub
+    vault.hub.repos.update(make_hub().repos)
+    server = mv_web.make_local_server(0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    p = Page(server)
+    p.vault = vault
+    yield p
+    server.jobs.close()
+    server.shutdown()
+    server.server_close()
+
+
 ARCHIVE = {"action": "archive", "repo": "owner/tiny-abliterated", "commit": "c" * 40, "picks": [WEIGHTS]}
+
+
+@pytest.fixture
+def desktop_stored(desktop_page):
+    assert desktop_page.post("/api/jobs", ARCHIVE)[0] == 200
+    assert desktop_page.wait()["state"] == "done"
+    return desktop_page
 
 
 @pytest.fixture
@@ -144,14 +167,50 @@ def test_the_page_locks_itself_down(page):
     assert page.server.token.encode() not in body
 
 
-@pytest.mark.parametrize("path", ["/../modelvault.py", "/%2e%2e/modelvault.py", "/config.json", "/web/app.js", "//x"])
+@pytest.mark.parametrize("path", ["/../modelvault.py", "/%2e%2e/modelvault.py", "/config.json", "/web/app.js", "/local-web/index.html", "//x"])
 def test_only_the_page_files_are_served(page, path):
     assert page.raw("GET", path)[0] == 404
 
 
 def test_the_script_never_inserts_html():
-    script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "search.js"))
-    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
+    public_script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "search.js"))
+    local_scripts = "".join(f.read_text("utf-8") for f in (ROOT.parent / "local-web").rglob("*.js"))
+    for script in (public_script, local_scripts):
+        assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
+
+
+def test_private_desktop_handler_is_strictly_isolated_from_connect_and_legacy_handler(page, desktop_page):
+    assert not issubclass(mv_web.LocalDesktopHandler, mv_web.Handler)
+    assert not hasattr(mv_web.LocalDesktopHandler, "act")
+    assert mv_web._LEGACY_POSTS is not mv_web.LOCAL_POSTS
+    assert mv_web.Handler.gets is mv_web.GETS and mv_web.Handler.files is mv_web.FILES
+    for priv in ("/api/local/vault", "/api/local/model", "/api/local/outbox"):
+        assert priv not in mv_web.GETS
+        assert page.raw("GET", priv)[0] == 404
+    for asset in ("/src/app.js", "/styles/app.css"):
+        assert page.raw("GET", asset, token=False)[0] == 404
+    # Legacy web app entrypoint/files and Connect disconnect route are not exposed on LocalDesktopHandler.
+    for blocked_get in ("/app.js", "/app.css", "/web/app.js", "/local-web/index.html", "/api/vault", "/api/model?id=1"):
+        assert desktop_page.raw("GET", blocked_get)[0] == 404
+    for blocked_post in ("/api/disconnect", "/api/connect", "/api/unknown"):
+        assert desktop_page.raw("POST", blocked_post, {})[0] == 404
+
+
+def test_private_local_ui_assets_are_served_without_leaking_paths(desktop_page):
+    for path, fragment in (
+        ("/", b"id=\"main-content\""),
+        ("/styles/tokens.css", b"--bg-app"),
+        ("/styles/app.css", b".shell"),
+        ("/search.js", b"HubSearch"),
+        ("/src/app.js", b"renderVaultView"),
+        ("/src/api.js", b"/api/local/vault"),
+        ("/icon.svg", b"<svg"),
+    ):
+        status, headers, body = desktop_page.raw("GET", path, token=False)
+        assert status == 200, path
+        assert fragment in body, path
+        assert "default-src 'none'" in headers["Content-Security-Policy"]
+        assert "unsafe" not in headers["Content-Security-Policy"]
 
 
 def test_tokens_differ_between_sessions():
@@ -331,9 +390,34 @@ def test_an_unexpected_error_keeps_its_details_out_of_the_reply(page, monkeypatc
     assert "ZeroDivisionError" in capsys.readouterr().err
 
 
-def test_a_taken_port_is_explained(page):
+def test_a_taken_port_is_explained(page, desktop_page):
     with pytest.raises(mv.VaultError, match="--port"):
         mv_web.make_server(page.port)
+    with pytest.raises(mv.VaultError, match="--port"):
+        mv_web.make_local_server(desktop_page.port)
+
+
+@pytest.mark.parametrize("desktop, opened", [(False, "make_server"), (True, "make_local_server")])
+def test_web_opens_the_usual_page_or_the_desktop_layout(monkeypatch, desktop, opened):
+    launched = []
+
+    class DummyServer:
+        server_address = ("127.0.0.1", 8377)
+        token = "t" * 43
+
+        class Jobs:
+            def busy(self): return False
+            def close(self): pass
+
+        jobs = Jobs()
+
+        def serve_forever(self): raise KeyboardInterrupt()
+        def server_close(self): pass
+
+    for name in ("make_server", "make_local_server"):
+        monkeypatch.setattr(mv_web, name, lambda port, name=name: launched.append((name, port)) or DummyServer())
+    mv_web.cmd_web(type("Args", (), {"port": 8377, "no_browser": True, "desktop": desktop})())
+    assert launched == [(opened, 8377)]
 
 
 def test_the_result_is_shown_without_terminal_instructions(stored):
@@ -351,3 +435,56 @@ def test_a_model_can_be_made_public_and_taken_down(stored):
     assert "made public" in [e["word"] for e in stored.get("/api/model?id=1")[1]["timeline"]]
     assert stored.post("/api/jobs", {"action": "unpublish", "id": 1})[0] == 200
     assert stored.wait()["state"] == "done"
+
+
+# ---------------------------------------------------------------- private local endpoints (vault.db + outbox)
+
+def test_local_endpoints_return_real_snapshot_verification_and_outbox_data(desktop_stored):
+    status, vault_data = desktop_stored.get("/api/local/vault")
+    assert status == 200
+    assert vault_data["connected"] is True
+    assert vault_data["local_device_id"]
+    assert vault_data["outbox_summary"]["pending"] == 1
+    [model] = vault_data["models"]
+    assert model["manifest_version"] == 2
+    assert model["archive_id"] and model["inventory_sha256"]
+    assert model["outbox_state"] == "pending"
+
+    assert desktop_stored.post("/api/jobs", {"action": "verify", "id": 1})[0] == 200
+    assert desktop_stored.wait()["state"] == "done"
+
+    status, detail = desktop_stored.get("/api/local/model?id=1")
+    assert status == 200
+    assert detail["status"] == "verified"
+    assert len(detail["verification_runs"]) == 1
+    assert detail["verification_runs"][0]["result"] == "passed"
+    assert len(detail["outbox_rows"]) == 2
+    assert detail["files"][0]["sha256"]
+
+    status, outbox = desktop_stored.get("/api/local/outbox")
+    assert status == 200
+    assert outbox["local_device_id"] == vault_data["local_device_id"]
+    assert outbox["cloud_sync"]["available"] is False
+    assert outbox["cloud_sync"]["enabled"] is False
+    assert outbox["counts"]["pending"] == 2
+    assert len(outbox["rows"]) == 2
+    assert all(r["local_model_id"] == 1 and r["repo"] == "owner/tiny-abliterated" for r in outbox["rows"])
+
+
+def test_local_endpoints_keep_second_copy_paths_and_tolerate_rows_without_snapshots(desktop_page):
+    db = mv.open_db()
+    with db:
+        db.execute("INSERT INTO models VALUES(1,'demo/legacy-row',?, 'mit', -1, '2026-12-01', 'stored', NULL, NULL)", ("a" * 40,))
+        db.execute("INSERT INTO copies(model_id, kind, location, commit_id, status, created) VALUES(1, 'drive', 'D:\\Backups', ?, 'ready', '2026-12-01')", ("a" * 40,))
+    db.close()
+    status, vault_data = desktop_page.get("/api/local/vault")
+    assert status == 200 and vault_data["models"][0]["archive_id"] is None
+    status, detail = desktop_page.get("/api/local/model?id=1")
+    assert status == 200 and detail["copies"][0]["location"] == "D:\\Backups"
+    assert detail["verification_runs"] == [] and detail["outbox_rows"] == []
+
+
+@pytest.mark.parametrize("path", ["/api/local/vault", "/api/local/model?id=1", "/api/local/outbox"])
+def test_local_endpoints_also_require_session_token(desktop_page, path):
+    assert desktop_page.raw("GET", path, token=False)[0] == 401
+    assert desktop_page.raw("GET", path, headers={"Host": "evil.example"})[0] == 403

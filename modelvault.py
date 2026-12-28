@@ -1525,6 +1525,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("web")
     s.add_argument("--port", type=int, choices=range(1024, 65536), default=8377, metavar="PORT")
     s.add_argument("--no-browser", action="store_true", help="only print the link")
+    s.add_argument("--desktop", action="store_true", help="open the other layout, from the local-web folder")
     s.set_defaults(run=later("mv_web", "cmd_web"))
     s = sub.add_parser("connect")
     s.add_argument("site", nargs="?", help="the address of your ModelVault website")

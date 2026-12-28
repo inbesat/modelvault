@@ -1,0 +1,179 @@
+/* ModelVault Local Desktop Interface — Design Tokens
+ * Restrained studio aesthetic with ModelVault's forest-emerald archival signature.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Core Neutral Surfaces (Light) */
+  --bg-app: #f6f7f6;
+  --bg-rail: #eff1f0;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1f3f2;
+  --bg-hover: #e8ecea;
+  --bg-active: #e2e8e5;
+
+  /* Text Hierarchy (Light) */
+  --text-primary: #111815;
+  --text-secondary: #37433e;
+  --text-muted: #56645e;
+  --text-on-accent: #ffffff;
+
+  /* Borders & Rules */
+  --border-subtle: #dfe4e1;
+  --border-strong: #b8c2bd;
+  --border-focus: #0b614b;
+
+  /* ModelVault Forest Signature */
+  --accent: #0b614b;
+  --accent-hover: #084a39;
+  --accent-soft: #e4f1ec;
+  --accent-border: #9fd0c1;
+
+  /* Semantic Status */
+  --ok: #0b614b;
+  --ok-soft: #e4f1ec;
+  --ok-border: #9fd0c1;
+
+  --warn: #7c4d00;
+  --warn-soft: #fbf2df;
+  --warn-border: #e5c683;
+
+  --bad: #9e221b;
+  --bad-soft: #fceceb;
+  --bad-border: #eab3ae;
+
+  --info: #1b4d7e;
+  --info-soft: #e9f1f9;
+  --info-border: #acc6e2;
+
+  /* Typography & Scales */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --shadow-sm: 0 1px 2px rgba(17, 24, 21, 0.04);
+  --shadow-dialog: 0 18px 44px rgba(17, 24, 21, 0.18);
+  --space-unit: 4px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg-app: #0c100e;
+    --bg-rail: #101613;
+    --bg-surface: #151c19;
+    --bg-subtle: #1a231f;
+    --bg-hover: #212c27;
+    --bg-active: #27342e;
+
+    --text-primary: #edf2ef;
+    --text-secondary: #c4d0ca;
+    --text-muted: #93a39b;
+    --text-on-accent: #071913;
+
+    --border-subtle: #232e29;
+    --border-strong: #394841;
+    --border-focus: #53c99e;
+
+    --accent: #53c99e;
+    --accent-hover: #74dbb5;
+    --accent-soft: #132a22;
+    --accent-border: #245746;
+
+    --ok: #53c99e;
+    --ok-soft: #132a22;
+    --ok-border: #245746;
+
+    --warn: #e5b75a;
+    --warn-soft: #2a200d;
+    --warn-border: #594318;
+
+    --bad: #f28f87;
+    --bad-soft: #2e1514;
+    --bad-border: #632824;
+
+    --info: #85bee9;
+    --info-soft: #132436;
+    --info-border: #27486a;
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+    --shadow-dialog: 0 22px 54px rgba(0, 0, 0, 0.62);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-app: #0c100e;
+  --bg-rail: #101613;
+  --bg-surface: #151c19;
+  --bg-subtle: #1a231f;
+  --bg-hover: #212c27;
+  --bg-active: #27342e;
+
+  --text-primary: #edf2ef;
+  --text-secondary: #c4d0ca;
+  --text-muted: #93a39b;
+  --text-on-accent: #071913;
+
+  --border-subtle: #232e29;
+  --border-strong: #394841;
+  --border-focus: #53c99e;
+
+  --accent: #53c99e;
+  --accent-hover: #74dbb5;
+  --accent-soft: #132a22;
+  --accent-border: #245746;
+
+  --ok: #53c99e;
+  --ok-soft: #132a22;
+  --ok-border: #245746;
+
+  --warn: #e5b75a;
+  --warn-soft: #2a200d;
+  --warn-border: #594318;
+
+  --bad: #f28f87;
+  --bad-soft: #2e1514;
+  --bad-border: #632824;
+
+  --info: #85bee9;
+  --info-soft: #132436;
+  --info-border: #27486a;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-dialog: 0 22px 54px rgba(0, 0, 0, 0.62);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-app: #f6f7f6;
+  --bg-rail: #eff1f0;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1f3f2;
+  --bg-hover: #e8ecea;
+  --bg-active: #e2e8e5;
+  --text-primary: #111815;
+  --text-secondary: #37433e;
+  --text-muted: #56645e;
+  --text-on-accent: #ffffff;
+  --border-subtle: #dfe4e1;
+  --border-strong: #b8c2bd;
+  --border-focus: #0b614b;
+  --accent: #0b614b;
+  --accent-hover: #084a39;
+  --accent-soft: #e4f1ec;
+  --accent-border: #9fd0c1;
+  --ok: #0b614b;
+  --ok-soft: #e4f1ec;
+  --ok-border: #9fd0c1;
+  --warn: #7c4d00;
+  --warn-soft: #fbf2df;
+  --warn-border: #e5c683;
+  --bad: #9e221b;
+  --bad-soft: #fceceb;
+  --bad-border: #eab3ae;
+  --info: #1b4d7e;
+  --info-soft: #e9f1f9;
+  --info-border: #acc6e2;
+}

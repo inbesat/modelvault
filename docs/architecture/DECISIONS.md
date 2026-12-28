@@ -1,9 +1,11 @@
 # Architecture decisions
 
-Status: accepted for Phase 0/1. These decisions adopt the owner's 27 December 2026
-approval and the independent DeepSeek review. Where this document adds a detail
-(for example the local repair outbox operation), it is a contract clarification,
-not a change of direction.
+Status: accepted for Phase 0/1 and Milestone E0 (28 December 2026). These
+decisions adopt the owner's 27 December 2026 approval, the independent DeepSeek
+review, and the owner's 28 December 2026 Milestone E0 contract approval. Where
+this document adds a detail (for example the local repair outbox operation or
+the Milestone E0 lock-ins below), it is a contract clarification, not a change
+of direction.
 
 ## Adopted decisions
 
@@ -113,7 +115,9 @@ Local state changes that need sharing write a sanitized, idempotent outbox row i
 the same local transaction. No network publisher runs in Phase 1. Future
 publishers claim pending rows, retry with backoff, use server idempotency keys, and
 surface "not yet published" without affecting the archive. Payloads follow the
-privacy allowlist by construction. Details are in [`SYNC_OUTBOX.md`](SYNC_OUTBOX.md).
+privacy allowlist by construction. Details are in [`SYNC_OUTBOX.md`](SYNC_OUTBOX.md),
+and the finalized publisher, authentication, workspace, retry and pause contract
+is in [`SYNC_CONTRACT.md`](SYNC_CONTRACT.md).
 
 ### D12. Separate health dimensions
 
@@ -123,6 +127,58 @@ copy health (drive/mirror), transfer progress, and verification results are
 separate facts. Source availability never changes archive health; private drive
 or mirror copies are device-local in v1 and are not presented as usable by another
 workspace member.
+
+## Milestone E0 locked synchronization decisions (28 December 2026)
+
+These owner-approved lock-ins are detailed and made normative in
+[`SYNC_CONTRACT.md`](SYNC_CONTRACT.md); they preserve all earlier decisions above.
+
+1. **One active workspace per local vault.** A `vault.db` binds to at most one
+   `(workspace_id, user_id, device_id)` at a time; no concurrent multi-workspace
+   sync, cursor, or cache exists.
+2. **Supabase Auth with manually provisioned accounts; public signup disabled.**
+   The owner/admin creates accounts out of band; no self-service registration or
+   anonymous access exists.
+3. **Credential protection.** Refresh tokens are protected with DPAPI
+   `CurrentUser` on Windows and native secure credential stores on other
+   supported platforms; access tokens remain memory-only.
+4. **Legacy v1 archives are excluded from automatic publication.** Migration and
+   v1 import never auto-publish legacy snapshots; existing legacy outbox rows are
+   held as `legacy_v1_excluded`.
+5. **Authentication, membership, and device-revocation failures pause
+   synchronization at workspace level.** Push and pull both stop, pending rows
+   stay bound and intact, and no row is marked dead or reassigned.
+6. **Offline shared-catalogue editing is deferred.** The remote cache is
+   read-only derived state; there is no offline shared-curation write queue.
+7. **No change-feed pruning during private beta.** Cursor-expiry recovery is
+   nevertheless designed and tested around `min_retained_seq`; cursor-expired or
+   cursor-ahead states trigger a fresh bootstrap snapshot, never a silent skip or
+   clamp.
+8. **Change-feed payloads must be schema-versioned.** The feed envelope and each
+   entity payload carry explicit integer schema versions stored at capture time;
+   unsupported versions stop application and require an app update.
+9. **Existing offline outbox records are never silently assigned to a newly
+   selected workspace.** They remain unbound and require explicit review and
+   approval before ownership is stamped.
+10. **Account switching and workspace reconnection never silently reassign
+    pending records.** Historical outbox rows keep their original
+    workspace/user/device ownership and are only eligible again under that same
+    binding triple.
+11. **Remote catalogue data remains in a separate, replaceable local cache.**
+    `remote_cache.db` (or documented equivalent) holds derived shared rows only;
+    deleting or rebuilding it loses no local archive, outbox, or mapping facts.
+12. **Synchronization remains disabled by default until explicitly enabled and
+    approved.** Sign-in, workspace selection, migration, or import never enables
+    push or pull by itself.
+13. **Public website authentication and catalogue UI remain in Milestone F.**
+    Existing Connect browser pairing is not workspace authentication and is not
+    reused as such.
+
+The six E0 documentation refinements (authority and ownership model;
+authentication, device lifecycle, retry/conflict/recovery rules; complete
+table-by-table E2 change-capture matrix; change-feed payload schema versioning;
+cursor-expiry recovery via `min_retained_seq`; and no private-beta pruning) are
+incorporated in [`SYNC_CONTRACT.md`](SYNC_CONTRACT.md).
 
 ## Rejected alternatives
 

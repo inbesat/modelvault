@@ -10,10 +10,12 @@ that metadata so a publisher does not have to decide what is safe.
 
 | Zone | Examples | Privacy |
 |---|---|---|
-| Local SQLite `$MODELVAULT_HOME/vault.db` | numeric model IDs, channel, manifest message ID, part message IDs, drive paths, mirror repo names, events, outbox, verification runs | Device-local/private. Never sync this file. |
+| Local SQLite `$MODELVAULT_HOME/vault.db` | numeric model IDs, channel, manifest message ID, part message IDs, drive paths, mirror repo names, events, outbox, verification runs, workspace binding | Device-local/private. Never sync this file. |
 | Telegram channel | part messages, manifest messages (with `storage.channel` + `part_messages`), captions | Private channel only. Messages/IDs never copied to shared catalogue. |
 | Local manifest cache / drive export manifest | manifest v2 document including `storage` binding and part message IDs | Private recovery file. Treat like `.modelvault`; do not share or publish. |
-| Sync outbox rows (local) | sanitized shared payloads + retry metadata | Already publishable shape (no locators/secrets). Still local until published. |
+| Sync outbox rows (local) | sanitized shared payloads + retry metadata + workspace/user/device ownership | Already publishable shape (no locators/secrets). Still local until published; unbound rows require explicit review. |
+| Remote catalogue cache (local, separate replaceable file) | derived copies of shared catalogue rows, feed schemas, pull cursor, workspace id | Derived/disposable, read-only for display. Same allowlist as shared rows; never contains local archive truth, Telegram/drive locators, outbox secrets or credentials. Deleting it loses no local data. |
+| OS secure credential store / memory | DPAPI `CurrentUser`-protected refresh token on Windows or native secure store elsewhere; access token in memory only | Local-only secrets. Never written into `vault.db`, `remote_cache.db`, outbox payloads, logs, or shared tables. |
 | Shared Supabase catalogue | workspace/catalogue metadata, archives, files, verifications, sanitized activity | Visible to workspace members; treat as public-to-workspace only; no private locators, no model bytes. |
 
 ## 2. Never allowed in shared database, shared activity, or outbox payloads
@@ -146,8 +148,11 @@ paths, never from drive/cache/destination paths.
 ```
 
 For legacy v1 snapshots, `manifest_version` is 1 and nullable `sha256` may be
-present only if genuinely known; the publisher handles legacy rows explicitly and
-never invents missing file hashes. `files` are sorted by path.
+present only if genuinely known, but **legacy v1 archives are excluded from
+automatic publication** in Milestone E: the publisher never auto-publishes them,
+any existing legacy outbox rows are held with `legacy_v1_excluded`, and no
+missing file hashes are ever invented. Any future explicit legacy conversion or
+publication path requires separate owner approval. `files` are sorted by path.
 
 ### `verification` / `record` (`entity_id = client_run_id`)
 
@@ -226,5 +231,9 @@ include failure summaries, raw quotes, private paths, or message IDs.
   are never read during tests or development; all trials use
   `MODELVAULT_HOME=%TEMP%\modelvault-catalogue-dev` and synthetic fixtures.
 - Secret scanning before every commit checks for tokens/keys and accidental files
-  (`.modelvault`, `vault.db`, `config.json`, session files, `.env`, private keys).
+  (`.modelvault`, `vault.db`, `remote_cache.db`, `config.json`, session files,
+  `.env`, private keys).
+- The remote catalogue cache and change-feed payloads use the same allowlisted
+  shared row data only; credentials never enter either SQLite database, and
+  local archive tables are never populated from the remote cache.
 - If a field is not explicitly allowed in this document, it is not shared.
