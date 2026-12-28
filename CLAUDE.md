@@ -63,6 +63,8 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - On 28 December 2026 the owner chose a public download site with the models themselves, where the PDF planned a page
   without weights. `publish` copies a model from Telegram to releases of one public GitHub repo on a separate account.
   `public-site/` reads that repo's `models.json`. Publishing a model or putting the site online needs the owner's go-ahead.
+- On 28 December 2026 the owner asked for a home page with three.js and scroll animation there. `home.js` holds the text and
+  the scrolling, `scene.js` the 3D object, `three.js` a bundle of only the parts it uses. Everything shown comes from the real list.
 - Never write the name of the models repo or its account into this repo, which is public. It belongs in the PC's settings
   and in `public-site/config.json`, which Git ignores. `public-site/` and the models repo must never mention ModelVault,
   the owner's main account or Telegram.

@@ -183,9 +183,82 @@ def test_the_settings_with_the_repo_stay_out_of_git():
 
 
 def test_the_script_never_inserts_html_and_the_page_is_locked_down():
-    script = "".join((SITE / f).read_text("utf-8") for f in ("catalogue.js", "site.js"))
+    script = "".join((SITE / f).read_text("utf-8") for f in ("catalogue.js", "site.js", "home.js", "scene.js"))
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
     [rule] = json.loads((SITE / "vercel.json").read_text("utf-8"))["headers"]
     policy = {h["key"]: h["value"] for h in rule["headers"]}["Content-Security-Policy"]
     assert "default-src 'none'" in policy and "unsafe" not in policy
     assert re.search(r"connect-src ([^;]+);", policy)[1].split() == ["'self'", "https://raw.githubusercontent.com", "https://huggingface.co"]
+
+
+# ---------------------------------------------------------------- the home page
+
+def test_the_picture_of_a_checksum_shows_its_bits_in_order():
+    assert js("bitsOf(given)", "a1" + "0" * 62)[:9] == [1, 0, 1, 0, 0, 0, 0, 1, 0]
+    assert js("patternPath(given)", "8" + "0" * 62 + "1") == "M0 0h1v1h-1zM15 15h1v1h-1z"
+
+
+@pytest.mark.parametrize("size", [1, 5_000, 88_202_080, 4_563_402_752, 41_300_000_000])
+def test_any_file_becomes_a_number_of_cubes_a_browser_can_draw(size):
+    made = js("cubesFor(given)", size)
+    assert 256 <= made["cubes"] <= 1400 and made["unit"] * made["cubes"] >= size
+
+
+PAGE = """
+class Node {
+  constructor(tag) { if (!/^[a-z]\\w*$/i.test(String(tag))) throw new Error(`bad tag ${tag}`);
+    Object.assign(this, { tag, attrs: {}, kids: [], value: "", classList: { add() {}, remove() {}, toggle() {} } }); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "value") this.value = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener() {}
+  append(...kids) { this.kids.push(...kids); }
+  replaceChildren(...kids) { this.kids = kids; }
+  set textContent(t) { this.kids = [String(t)]; }
+  get textContent() { return this.kids.map((k) => (k instanceof Node ? k.textContent : String(k))).join(""); }
+  all() { return [this, ...this.kids.filter((k) => k instanceof Node).flatMap((k) => k.all())]; }
+}
+const spots = {};
+const document = { createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), getElementById: (id) => (spots[id] ??= new Node("div")) };
+spots.view = Object.assign(new Node("main"), { querySelector: () => spots.view.all().find((n) => n.tag === "h1") });
+const location = { hash: "" }, matchMedia = () => ({ matches: true });
+Object.defineProperty(globalThis, "navigator", { value: { platform: "Win32" }, configurable: true });
+globalThis.window = { addEventListener() {}, scrollTo() {}, innerHeight: 900 };
+"""
+
+
+def pages(models):
+    """Every page as [title, text, links], built by the site's own scripts on a small stand-in for a browser."""
+    scripts = "\n".join((SITE / f).read_text("utf-8").replace('"use strict";', "") for f in ("catalogue.js", "home.js", "site.js"))
+    script = PAGE + """
+    const given = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    const fetch = async (address) => ({ ok: true, status: 200, json: async () => (address === "/config.json"
+      ? { name: "Site", list: "/models.json" } : { version: 1, models: given }) });
+    """ + scripts + """
+    (async () => {
+      const seen = {};
+      for (const hash of ["", "#/", "#/models", given.length ? `#/model/${given[0].id}` : "#/model/none"]) {
+        location.hash = hash;
+        await render(false);
+        seen[hash] = [document.title, view.textContent, view.all().map((n) => n.attrs.href).filter(Boolean)];
+      }
+      console.log(JSON.stringify(Object.values(seen)));
+    })();"""
+    done = subprocess.run(["node", "-e", script], input=json.dumps(models), capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_every_page_is_built_and_leads_to_the_others(entry):
+    first, home, everything, model = pages([entry])
+    assert first == home and home[0] == "Site" and "#/models" in home[2]
+    for page in (home, everything):
+        assert f"#/model/{entry['id']}" in page[2] and entry["repo"] in page[1]
+    big = max(entry["files"], key=lambda f: f["size"])
+    assert big["sha256"] in home[1] and big["sha256"] in model[1]
+    assert everything[0] != home[0] and model[0].startswith(entry["repo"]) and "#/models" in model[2]
+
+
+def test_an_empty_site_says_so_on_every_page():
+    _, home, everything, model = pages([])
+    assert "No models have been published yet" in home[1] and "No models have been published yet" in everything[1]
+    assert "isn't here" in model[1]

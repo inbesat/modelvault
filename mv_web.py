@@ -291,6 +291,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version, sys_version = "ModelVault", ""
     timeout = 60
+    unread = False           # whether a request's body is still waiting
     files, gets = FILES, GETS
     expired = "This page is from an earlier session. Open the link from the terminal again."
 
@@ -310,6 +311,18 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         self.wfile.write(data)
+        if status >= 400 and self.unread:
+            self.skip_body()
+
+    def skip_body(self) -> None:
+        """Windows drops the answer when a connection closes with part of the request still unread."""
+        size = self.headers.get("Content-Length", "")
+        if size.isdigit():
+            self.connection.settimeout(2)
+            try:
+                self.rfile.read(min(int(size), BODY_LIMIT))
+            except OSError:
+                pass
 
     def check_sender(self, changes: bool) -> None:
         """Refuse anything that didn't come from this page."""
@@ -333,6 +346,7 @@ class Handler(BaseHTTPRequestHandler):
         need(size.isdigit(), "Send JSON.")
         if int(size) > BODY_LIMIT:
             raise Refused(413, "That request is too large.")
+        self.unread = False
         try:
             data = json.loads(self.rfile.read(int(size)))
         except ValueError:
@@ -378,6 +392,7 @@ class Handler(BaseHTTPRequestHandler):
             self.check_sender(changes=True)
             self.check_token()
             return self.act(self.body())
+        self.unread = True
         self.answer(work)
 
     def act(self, body: dict) -> dict:

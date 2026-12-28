@@ -121,6 +121,8 @@ The key is encrypted for your Windows account and only sent to GitHub. Make a se
 
 `public-site` is a separate website for visitors. It reads `models.json` from the models repo and links to the files on GitHub. It never connects to ModelVault or Telegram, and doesn't mention them.
 
+Its home page shows the newest model's largest file as cubes in 3D, with the bits of the file's checksum as the pattern, and tells how the downloads work while you scroll. Visitors who ask for less motion, or whose browser has no WebGL, get the flat pattern. `public-site/three.js` is three.js 0.188.0 cut down with esbuild to the parts that `scene.js` imports. To use another part of it, make that file again.
+
 Copy `public-site/config.example.json` to `public-site/config.json` and fill in the site's name and the address of your list. Git ignores that file, because it names the account with the models. Then put the folder on any static host, as its own project. On Vercel, run this inside `public-site`:
 
 ```powershell

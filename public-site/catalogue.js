@@ -112,3 +112,18 @@ ${files.map((f) => ["get", `'${f.path}'`, `'${f.sha256}'`, ...partList(f)].join(
 echo "Saved in $to"
 )`;
 }
+
+// ---------------------------------------------------------------- a checksum as a picture
+
+/** The 256 bits of a SHA-256, in reading order. */
+const bitsOf = (sha) => [...sha].flatMap((c) => [8, 4, 2, 1].map((bit) => (parseInt(c, 16) & bit ? 1 : 0)));
+
+/** How many bytes one cube stands for, as a round number, so that a file of any size takes 256 to 1,400 cubes. */
+function cubesFor(size) {
+  let unit = 1;
+  for (let i = 0; size / unit > 1400; i += 1) unit *= [2, 2.5, 2][i % 3];
+  return { unit, cubes: Math.max(256, Math.ceil(size / unit)) };
+}
+
+/** One path with a square for every bit that is set. */
+const patternPath = (sha) => bitsOf(sha).map((bit, i) => (bit ? `M${i % 16} ${Math.floor(i / 16)}h1v1h-1z` : "")).join("");

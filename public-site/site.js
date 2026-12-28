@@ -42,10 +42,10 @@ async function load() {
 // What people look for first: the model files, not its small settings files.
 const bySize = (files) => files.slice().sort((a, b) => b.size - a.size);
 
-function row(m) {
+function row(m, level = "h2") {
   const files = bySize(m.files);
-  return h("li", {}, h("span", { class: "weight" }, human(m.size)),
-    h("div", {}, h("h2", {}, h("a", { href: `#/model/${m.id}` }, m.repo)),
+  return h("li", {}, pattern(files[0].sha256), h("span", { class: "weight" }, human(m.size)),
+    h("div", {}, h(level, {}, h("a", { href: `#/model/${m.id}` }, m.repo)),
       h("p", { class: "facts" }, h("span", {}, files[0].path), files.length > 1 && h("span", {}, `and ${count(files.length - 1, "more file", "more files")}`),
         h("span", {}, `Licence: ${m.license}`), m.published && h("span", {}, `Added ${day(m.published)}`))));
 }
@@ -57,7 +57,7 @@ function listPage() {
   function draw() {
     words = box.value.trim();
     const found = models.filter((m) => matches(m, words));
-    list.replaceChildren(...found.map(row));
+    list.replaceChildren(...found.map((m) => row(m)));
     list.hidden = found.length === 0;
     status.textContent = found.length === 0 ? `No model here matches "${words}".` : count(found.length, "model", "models");
   }
@@ -84,8 +84,8 @@ const SMALL = 10_000_000;      // settings and readme files, which nobody comes 
 function fileRow(m, f, useCommand) {
   const from = m.sources[0];
   const single = f.parts.length === 1;
-  return h("li", {}, h("div", {}, h("strong", {}, f.path),
-    h("span", { class: "muted" }, human(f.size), f.parts.length > 1 && `, in ${f.parts.length} parts because of its size`)),
+  return h("li", {}, h("div", { class: "file" }, pattern(f.sha256), h("div", {}, h("strong", {}, f.path),
+    h("span", { class: "muted" }, human(f.size), f.parts.length > 1 && `, in ${f.parts.length} parts because of its size`))),
   single && h("a", { class: f.size > SMALL ? "button main" : "button", href: from + f.parts[0].name, "aria-label": `Download ${f.path}, ${human(f.size)}` }, "Download"),
   f.parts.length > 1 && h("button", { type: "button", class: "main", onclick: () => useCommand(f), "aria-label": `Download ${f.path} with a command` },
     "Download with a command"),
@@ -140,12 +140,12 @@ function commandSection(m) {
 
 function modelPage(id) {
   const m = models.find((x) => x.id === id);
-  if (!m) return [h("h1", {}, "This model isn't here"), h("p", {}, "It may have been taken down, or the link is incomplete."), h("p", {}, h("a", { href: "#/" }, "See all models"))];
+  if (!m) return [h("h1", {}, "This model isn't here"), h("p", {}, "It may have been taken down, or the link is incomplete."), h("p", {}, h("a", { href: "#/models" }, "See all models"))];
   const source = h("dd", { class: "facts" }, h("a", { href: `${HUB}/${m.repo}`, rel: "noopener noreferrer" }, "Hugging Face"));
   original(m, source);
   const [command, useCommand] = commandSection(m);
   const fact = (name, value) => h("div", {}, h("dt", {}, name), h("dd", {}, value));
-  return [h("a", { class: "back", href: "#/" }, "All models"), h("h1", { class: "model" }, m.repo),
+  return [h("a", { class: "back", href: "#/models" }, "All models"), h("h1", { class: "model" }, m.repo),
     h("dl", { class: "slip" }, h("div", {}, h("dt", {}, "Size"), h("dd", { class: "weight" }, human(m.size))), fact("Licence", m.license),
       m.published && fact("Added", day(m.published)), fact("Version", m.commit.slice(0, 12)), h("div", {}, h("dt", {}, "Original"), source)),
     h("section", {}, h("h2", {}, count(m.files.length, "file", "files")), h("ul", { class: "files" }, bySize(m.files).map((f) => fileRow(m, f, useCommand)))),
@@ -158,18 +158,25 @@ async function render(moved) {
   const mine = ++latest;
   if (!models) view.replaceChildren(h("p", { role: "status" }, "Loading the list of models..."));
   let nodes;
+  let home = false;
   try {
     await load();
     const model = location.hash.match(/^#\/model\/([\w-]+)$/);
-    nodes = model ? modelPage(model[1]) : listPage();
+    if (mine !== latest) return;
+    leaveHome();
+    home = !model && location.hash !== "#/models";
+    nodes = model ? modelPage(model[1]) : home ? homePage() : listPage();
   } catch (e) {
     nodes = [h("h1", {}, "The list of models didn't load"), h("p", {}, e instanceof TypeError ? "Check your internet connection." : e.message),
       h("button", { type: "button", onclick: () => render(false) }, "Try again")];
   }
   if (mine !== latest) return;
+  view.classList.toggle("wide", !home);
+  if (home) byId("to-models").removeAttribute("aria-current");
+  else byId("to-models").setAttribute("aria-current", "page");
   view.replaceChildren(...nodes);
   const title = view.querySelector("h1").textContent;
-  document.title = config && location.hash.startsWith("#/model/") ? `${title} - ${config.name}` : config ? config.name : document.title;
+  document.title = config && !home ? `${title} - ${config.name}` : config ? config.name : document.title;
   if (moved) {
     window.scrollTo(0, 0);
     view.focus({ preventScroll: true });

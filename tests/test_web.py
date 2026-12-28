@@ -2,6 +2,7 @@ import http.client
 import json
 import pickle
 import re
+import socket
 import threading
 import time
 from pathlib import Path
@@ -105,6 +106,18 @@ def test_other_host_names_are_refused(page, host):
 def test_other_websites_cannot_start_anything(page, headers):
     assert page.raw("POST", "/api/jobs", ARCHIVE, headers=headers)[0] == 403
     assert page.get("/api/job")[1]["job"] is None
+
+
+def test_a_refusal_arrives_even_when_the_body_comes_late(page):
+    """Windows drops the answer if ModelVault hangs up with part of the request unread."""
+    body = b"x" * 50_000
+    with socket.create_connection(("127.0.0.1", page.port), timeout=10) as s:
+        s.sendall(f"POST /api/jobs HTTP/1.1\r\nHost: 127.0.0.1:{page.port}\r\nOrigin: https://evil.example\r\n"
+                  f"Content-Length: {len(body)}\r\n\r\n".encode())
+        time.sleep(0.2)
+        s.sendall(body)
+        time.sleep(0.2)
+        assert s.recv(100).startswith(b"HTTP/1.1 403")
 
 
 def test_a_post_without_an_origin_is_refused(page):
