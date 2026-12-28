@@ -45,15 +45,30 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 **Health** lists the models that need attention and the button that helps. **Quick scan** asks Telegram whether every part is still there and downloads nothing. Only **Verify** checks what is inside the parts. **This PC** shows the version and the Telegram connection, and tests the connections.
 
-- The website can store, continue, verify, sync, scan, list and search. It can't delete, replace or repair anything in your channel.
+- The website can store, continue, verify, sync, scan, list, search and change a model's category. It can't delete, replace or repair anything in your channel.
 - **Make it public** and **Take it down** on a model's page are described below. ModelVault asks on the PC each time.
-- **Sync** adds models that another PC stored in the channel to this PC's list. It only reads the channel. Models that are still uploading appear after they finish.
+- **Sync** adds models that another PC stored to this PC's list. It only reads the channel. With a storage group it also takes over changed categories and updates the list in its General topic. Models that are still uploading appear after they finish.
 - **Download** saves a stored model to `ModelVault` in this PC's Downloads folder and checks every file. ModelVault asks on the PC each time and shows the size, the free space and the folder. The website can't choose the folder or replace files that are already there. To use another folder, open the local page or run `restore`.
 - ModelVault runs in the background with no window. It closes when you click **Disconnect**, or after 15 minutes without use. It never closes during a transfer.
 - You can close the page during a transfer, but the PC has to stay on and awake.
 - It works on Windows, not on phones. To undo it, run `connect --remove`.
 
 **A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so click **Sync** or run `sync` to add models stored from the other one. Keep both PCs on the same version: 1.1.0 and older can't read models stored by a newer one.
+
+## Categories and the storage group
+
+Every model has a category: Chat, Coding, Vision, Image and video, Audio, Embeddings or Other. **Uncensored** is a label on top, so an uncensored coding model shows up under both. ModelVault suggests one from the model's name and what Hugging Face says. You can change it before storing, or later on the model's page. If it can't tell, it asks. For models you stored earlier, open **Not sorted yet** in the vault, check the suggestions and save them.
+
+**The storage group** is a private Telegram group with a topic for each category, because Telegram channels can't have topics. On **This PC**, click **Create storage group**, or run `group`. ModelVault makes the group and its topics, and gives you an invite link for your own Telegram accounts. The link works for 5 people and for 7 days. Anyone in the group can see and download every model, so only send it to people you trust.
+
+- New models go to the topic of their category. Uncensored ones go to the Uncensored topic.
+- Your channel and everything in it stay as they are, and those models keep working.
+- Only ModelVault's account can post in the storage topics. Everyone in the group can write in Discussion.
+- General has a short message for each model: its category, size and links to its files. This is also how a changed category reaches your other PC. ModelVault only believes messages its own account sent.
+- Changing a category later doesn't move the files. They stay in the topic they were first stored in.
+- **Don't delete a topic in Telegram. That deletes every model in it.**
+- Another PC with the same Telegram account finds the group by itself. Update ModelVault there first: 1.5.0 and older don't look in the group, so they can't see models stored in it.
+- This needs your own account, because a bot can't make a group.
 
 **Going back to an older version:** 1.4.0 changes how the list on this PC is saved, so 1.3.0 can't open it afterwards. ModelVault keeps a copy from before the change in `.modelvault\backups`. Models in the channel aren't affected.
 
@@ -104,7 +119,9 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 | `python modelvault.py mirror <number>` | Makes a private second copy on Hugging Face. Shows the size and asks |
 | `python modelvault.py copies <number>` | Checks the second copies |
 | `python modelvault.py schedule` | Adds a daily `check` to Windows Task Scheduler. Asks first |
-| `python modelvault.py sync` | Adds models that another PC stored in the channel |
+| `python modelvault.py sync` | Adds models that another PC stored, and takes over their categories |
+| `python modelvault.py category <number> [name]` | Shows or changes a model's category. Add `--uncensored` or `--no-uncensored` for the label |
+| `python modelvault.py group` | Makes the private storage group, after asking. Run it again for a new invite link or to put back a missing topic |
 | `python modelvault.py import <manifest>` | Adds a model back to the catalogue. Also takes a recovery kit folder |
 | `python modelvault.py publish <number>` | Makes a stored model public on GitHub. Shows the size and licence, then asks |
 | `python modelvault.py unpublish <number>` | Takes a public model down again. Asks first |

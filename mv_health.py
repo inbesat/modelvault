@@ -12,6 +12,7 @@ from pathlib import Path
 
 import modelvault as mv
 import mv_catalogue as mc
+import mv_group
 import mv_versions
 
 OLD_CHECK = timedelta(days=180)      # a full check older than this is worth repeating
@@ -208,12 +209,14 @@ def status() -> dict:
     """What this ModelVault is and can do. Quick, and works even when something is broken."""
     state, detail = telegram_state()
     answer = {"version": VERSION, "python": platform.python_version(), "telegram": {"state": state, "detail": detail},
-              "catalogue": {"ok": True, "version": mc.SCHEMA_VERSION, "detail": ""}, "device": None, "last_sync": None}
+              "catalogue": {"ok": True, "version": mc.SCHEMA_VERSION, "detail": ""}, "device": None, "last_sync": None,
+              "group": {"ready": False}}
     try:
         db = mv.open_db()
         try:
             answer["device"] = mc.local_device_id(db)
             answer["last_sync"] = mc.recall(db, "last_sync")
+            answer["group"]["ready"] = mv_group.saved(db) is not None
         finally:
             db.close()
     except (mv.VaultError, sqlite3.Error) as e:
@@ -252,6 +255,9 @@ async def cmd_doctor(_args) -> int:
             say("Telegram", None, "signed in")
             chat = await client.get_entity(cfg["channel"])
             say("Channel", mv.channel_problem(chat), "private, and this account can open it")
+            say_group = await mv_group.problem(client, cfg)
+            if say_group is not None:
+                say("Storage group", say_group or None, "private, and every topic is there")
         except mv.VaultError as e:
             say("Telegram", str(e), "")
         except (mv.errors.RPCError, ValueError):

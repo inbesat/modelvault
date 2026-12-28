@@ -73,7 +73,7 @@ def install() -> None:
     isolated.check(mv.HOME)
     hub, tg = make_hub(), FakeTelegram()
     if STORE.exists():
-        tg.messages = pickle.loads(STORE.read_bytes())
+        tg.messages, tg.groups = pickle.loads(STORE.read_bytes())
     pause = float(os.environ.get("FAKE_PAUSE", 0))
 
     class Client(type(tg.client())):
@@ -82,7 +82,7 @@ def install() -> None:
             return await super().__call__(request)
 
         async def disconnect(self):
-            STORE.write_bytes(pickle.dumps(tg.messages))
+            STORE.write_bytes(pickle.dumps((tg.messages, tg.groups)))
 
     async def connect(_cfg):
         return Client(tg)

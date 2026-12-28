@@ -113,6 +113,7 @@ def test_fresh_database_gets_foundation_without_backup(vault):
         "archive_snapshots", "archive_snapshot_files", "archive_storage_bindings",
         "verification_runs", "sync_outbox",
         "metadata_snapshots", "upstream_checks", "part_problems", "part_scans", "jobs",
+        "categories", "cards", "model_topics",
     }
     assert "models_new" not in tables
     assert [(r["name"], r["type"], r["notnull"], r["pk"]) for r in db.execute(

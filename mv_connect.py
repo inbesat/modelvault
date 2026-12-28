@@ -2,9 +2,9 @@
 
 A website can't start programs, so `connect` teaches Windows the modelvault:// link once.
 The site's button opens that link, the owner allows it, and a small server with no window
-answers on 127.0.0.1. It only answers that site, and only to store, verify, sync and look things up.
-It can also save a stored model to the Downloads folder, make it public or take it down, but asks on this
-computer every time.
+answers on 127.0.0.1. It only answers that site, and only to store, sort into categories, verify, sync and look
+things up. It can also save a stored model to the Downloads folder, make it public, take it down or make the
+storage group, but asks on this computer every time.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import modelvault as mv
+import mv_group
 import mv_health
 import mv_jobs
 import mv_publish
@@ -36,8 +37,9 @@ except ImportError:
 
 PORT = 8391                      # web/app.js and web/vercel.json name it too
 KEY = r"Software\Classes\modelvault"
-# Storing, checking and looking things up. Restore, publish and unpublish are separate, because they ask first.
-ACTIONS = ("archive", "continue", "verify", "sync", "check", "scan", "enrich", "doctor")
+# Storing, checking and looking things up. "share" only repeats sending a changed category to the storage group.
+ACTIONS = ("archive", "continue", "verify", "sync", "check", "scan", "enrich", "doctor", "share")
+ASKS_FIRST = ("restore", "publish", "unpublish", "group")
 COPY_KINDS = {"drive": "External drive copy", "mirror": "Private Hugging Face copy"}
 COPY_STATUSES = ("ready", "pending", "partial", "damaged")
 
@@ -351,7 +353,25 @@ class SiteHandler(mv_web.Handler):
             self.server.last_used = time.monotonic()
             self.server.asking.release()
 
+    def storage_group(self) -> int:
+        """Make the storage group, or repair it. The answer holds an invite link, so this asks every time."""
+        db = mv.open_db()
+        try:
+            there = mv_group.saved(db) is not None
+            job = mv_web.job_command(db, {"action": "group"})
+        finally:
+            db.close()
+        question = ("Make a new invite link for the storage group and show it on the website?\n\nWhoever opens the link can see every "
+                    f"model in the group. It works for {mv_group.LINK_USES} people, for {mv_group.LINK_DAYS} days." if there else
+                    f"Make a private Telegram group called \"{mv_group.TITLE}\"?\n\nIt gets a topic for each category, and new "
+                    "models are stored there. Your channel stays as it is. The website then shows an invite link for your own "
+                    "Telegram accounts.")
+        return self.start_if_allowed(f"{question}\n\nChoose No if you didn't just click this on the website.",
+                                     "no link was made" if there else "nothing was made", job)
+
     def start(self, body: dict) -> dict:
+        if body.get("action") == "group":
+            return {"id": self.storage_group()}
         if body.get("action") == "restore":
             return {"id": self.download(body)}
         if body.get("action") in ("publish", "unpublish"):
@@ -363,7 +383,7 @@ class SiteHandler(mv_web.Handler):
     def retry(self, number: int) -> int:
         """Trying again needs the same yes as the first time."""
         row = self.server.jobs.row(number)
-        if row["action"] in ("restore", "publish", "unpublish"):
+        if row["action"] in ASKS_FIRST:
             return self.start({"action": row["action"], "id": row["model_id"]})["id"]
         if row["action"] not in ACTIONS:
             raise mv_web.Refused(403, "The website can't do that. Open ModelVault on this PC.")
@@ -380,7 +400,7 @@ class SiteHandler(mv_web.Handler):
         if self.path == "/api/queue/next" and type(body.get("id")) is int:
             if self.server.jobs.row(body["id"])["action"] not in ACTIONS:
                 raise mv_web.Refused(403, "Change the order of this transfer on the PC.")
-        if self.path in ("/api/jobs", "/api/job/stop") or self.path.startswith("/api/queue/"):
+        if self.path in ("/api/jobs", "/api/job/stop", "/api/category") or self.path.startswith("/api/queue/"):
             return super().act(body)
         if self.path == "/api/open-page":
             self.open_page()

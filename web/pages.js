@@ -65,13 +65,13 @@ function transferRow(j, act, position) {
   const upload = ["archive", "continue"].includes(j.action);
   const retry = retryButtonLabel(j.action, j.state);
   const canMove = can("queue-controls") && position > 1 && !j.after_job &&
-    !(SITE && [...PC_ONLY, "restore", "publish", "unpublish"].includes(j.action));
+    !(SITE && [...PC_ONLY, "restore", "publish", "unpublish", "group"].includes(j.action));
   const node = h("li", { class: "transfer" },
     h("h3", {}, j.model_id ? h("a", { href: modelLink(j.model_id) }, j.title) : j.title),
     h("p", { class: "facts" }, word(j.stopping ? ["Stopping...", "warn"] : TRANSFER[j.state]), h("span", { class: "muted" }, transferTime(j)),
       j.origin === "page" && SITE && h("span", { class: "muted" }, "Started on this PC")),
     position && h("p", { class: "muted" }, j.after_job ? "Waiting for the previous transfer to finish" : `Queue position ${position}`),
-    numbersLine, track, j.message && h("p", { class: j.state === "failed" ? "bad" : "" }, j.message),
+    numbersLine, track, j.message && h("p", { class: j.state === "failed" ? "bad" : "" }, withInvite(j.message)),
     h("div", { class: "actions" },
       canMove && h("button", { type: "button", ...label("Run next"), onclick: () => act("next", j.id) }, "Run next"),
       j.state === "running" && !j.stopping && upload && j.model_id && can("queue-controls") &&
@@ -321,6 +321,18 @@ function folderForm(id, label, button, action, errors) {
     starter(button, () => ({ action, folder: folder.value }), errors));
 }
 
+// The website's question appears on the PC. The local page asks it here.
+function groupItem(ready, errors) {
+  const question = "Make a private Telegram group called \"ModelVault storage\"?\n\nIt gets a topic for each category, and new models are stored there. Your channel stays as it is.";
+  const button = h("button", { type: "button", "data-starts": "1", disabled: mustWait(),
+    onclick: () => (SITE || ready || confirm(question)) && start({ action: "group" }, errors,
+      SITE ? "ModelVault is asking you on this PC. Choose Yes there to continue." : "") },
+  ready ? "New invite link" : "Create storage group");
+  return h("li", {}, button, h("p", {}, ready
+    ? "Your storage group is ready, and new models go to the topic of their category. This makes a link to open the group on your phone, and puts back any topic that is missing."
+    : "Makes a private Telegram group with a topic for each category, like Chat, Coding and Vision. New models are stored there. Your channel stays as it is."));
+}
+
 async function pcPage() {
   const s = await api("/api/status");
   const errors = h("div", { role: "alert" });
@@ -339,13 +351,15 @@ async function pcPage() {
     h("dl", { class: "about" }, fact("ModelVault", s.version),
       fact("Telegram", { ready: "Set up", not_set_up: "Not set up", no_login: "Login missing", unreadable: "Settings can't be read" }[s.telegram.state], ready ? "good" : "bad"),
       fact("Last sync", s.last_sync ? when(s.last_sync) : "Never"),
+      s.group && fact("Storage group", s.group.ready ? "Ready" : "Not made yet"),
       fact("Public downloads", s.publishing ? "Set up" : "Not set up")),
     !s.catalogue.ok && h("div", { class: "note problem" }, h("p", {}, s.catalogue.detail)),
     !ready && (["not_set_up", "no_login"].includes(s.telegram.state) ? telegramNote() : h("div", { class: "note problem" }, h("p", {}, s.telegram.detail))),
     errors,
     h("section", {}, h("h2", {}, "Connections"), h("ul", { class: "jobs" },
       h("li", {}, starter("Test the connections", { action: "doctor" }, errors), h("p", {}, "Tries Telegram, your channel and Hugging Face, and says what is wrong if one doesn't work.")),
-      ready && h("li", {}, starter("Sync", { action: "sync" }, errors), h("p", {}, "Adds models that another PC stored in the same channel."))),
+      ready && h("li", {}, starter("Sync", { action: "sync" }, errors), h("p", {}, "Adds models that another PC stored with the same Telegram account.")),
+      ready && can("storage-group") && groupItem(s.group?.ready, errors)),
     !SITE && h("div", { class: "actions" }, opens("/api/setup", "Change the Telegram setup"), opens("/api/github", s.publishing ? "Change public downloads" : "Set up public downloads")), answer),
     SITE ? h("section", {}, h("h2", {}, "More in ModelVault on this PC"),
       h("p", {}, "Repairing, second copies on a drive, restoring to a folder you choose and the recovery kit are kept off the website. They are on ModelVault's own page."), openPageButton())

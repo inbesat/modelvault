@@ -1,7 +1,8 @@
 """Keeps this computer's list the same as the channel, when more than one computer stores models.
 
-Every finished model has a manifest in the channel. `sync` reads those and changes only the list on
-this computer. It never posts, edits or deletes anything in Telegram.
+Every finished model has a manifest in the channel or the storage group. `sync` reads those and changes only the
+list on this computer. With a storage group it also brings the messages in General up to date. It never deletes
+anything in Telegram.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from telethon import errors
 
 import modelvault as mv
 import mv_catalogue as mc
+import mv_group
 
 LARGEST = mc.MAX_MANIFEST_BYTES      # far above any real manifest, and small enough to hold in memory
 REPO = re.compile(r"[A-Za-z0-9_][\w.\-]*(/[\w.\-]+)?", re.ASCII)
@@ -36,19 +38,22 @@ def read_manifest(data: bytes, channel: int) -> dict | None:
     return info
 
 
-async def channel_manifests(client, channel: int) -> tuple[list[tuple[int, dict]], int]:
-    """(message id, manifest) for each one in the channel, oldest first, and how many couldn't be used."""
+async def channel_manifests(client, channel: int, *, own=False) -> tuple[list[tuple[int, dict]], int]:
+    """(message id, manifest) for each one in the channel, oldest first, and how many couldn't be used.
+
+    `own` leaves out what other people sent, because members of a group can write in it.
+    """
     found, skipped = [], 0
     try:
         async for message in client.iter_messages(channel, search="MANIFEST"):
-            if not (message.raw_text or "").startswith("MANIFEST ") or not message.document:
+            if not (message.raw_text or "").startswith("MANIFEST ") or not message.document or (own and not message.out):
                 continue
             manifest = None
             if message.document.size <= LARGEST:
                 data = b"".join([bytes(d) async for d in client.iter_download(message, request_size=mv.BLOCK)])
                 manifest = read_manifest(data, channel)
             if manifest:
-                found.append((message.id, manifest))
+                found.append((message.id, {**manifest, "topic": mv_group.topic_in(message)}))
             else:
                 skipped += 1
     except errors.BotMethodInvalidError:
@@ -203,21 +208,29 @@ def models(n: int) -> str:
 async def cmd_sync(_args) -> None:
     cfg = mv.load_config()
     client = await mv.connect(cfg)
+    db, results = mv.open_db(), []
     try:
         print("Reading the list of models in the channel...")
         manifests, skipped = await channel_manifests(client, cfg["channel"])
-    finally:
-        await client.disconnect()
-    archives: dict[tuple, list] = {}
-    for message_id, info in manifests:
-        archives.setdefault((info["archive_id"],) if info["archive_id"] else (info["repo"], info["revision"]),
-                            []).append((message_id, info))
-    db, results = mv.open_db(), []
-    try:
+        group = await mv_group.known(client, db, cfg)
+        if group:
+            try:
+                more, unread = await channel_manifests(client, group.chat, own=True)
+                manifests, skipped = [*manifests, *more], skipped + unread
+            except (errors.RPCError, ValueError):
+                print("The storage group can't be opened now, so only the channel was read.")
+                group = None
+        archives: dict[tuple, list] = {}
+        for message_id, info in manifests:
+            name = (info["archive_id"],) if info["archive_id"] else (info["repo"], info["revision"])
+            archives.setdefault((info["channel"], *name), []).append((message_id, info))
         progress = mv.CountProgress(len(archives), "Syncing archives")
-        for group in archives.values():
-            result, number = merge(db, group)
+        for group_of in archives.values():
+            result, number = merge(db, group_of)
             progress.add(1)
+            if number and result and group and (topic := group_of[-1][1]["topic"]):
+                with db:
+                    mv_group.note_topic(db, number, topic)
             if result:
                 results.append(result)
                 mv.log_event(db, number, "synced", {"added": "found in the channel",
@@ -225,11 +238,21 @@ async def cmd_sync(_args) -> None:
                 print(f"  {result:<8} {mv.model_label(mv.find_model(db, str(number)))}")
         if archives:
             progress.finish()
+        moved = 0
+        if group:
+            try:
+                moved = await mv_group.read_cards(client, db, group)
+                await mv_group.update_cards(client, db, group)
+            except errors.RPCError:
+                print("The list in the storage group couldn't be read now. The next sync tries again.")
         with db:
             mc.remember(db, "last_sync", mv.now())
     finally:
         db.close()
+        await client.disconnect()
     said = [f"{word} {models(results.count(word.lower()))}." for word in ("Added", "Updated") if word.lower() in results]
+    if moved:
+        said.append(f"Changed the category of {models(moved)}.")
     if not said:
         said.append("Nothing new.")
     if skipped:

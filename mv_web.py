@@ -23,7 +23,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import modelvault as mv
 import mv_catalogue as mc
+import mv_categories
 import mv_details
+import mv_group
 import mv_health
 import mv_publish
 import mv_search
@@ -59,7 +61,7 @@ BODY_LIMIT = 100_000
 PORTS = range(8377, 8387)        # the first free one, unless the owner chose
 IDLE_SECONDS = 15 * 60           # an open page asks more often than this
 FEATURES = ["sync", "download", "publish", "details", "queue", "status", "health", "versions", "saved-card", "enrich", "scan",
-            "check", "doctor", "queue-controls"]      # the website may be newer than the ModelVault on this computer
+            "check", "doctor", "queue-controls", "categories", "storage-group"]      # the website may be newer than the ModelVault on this computer
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://huggingface.co; "
                                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -99,6 +101,14 @@ def chosen_folder(body: dict) -> str:
     return folder
 
 
+def category_options(body: dict) -> list[str]:
+    """The category chosen on the store page. An older website doesn't send one."""
+    if body.get("category") is None:
+        return []
+    need(isinstance(body["category"], str) and body["category"] in mv_categories.NAMES, "Choose a category.")
+    return [f"--category={body['category']}", "--uncensored" if body.get("uncensored") is True else "--no-uncensored"]
+
+
 TITLES = {"verify": "Verifying", "check": "Checking the original of", "repair": "Repairing", "scan": "Looking for the parts of",
           "copies": "Checking second copies of", "enrich": "Filling in details of", "mirror": "Copying to Hugging Face:"}
 ALL_TITLES = {"check": "Checking every original", "scan": "Looking for the parts of every model",
@@ -118,9 +128,11 @@ def job_command(db, body: dict) -> dict:
         need(isinstance(picks, list) and len(picks) <= 500 and all(isinstance(p, str) for p in picks),
              "Choose which files to archive.")
         return job(f"Storing {repo}", ["archive", f"https://huggingface.co/{repo}/tree/{commit}", "--yes",
-                                       *(f"--pick={p}" for p in picks)], repo=repo)
+                                       *(f"--pick={p}" for p in picks), *category_options(body)], repo=repo)
     if action == "sync":
         return job("Reading the channel", ["sync"])
+    if action == "group":            # the page has already asked
+        return job("Setting up the storage group", ["group", "--yes"])
     if action == "doctor":
         return job("Testing the connections", ["doctor"])
     if action in ALL_TITLES and "id" not in body:
@@ -186,7 +198,13 @@ def get_inspect(query) -> dict:
     if only:
         default = {i for i, c in enumerate(choices) if any(f["path"] == only for f in c["files"])}
         need(default or any(f["path"] == only for f in small), f"{only} isn't in this model.")
+    db = mv.open_db()
+    try:
+        category = mv_categories.for_page(db, info["repo"], info.get("details", {}).get("task"), info.get("tags"))
+    finally:
+        db.close()
     return {"repo": info["repo"], "commit": info["commit"], "license": info["license"], "gated": info["gated"],
+            "category": category,
             "small": {"count": len(small), "size": sum(f["size"] for f in small)},
             "facts": info.get("details", {}),
             "choices": [{"name": c["name"], "size": c["size"], "count": len(c["files"]), "suggested": i in default,
@@ -274,6 +292,20 @@ def post_mark(body) -> dict:
     finally:
         db.close()
     return {}
+
+
+def post_category(body) -> bool:
+    """Save a category on this PC. Returns whether the storage group still has to hear about it."""
+    need(isinstance(body.get("category"), str) and body["category"] in mv_categories.NAMES, "Choose a category.")
+    need(isinstance(body.get("uncensored", False), bool), "Is it uncensored?")
+    db = mv.open_db()
+    try:
+        m = known_model(db, body)
+        with db:
+            changed = mv_categories.put(db, m["repo"], body["category"], body.get("uncensored", False))
+        return changed and mv_group.saved(db) is not None
+    finally:
+        db.close()
 
 
 GETS = {"/api/vault": get_vault, "/api/model": get_model, "/api/inspect": get_inspect,
@@ -698,6 +730,15 @@ class Handler(_LoopbackHandler):
     def retry(self, number: int) -> int:
         return self.server.jobs.retry(number)
 
+    def category(self, body: dict) -> dict:
+        if post_category(body):
+            try:
+                self.server.jobs.add(action="share", title="Updating the list in the storage group",
+                                     argv=["category", "--share"], origin=self.origin)
+            except Refused:
+                pass             # one is waiting already, and it sends every change
+        return {}
+
     def act(self, body: dict) -> dict:
         if self.path == "/api/jobs":
             return self.start(body)
@@ -708,6 +749,8 @@ class Handler(_LoopbackHandler):
             return {}
         if self.path == "/api/mark":
             return post_mark(body)
+        if self.path == "/api/category":
+            return self.category(body)
         if self.path == "/api/setup":
             start_hidden("setup", "--web")
             return {}

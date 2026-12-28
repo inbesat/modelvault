@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx2
-from telethon import errors, functions, types
+from telethon import errors, functions, types, utils
 
 import modelvault as mv
 
@@ -15,10 +15,14 @@ yield_to_loop = asyncio.sleep
 
 
 class FakeTelegram:
-    """One channel. Enforces the documented upload rules and can be told to fail."""
+    """One channel, and any private groups made next to it. Enforces the documented upload rules and can be told to fail."""
 
     def __init__(self):
         self.messages = {}
+        self.groups = {}              # chat id -> FakeGroup
+        self.is_bot = False
+        self.refuse = {}              # request class -> error to raise
+        self.asked = []               # every request that wasn't an upload block
         self.uploads = {}
         self.blocks_seen = 0
         self.max_in_flight = self.in_flight = 0
@@ -32,9 +36,46 @@ class FakeTelegram:
     def client(self):
         return FakeClient(self)
 
-    def corrupt(self, message_id):
-        m = self.messages[message_id]
+    def box(self, chat):
+        """The messages of a chat. Anything that isn't a group is the channel."""
+        chat = utils.get_peer_id(chat) if not isinstance(chat, int) else chat
+        if chat in self.groups:
+            return self.groups[chat].messages
+        if chat in self.gone:
+            raise errors.ChannelPrivateError(None)
+        return self.messages
+
+    gone = ()                         # ids of deleted groups
+
+    def corrupt(self, message_id, chat=0):
+        m = self.box(chat)[message_id]
         m.data = bytes([m.data[0] ^ 0xFF]) + m.data[1:]
+
+
+class FakeGroup:
+    """A group with topics. A topic is the message that opened it, like in Telegram."""
+
+    def __init__(self, number, title, forum=True):
+        self.entity = types.Channel(id=number, title=title, photo=None, date=None, creator=True, megagroup=True,
+                                    forum=forum, access_hash=1)
+        self.messages, self.topics, self.next_id = {}, {1: SimpleNamespace(title="General", closed=False)}, 2
+        self.links, self.rights, self.history_hidden = 0, None, True
+
+    def add(self, text, topic=None, out=True, **more):
+        assert topic is None or topic in self.topics, "posted in a topic that doesn't exist"
+        mid, self.next_id = self.next_id, self.next_id + 1
+        reply = SimpleNamespace(forum_topic=True, reply_to_msg_id=topic, reply_to_top_id=None) if topic else None
+        self.messages[mid] = SimpleNamespace(**{"id": mid, "raw_text": text, "caption": text, "document": None, "data": None,
+                                                "name": None, "out": out, "reply_to": reply, **more})
+        return self.messages[mid]
+
+    def drop_topic(self, topic):
+        """Deleting a topic in Telegram deletes everything in it."""
+        del self.topics[topic]
+        self.messages = {i: m for i, m in self.messages.items() if not (m.reply_to and m.reply_to.reply_to_msg_id == topic)}
+
+    def titled(self, title):
+        return next(i for i, t in self.topics.items() if t.title == title)
 
 
 class FakeClient:
@@ -42,8 +83,90 @@ class FakeClient:
         self.tg = tg
         self.connected = True
 
+    def group(self, peer):
+        chat = utils.get_peer_id(peer)
+        if chat not in self.tg.groups:
+            raise errors.ChannelPrivateError(None)
+        return self.tg.groups[chat]
+
+    async def about_groups(self, r):
+        tg, f = self.tg, functions
+        tg.asked.append(type(r).__name__)
+        if type(r) in tg.refuse:
+            raise tg.refuse[type(r)]
+        if isinstance(r, f.channels.CreateChannelRequest):
+            if tg.is_bot:
+                raise errors.BotMethodInvalidError(r)
+            assert r.megagroup and not r.broadcast
+            group = FakeGroup(500 + len(tg.groups), r.title, bool(r.forum))
+            tg.groups[utils.get_peer_id(group.entity)] = group
+            return SimpleNamespace(chats=[group.entity])
+        group = self.group(r.channel if hasattr(r, "channel") else r.peer)
+        if isinstance(r, f.messages.CreateForumTopicRequest):
+            assert group.entity.forum and r.random_id
+            topic = group.add("")
+            topic.raw_text = topic.caption = ""
+            group.topics[topic.id] = SimpleNamespace(title=r.title, closed=False)
+            return types.Updates([types.UpdateMessageID(topic.id, r.random_id)], [], [], None, 0)
+        if isinstance(r, f.messages.EditForumTopicRequest):
+            if group.topics[r.topic_id].closed == r.closed:
+                raise errors.BadRequestError(r, "TOPIC_NOT_MODIFIED")
+            group.topics[r.topic_id].closed = r.closed
+        elif isinstance(r, f.messages.GetForumTopicsByIDRequest):
+            return SimpleNamespace(topics=[SimpleNamespace(id=i, title=group.topics[i].title, closed=group.topics[i].closed)
+                                           if i in group.topics else types.ForumTopicDeleted(i) for i in r.topics])
+        elif isinstance(r, f.messages.EditChatDefaultBannedRightsRequest):
+            group.rights = r.banned_rights
+        elif isinstance(r, f.channels.TogglePreHistoryHiddenRequest):
+            if group.history_hidden == r.enabled:
+                raise errors.ChatNotModifiedError(r)
+            group.history_hidden = r.enabled
+        elif isinstance(r, f.channels.ToggleForumRequest):
+            group.entity.forum = r.enabled
+        elif isinstance(r, f.messages.ExportChatInviteRequest):
+            group.links += 1
+            return SimpleNamespace(link=f"https://t.me/+invite{group.links}")
+        else:
+            raise AssertionError(f"unexpected request {type(r).__name__}")
+        return True
+
+    async def get_me(self):
+        return SimpleNamespace(bot=self.tg.is_bot, username="storage", first_name="Storage")
+
+    async def iter_dialogs(self):
+        if self.tg.is_bot:
+            raise errors.BotMethodInvalidError(None)
+        for group in list(self.tg.groups.values()):
+            yield SimpleNamespace(entity=group.entity)
+
+    async def get_entity(self, chat):
+        if chat not in self.tg.groups and chat not in self.tg.gone:
+            return types.Channel(id=1, title="ModelVault", photo=None, date=None, creator=True, broadcast=True)
+        return self.group(types.PeerChannel(utils.resolve_id(chat)[0])).entity
+
+    async def send_message(self, chat, text, *, link_preview=True, parse_mode=(), silent=None, reply_to=None):
+        assert parse_mode is None and len(text) <= 4096
+        if (fail := self.tg.refuse.get("send_message")):
+            raise fail
+        return self.group(types.PeerChannel(utils.resolve_id(chat)[0])).add(text, reply_to)
+
+    async def edit_message(self, chat, message, text, *, link_preview=True, parse_mode=()):
+        assert parse_mode is None
+        if (fail := self.tg.refuse.get("edit_message")):
+            raise fail
+        found = self.tg.box(chat).get(message)
+        if found is None:
+            raise errors.MessageIdInvalidError(None)
+        assert found.out, "only your own messages can be edited"
+        if found.raw_text == text:
+            raise errors.MessageNotModifiedError(None)
+        found.raw_text = found.caption = text
+        return found
+
     async def __call__(self, request):
         tg = self.tg
+        if not isinstance(request, (functions.upload.SaveBigFilePartRequest, functions.upload.SaveFilePartRequest)):
+            return await self.about_groups(request)
         number, tg.blocks_seen = tg.blocks_seen, tg.blocks_seen + 1
         tg.in_flight += 1
         tg.max_in_flight = max(tg.max_in_flight, tg.in_flight)
@@ -67,7 +190,7 @@ class FakeClient:
         finally:
             tg.in_flight -= 1
 
-    async def send_file(self, channel, file, caption="", **_kw):
+    async def send_file(self, channel, file, caption="", reply_to=None, **_kw):
         tg = self.tg
         if isinstance(file, types.InputMediaUploadedDocument):
             handle, name = file.file, file.attributes[0].file_name
@@ -82,17 +205,23 @@ class FakeClient:
         else:
             data, name = file.read(), file.name
             size = len(data)
+        if channel in tg.groups:
+            group = tg.groups[channel]
+            if reply_to is not None and reply_to not in group.topics:
+                raise errors.TopicDeletedError(None)
+            return group.add(caption, reply_to, name=name, data=data, document=SimpleNamespace(size=size))
+        assert reply_to is None, "a channel has no topics"
         mid = max(tg.messages, default=100) + 1
         tg.messages[mid] = SimpleNamespace(id=mid, name=name, caption=caption, raw_text=caption, data=data,
                                            document=SimpleNamespace(size=size))
         return tg.messages[mid]
 
     async def get_messages(self, channel, ids):
-        return [self.tg.messages.get(i) for i in ids]
+        return [self.tg.box(channel).get(i) for i in ids]
 
     async def iter_messages(self, channel, *, search):
         """Newest first, and whole words only, like Telegram's search."""
-        for m in sorted(self.tg.messages.values(), key=lambda m: -m.id):
+        for m in sorted(self.tg.box(channel).values(), key=lambda m: -m.id):
             if search.lower() in re.findall(r"\w+", m.raw_text.lower()):
                 yield m
 
@@ -114,7 +243,7 @@ class FakeClient:
 
     async def delete_messages(self, channel, ids):
         for i in ids:
-            self.tg.messages.pop(i, None)
+            self.tg.box(channel).pop(i, None)
 
     async def disconnect(self):
         self.connected = False

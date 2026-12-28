@@ -118,7 +118,7 @@ def test_search_offline_is_explained(shop, capsys):
 
 def test_archive_and_mark_from_the_results(shop, monkeypatch, capsys):
     monkeypatch.setattr(ms, "can_ask", lambda: True)
-    answers = iter(["9", "m2", "2", "", "y"])      # bad number, mark, archive, suggested version, yes
+    answers = iter(["9", "m2", "2", "", "y", ""])      # bad number, mark, archive, suggested version, yes, category
     monkeypatch.setattr("builtins.input", lambda _p: next(answers))
     assert shop.run("search") == 0
     capsys.readouterr()

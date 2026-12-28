@@ -9,6 +9,7 @@ from huggingface_hub.errors import (
 import modelvault as mv
 import mv_catalogue as mc
 import mv_copies
+import mv_group
 
 # A public repo that should always exist. If it seems missing too, the network is lying.
 KNOWN_REPO = "openai-community/gpt2"
@@ -154,7 +155,7 @@ async def bad_parts(client, channel, parts, progress) -> list:
 
 async def replace_part(client, db, m, f, part, read, progress) -> None:
     msg_id, sha, _ = await mv.send_part(client, m["channel"], read, f, part["idx"],
-                                        mv.model_label(m), progress, mv.FileHash(f["size"]))
+                                        mv.model_label(m), progress, mv.FileHash(f["size"]), mv_group.topic_of(db, m))
     if sha != part["sha256"]:
         await client.delete_messages(m["channel"], [msg_id])     # only the part just uploaded
         raise mv.SourceError(f"What Hugging Face sent for {mv.shown(f['path'])} isn't the archived version, "
@@ -230,6 +231,7 @@ async def cmd_repair(args) -> None:
                                       ).strip().lower() not in ("", "y", "yes"):
                 print("Nothing was uploaded.")
                 return
+            await mv_group.place(client, db, cfg, m)
             progress = mv.Progress(size, "Repairing")
             async with mv_copies.Sources(db, m, skip=("telegram",)) as sources:
                 for f, p in bad:

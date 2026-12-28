@@ -97,6 +97,12 @@ const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const modelLink = (id) => `#/model?id=${id}`;
 const addLink = (link) => `#/add?link=${encodeURIComponent(link)}`;
 
+// The one address a command prints that is meant to be opened: the invite link of the storage group.
+function withInvite(text) {
+  return text.split(/(https:\/\/t\.me\/\+[\w-]+)/).map((bit, i) =>
+    (i % 2 ? h("a", { href: bit, target: "_blank", rel: "noopener noreferrer" }, bit) : bit));
+}
+
 const STATUS = {
   verified: ["Verified", "good"],
   stored: ["Stored, not verified yet", ""],
@@ -240,7 +246,7 @@ function showJob() {
   const state = byId("job-state");
   const text = stopping ? "Stopping..." : running ? (p ? "" : "Working...") :
     { done: job.message || "Finished.", stopped: job.message || "Stopped. Finished parts are kept.", failed: job.message }[job.state];
-  if (state.textContent !== text) state.textContent = text;
+  if (state.textContent !== text) state.replaceChildren(...withInvite(text || ""));
   state.className = job.state === "failed" ? "bad" : stopping ? "warn" : "";
   byId("job-details").hidden = job.log.length === 0;
   byId("job-log").textContent = job.log.join("\n");
@@ -268,7 +274,7 @@ async function checkJobRetry() {
 }
 
 // Drawing the page again would throw away what someone is choosing or typing.
-const filling = () => /^#\/(add|pc)/.test(location.hash)
+const filling = () => /^#\/(add|pc)/.test(location.hash) || view.querySelector("[data-unsaved]")
   || (view.contains(document.activeElement) && document.activeElement.matches("input, select"));
 
 let poll = 0;
@@ -576,6 +582,11 @@ byId("disconnect").addEventListener("click", async () => {
 const SHELVES = [["", "All models"], ["verified", "Verified"], ["stored", "Not verified yet"], ["damaged", "Damaged"],
   ["incomplete", "Unfinished"], ["public", "Public"], ["lost", "Original gone or changed"],
   ["important", "Marked important"]];
+// The same names as in mv_categories.py. A model can be on its own shelf and on the uncensored one.
+const CATEGORIES = [["chat", "Chat"], ["coding", "Coding"], ["vision", "Vision"], ["image", "Image and video"], ["audio", "Audio"],
+  ["embeddings", "Embeddings"], ["other", "Other"]];
+const KINDS = [...CATEGORIES, ["uncensored", "Uncensored"], ["none", "Not sorted yet"]];
+const nameOf = (list, key) => list.find(([k]) => k === key)?.[1];
 let published = new Set();     // numbers of the models that anyone can download
 
 function onShelf(m, shelf) {
@@ -585,21 +596,114 @@ function onShelf(m, shelf) {
   return !shelf || m.status === shelf;
 }
 
-const shelfLinks = SHELVES.map(([shelf, name]) =>
-  h("a", { href: shelf ? `#/?show=${shelf}` : "#/", "data-shelf": shelf }, h("span", {}, name), h("span", { class: "count" })));
-byId("shelves").append(...shelfLinks);
+function ofKind(m, kind) {
+  if (kind === "uncensored") return m.uncensored;
+  return !kind || (m.category || "none") === kind;
+}
+
+function vaultLink(shelf, kind) {
+  const query = new URLSearchParams({ ...(shelf && { show: shelf }), ...(kind && { category: kind }) }).toString();
+  return query ? `#/?${query}` : "#/";
+}
+
+const shelfLink = (shelf, kind, name) => h("a", { href: vaultLink(shelf, kind), "data-shelf": shelf, "data-kind": kind },
+  h("span", {}, name), h("span", { class: "count" }));
+const kindLinks = KINDS.map(([kind, name]) => shelfLink("", kind, name));
+const kindHeading = h("span", { class: "nav-group" }, "Categories");
+const shelfLinks = [...SHELVES.map(([shelf, name]) => shelfLink(shelf, "", name)), ...kindLinks];
+byId("shelves").append(...shelfLinks.filter((link) => !kindLinks.includes(link)), kindHeading, ...kindLinks);
 
 // Empty shelves stay away, except the one being looked at.
-function showShelves(models, open) {
+function showShelves(models, open, openKind = "") {
   byId("shelves").hidden = !connected || models.length === 0;
+  kindHeading.hidden = !can("categories");
   for (const link of shelfLinks) {
-    const { shelf } = link.dataset;
-    const size = models.filter((m) => onShelf(m, shelf)).length;
-    link.hidden = size === 0 && shelf !== open;
+    const { shelf, kind } = link.dataset;
+    const size = models.filter((m) => onShelf(m, shelf) && ofKind(m, kind)).length;
+    const current = shelf === open && kind === openKind;
+    link.hidden = (size === 0 && !current) || (kind !== "" && !can("categories"));
     link.querySelector(".count").textContent = size;
-    if (shelf === open) link.setAttribute("aria-current", "true");
+    if (current) link.setAttribute("aria-current", "true");
     else link.removeAttribute("aria-current");
   }
+}
+
+// Every page but the vault itself, which counts its own list.
+function countShelves() {
+  const mine = latest;
+  api("/api/vault").then((v) => { if (mine === latest) showShelves(v.models, null, null); }).catch(() => null);
+}
+
+// ---------------------------------------------------------------- choosing a category
+
+// Starts with the choice that was made, or else ModelVault's guess. Without either, the person has to choose.
+function categoryPicker(id, now, changed) {
+  const box = select(id, "Category", [...(now.category ? [] : [["", "Choose one"]]), ...CATEGORIES], now.category || "");
+  const list = box.querySelector("select");
+  const free = h("input", { type: "checkbox", id: `${id}-uncensored`, checked: now.uncensored });
+  for (const control of [list, free]) control.addEventListener("change", () => { box.dataset.unsaved = "1"; changed(); });
+  return { nodes: [box, h("label", { class: "tick", for: free.id }, free, "Uncensored")],
+    value: () => ({ category: list.value || null, uncensored: free.checked }) };
+}
+
+async function saveCategory(m, value) {
+  await api("/api/category", { id: m.id, ...value });
+  followJob();
+}
+
+// Not sorted yet: each one starts with the guess, and nothing is saved until someone agrees.
+function sorter(models) {
+  const seen = new Set();
+  const first = models.filter((m) => !m.category && !seen.has(m.repo) && seen.add(m.repo));
+  const problem = h("div", { role: "alert" });
+  const all = h("button", { type: "button", class: "main" }, "Save all of these");
+  const pickers = first.map((m) => categoryPicker(`sort-${m.id}`, m.suggested || {}, update));
+  function update() { all.disabled = pickers.every((p) => !p.value().category); }
+  all.addEventListener("click", async () => {
+    all.disabled = true;
+    try {
+      for (const [i, m] of first.entries()) if (pickers[i].value().category) await saveCategory(m, pickers[i].value());
+      if (pickers.every((p) => p.value().category)) location.hash = "#/";
+      else render(false);
+    } catch (e) {
+      if (e instanceof NotConnected) return lost(e);
+      problem.replaceChildren(h("p", { class: "bad" }, e.message));
+      update();
+    }
+  });
+  update();
+  return h("section", {}, h("p", {}, "ModelVault filled in what it could tell from Hugging Face. Check them, change what is wrong, then save."),
+    h("ul", { class: "sorting" }, first.map((m, i) => h("li", {}, h("a", { href: modelLink(m.id) }, m.repo), h("div", { class: "row" }, pickers[i].nodes)))),
+    h("div", { class: "actions" }, all), problem);
+}
+
+function categorySection(m, saved) {
+  const status = h("p", { class: "muted", role: "status" });
+  const save = h("button", { type: "button", onclick: async () => {
+    save.disabled = true;
+    try {
+      const value = picker.value();
+      await saveCategory(m, value);
+      Object.assign(m, value);
+      saved();
+      delete picker.nodes[0].dataset.unsaved;
+      status.textContent = "Saved.";
+    } catch (e) {
+      if (e instanceof NotConnected) return lost(e);
+      status.textContent = e.message;
+      save.disabled = false;
+    }
+  } }, "Save category");
+  const update = () => {
+    const now = picker.value();
+    save.disabled = !now.category || (now.category === m.category && now.uncensored === m.uncensored);
+    status.textContent = "";
+  };
+  const picker = categoryPicker("category", m.category ? m : m.suggested || {}, update);
+  update();
+  status.textContent = m.category ? "" : "Nobody chose this yet. It is what ModelVault would pick.";
+  return h("section", {}, h("h2", {}, "Category"), picker.nodes, h("div", { class: "actions" }, save), status,
+    h("p", { class: "muted" }, "Files stay in the Telegram topic they were first stored in."));
 }
 
 // ---------------------------------------------------------------- pages
@@ -696,7 +800,7 @@ function vaultRow(m) {
   else if (SITE && features.includes("download")) actions.push(downloader(m, problem));
   const row = h("li", { class: "model" },
     h("div", { class: "title" }, h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)),
-      tags([m.family || m.architecture, m.parameters && `${brief.format(m.parameters)} params`, ...weightFacts(m),
+      tags([nameOf(CATEGORIES, m.category), m.uncensored && "Uncensored", m.family || m.architecture, m.parameters && `${brief.format(m.parameters)} params`, ...weightFacts(m),
         m.context && `${whole.format(m.context)} context`, m.license]),
       h("p", { class: "muted file" }, m.commit.slice(0, 10), " · ", when(m.created),
         weights.length > 0 && ` · ${count(weights.length, "weight file", "weight files")}`)),
@@ -710,6 +814,7 @@ async function vaultPage(query) {
   const viewId = latest;
   published = new Set();
   const show = SHELVES.some(([shelf]) => shelf === query.get("show")) ? query.get("show") : "";
+  const kind = can("categories") && KINDS.some(([key]) => key === query.get("category")) ? query.get("category") : "";
   const v = await api("/api/vault");
   const saved = new Set(v.models.map((m) => m.repo));
   const wanted = Object.keys(v.marks).filter((repo) => !saved.has(repo));
@@ -720,14 +825,16 @@ async function vaultPage(query) {
   const format = select("vault-format", "Format", [["", "All formats"], ...formats.map(f => [f, f])], vaultFormat);
   format.addEventListener("change", e => { vaultFormat = e.target.value; fill(); });
   const shelf = select("vault-status", "Collection", SHELVES.filter(([key]) => key !== "public" || canPublish()), show);
-  shelf.addEventListener("change", e => { location.hash = e.target.value ? `#/?show=${e.target.value}` : "#/"; });
+  shelf.addEventListener("change", e => { location.hash = vaultLink(e.target.value, kind); });
+  const kinds = select("vault-category", "Category", [["", "All categories"], ...KINDS], kind);
+  kinds.addEventListener("change", e => { location.hash = vaultLink(show, e.target.value); });
   const rows = new Map();
   let limit = 30;
   const more = h("button", { type: "button", onclick: () => { limit += 30; fill(false); } }, "Show more");
   const reset = h("button", { type: "button", onclick: () => {
     words.value = vaultWords = vaultFormat = "";
     format.querySelector("select").value = "";
-    if (show) location.hash = "#/";
+    if (show || kind) location.hash = "#/";
     else fill();
   } }, "Clear filters");
   const order = select("vault-order", "Order", Object.entries(ORDERS).map(([key, [name]]) => [key, name]), vaultOrder);
@@ -740,7 +847,7 @@ async function vaultPage(query) {
   function fill(resetLimit = true) {
     if (resetLimit) limit = 30;
     const typed = vaultWords.toLowerCase().split(/\s+/).filter(Boolean);
-    const found = v.models.filter(m => onShelf(m, show) && matchesArchive(m, typed, vaultFormat))
+    const found = v.models.filter(m => onShelf(m, show) && ofKind(m, kind) && matchesArchive(m, typed, vaultFormat))
       .sort(ORDERS[vaultOrder][1]);
     list.replaceChildren(...found.slice(0, limit).map(m => {
       if (!rows.has(m.id)) {
@@ -752,7 +859,7 @@ async function vaultPage(query) {
     }));
     list.hidden = !found.length;
     more.hidden = found.length <= limit;
-    reset.hidden = !typed.length && !vaultFormat && !show;
+    reset.hidden = !typed.length && !vaultFormat && !show && !kind;
     status.textContent = found.length ? `Showing ${list.children.length} of ${count(found.length, "archive", "archives")}`
       : "No matching archives. Try another collection or clear your filters.";
   }
@@ -764,31 +871,36 @@ async function vaultPage(query) {
     published = new Set(now.public);
     for (const [id, node] of rows) if (published.has(id)) node.querySelector(".facts").append(word(["Public", "good"]));
     if (!list.isConnected && !status.isConnected) return;
-    showShelves(v.models, show);
+    showShelves(v.models, show, kind);
     fill(false);
   }
   if (v.models.length > 0 && canPublish()) {
     const asked = markPublic();
     if (show === "public") await asked;
   }
-  showShelves(v.models, show);
+  showShelves(v.models, show, kind);
   fill();
   const total = count(v.models.length, "archive", "archives");
+  const unsorted = can("categories") ? new Set(v.models.filter((m) => !m.category).map((m) => m.repo)).size : 0;
+  const everything = !show && !kind;
   return [
-    h("div", { class: "head" }, h("div", {}, h("h1", {}, "Your vault"),
-      h("p", { class: "muted" }, `${total} across ${count(saved.size, "repository", "repositories")}`)),
+    h("div", { class: "head" }, h("div", {}, h("h1", {}, kind ? nameOf(KINDS, kind) : "Your vault"),
+      !kind && h("p", { class: "muted" }, `${total} across ${count(saved.size, "repository", "repositories")}`)),
       h("div", { class: "tools" }, v.connected && canSync && starter("Sync", { action: "sync" }, errors),
         h("a", { class: "button", href: "#/find" }, "Find models"))),
-    errors, v.models.length > 0 && overview(v.models),
-    h("div", { class: "panel" }, v.connected ? linkForm() : telegramNote(v.telegram_state)),
+    errors, kind === "none" && unsorted > 0 && sorter(v.models),
+    !kind && v.models.length > 0 && overview(v.models),
+    everything && unsorted > 0 && h("div", { class: "note" }, h("p", {}, `${count(unsorted, "model has", "models have")} no category yet. `,
+      h("a", { href: "#/?category=none" }, "Sort them"))),
+    !kind && h("div", { class: "panel" }, v.connected ? linkForm() : telegramNote(v.telegram_state)),
     !can("queue") && updateNote(),
     v.models.length === 0
       ? h("p", { class: "muted" }, v.connected ? "No models are on this PC's list yet. Paste a link above to store one, or click Sync if another PC already has."
         : "No models are on this PC's list yet.")
-      : [h("div", { class: "filters" }, h("div", { class: "field wide" }, h("label", { for: "vault-words" }, "Search your vault"), words),
-          shelf, formats.length > 0 && format, order),
+      : (kind !== "none" || !unsorted) && [h("div", { class: "filters" }, h("div", { class: "field wide" }, h("label", { for: "vault-words" }, "Search your vault"), words),
+          shelf, can("categories") && kinds, formats.length > 0 && format, order),
         h("div", { class: "result-line" }, status, reset), list, more],
-    wanted.length > 0 && !show && h("section", {}, h("h2", {}, "Marked important, not stored"),
+    wanted.length > 0 && everything && h("section", {}, h("h2", {}, "Marked important, not stored"),
       h("ul", { class: "plain" }, wanted.map((repo) => h("li", {}, h("a", { href: addLink(repo) }, repo))))),
   ].flat();
 }
@@ -804,16 +916,18 @@ async function addPage(query) {
   const total = h("p");
   const check = h("input", { type: "checkbox", id: "then-verify" });
   const button = starter("", () => ({ action: "archive", repo: info.repo, commit: info.commit, then_verify: check.checked,
-    picks: info.choices.filter((_, i) => boxes[i].checked).map((c) => c.name) }), errors, true);
+    picks: info.choices.filter((_, i) => boxes[i].checked).map((c) => c.name), ...(picker && picker.value()) }), errors, true);
+  const picker = info.category && categoryPicker("category", info.category, update);
 
   function update() {
     const picked = info.choices.filter((_, i) => boxes[i].checked);
     const size = info.small.size + picked.reduce((a, c) => a + c.size, 0);
     const none = info.choices.length > 0 && picked.length === 0;
-    button.dataset.off = none ? "1" : "";
-    button.disabled = none || mustWait();
+    const unsure = Boolean(picker) && !picker.value().category;
+    button.dataset.off = none || unsure ? "1" : "";
+    button.disabled = none || unsure || mustWait();
     button.textContent = `Store ${human(size)} in Telegram`;
-    total.textContent = none ? "Choose at least one version."
+    total.textContent = none ? "Choose at least one version." : unsure ? "Choose a category. Hugging Face doesn't say what kind of model this is."
       : `${human(size)} to archive · about ${human((check.checked ? 3 : 2) * size)} of internet data for upload${check.checked ? " and verification" : ""}. Model weights stream through memory.`;
   }
   check.addEventListener("change", update);
@@ -834,7 +948,7 @@ async function addPage(query) {
               c.suggested && h("span", { class: "good" }, " Suggested"), tags(weightFacts(c, meta))),
             h("span", { class: "size" }, human(c.size)))))),
         h("p", { class: "muted" }, `Always included: ${count(info.small.count, "small file", "small files")}, ${human(info.small.size)}.`))),
-      h("div", { class: "side" }, h("section", { class: "panel" }, h("h2", {}, "Store in Telegram"), total,
+      h("div", { class: "side" }, h("section", { class: "panel" }, h("h2", {}, "Store in Telegram"), picker && picker.nodes, total,
         can("queue") && h("label", { class: "tick", for: "then-verify" }, check, "Then check it in full, which downloads it once more"), button, errors, busyNote(`Storing ${info.repo}`))),
       h("div", { class: "rest" }, cardSection("Model card on Hugging Face", `repo=${encodeURIComponent(info.repo)}`))),
   ];
@@ -1028,10 +1142,20 @@ function copiesSection(m, errors) {
       h("code", {}, `python modelvault.py mirror ${m.id}`)));
 }
 
+const modelTags = (m) => tags([nameOf(CATEGORIES, m.category), m.uncensored && "Uncensored", human(m.size),
+  count(m.files.length, "file", "files"), m.license, m.commit.slice(0, 12)]);
+
 async function modelPage(query) {
   const m = await api(`/api/model?id=${encodeURIComponent(query.get("id") || "")}`);
   const errors = h("div", { role: "alert" });
   const finished = m.status !== "incomplete";
+  let labels = modelTags(m);
+  const relabel = () => {
+    const now = modelTags(m);
+    labels.replaceWith(now);
+    labels = now;
+    countShelves();
+  };
   const mark = h("button", { type: "button", onclick: async () => {
     try {
       await api("/api/mark", { repo: m.repo, important: !m.important });
@@ -1040,12 +1164,12 @@ async function modelPage(query) {
       errors.replaceChildren(h("p", { class: "bad" }, e.message));
     }
   } }, m.important ? "Remove the important mark" : "Mark as important");
-  const side = [finished && (SITE ? downloadSection(m) : restoreSection(m, errors)), finished && canPublish() && publishSection(m),
+  const side = [can("categories") && categorySection(m, relabel), finished && (SITE ? downloadSection(m) : restoreSection(m, errors)), finished && canPublish() && publishSection(m),
     !SITE && finished && copiesSection(m, errors)].filter(Boolean);
   for (const box of side) box.classList.add("panel");
   return [
     h("a", { class: "back", href: "#/" }, "← Your vault"), h("h1", {}, m.repo), facts(m),
-    tags([human(m.size), count(m.files.length, "file", "files"), m.license, m.commit.slice(0, 12)]),
+    labels,
     h("div", { class: "split" },
       h("div", { class: "lead" }, strip(m, true), nextStep(m, errors), errors, detailsSection(m)),
       side.length > 0 && h("div", { class: "side" }, side),
@@ -1349,7 +1473,7 @@ async function render(moved) {
       path === "/add" ? linkForm() : h("button", { type: "button", onclick: () => render(true) }, "Try again")]);
   }
   // The menu shows the shelves on every page, also when this one was opened directly.
-  if (connected && byId("shelves").hidden) api("/api/vault").then((v) => showShelves(v.models, null)).catch(() => null);
+  if (connected && page !== vaultPage) countShelves();
   if (moved && mine === latest) {
     window.scrollTo(0, 0);
     view.focus({ preventScroll: true });

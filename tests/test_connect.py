@@ -780,3 +780,27 @@ def test_site_queue_controls_respect_permissions_and_hold(helper):
     q = helper.get("/api/queue")[1]
     assert q["hold"] and [j["id"] for j in q["jobs"]] == [remote, local]
     assert all(j["state"] == "queued" for j in q["jobs"])
+
+
+# ---------------------------------------------------------------- categories and the storage group
+
+def test_the_site_can_change_a_category(helper):
+    assert helper.vault.run("owner/tiny-abliterated", "--yes") == 0
+    assert helper.post("/api/category", {"id": 1, "category": "coding", "uncensored": True})[0] == 200
+    [m] = helper.get("/api/vault")[1]["models"]
+    assert (m["category"], m["uncensored"]) == ("coding", True)
+    assert helper.post("/api/category", {"id": 1, "category": "nope"})[0] == 400
+    assert helper.get("/api/queue")[1]["jobs"] == [], "without a storage group there is nobody to tell"
+
+
+def test_the_storage_group_needs_a_yes_on_the_pc_every_time(helper):
+    vault = helper.vault
+    vault.answer = False
+    status, reply = helper.post("/api/jobs", {"action": "group"})
+    assert status == 409 and "nothing was made" in reply["error"] and "ModelVault storage" in vault.shown[-1]
+    assert helper.get("/api/queue")[1]["jobs"] == []
+    vault.run("group", "--yes")
+    asked = len(vault.shown)
+    status, reply = helper.post("/api/jobs", {"action": "group"})
+    assert status == 409 and "invite link" in vault.shown[-1] and len(vault.shown) == asked + 1
+    assert helper.get("/api/status")[1]["group"] == {"ready": True}

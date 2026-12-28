@@ -33,6 +33,8 @@ this computer's disk unless you run `restore`.
     python modelvault.py web                   the same things on a local web page
     python modelvault.py schedule              check the originals every day (asks first)
     python modelvault.py sync                  add models other computers stored in the channel
+    python modelvault.py category <number> [name]  show or change its category
+    python modelvault.py group                 make the private storage group, with a topic for each category
     python modelvault.py import <manifest.json>   rebuild a lost catalogue entry
 """
 from __future__ import annotations
@@ -262,7 +264,14 @@ CREATE TABLE IF NOT EXISTS marks(repo TEXT PRIMARY KEY, at TEXT NOT NULL);
 def open_db() -> sqlite3.Connection:
     HOME.mkdir(parents=True, exist_ok=True)
     import mv_catalogue
-    return mv_catalogue.ensure_schema(DB_FILE, SCHEMA)
+    import mv_categories
+    db = mv_catalogue.ensure_schema(DB_FILE, SCHEMA)
+    try:
+        mv_categories.prepare(db)
+    except BaseException:
+        db.close()
+        raise
+    return db
 
 
 def log_event(db, model_id: int, kind: str, detail: str = "") -> None:
@@ -377,7 +386,8 @@ def inspect_repo(repo: str, revision: str | None) -> dict:
         raise VaultError(f"{repo} has no files.")
     import mv_details
     return {"repo": info.id, "commit": info.sha, "gated": bool(info.gated),
-            "license": str(licence) if licence else None, "files": files, "details": mv_details.facts_of(info)}
+            "license": str(licence) if licence else None, "files": files, "details": mv_details.facts_of(info),
+            "tags": [t for t in info.tags or [] if isinstance(t, str)]}
 
 
 def hf_source(http: httpx.AsyncClient, repo: str, commit: str, path: str):
@@ -529,8 +539,8 @@ async def blocks(stream, size: int):
         yield bytes(buf)
 
 
-async def upload_part(client, channel, read, offset, size, name, caption, progress, whole):
-    """Stream one part to the channel. Returns (message id, sha256)."""
+async def upload_part(client, channel, read, offset, size, name, caption, progress, whole, topic=None):
+    """Stream one part to the channel, or to a topic of the storage group. Returns (message id, sha256)."""
     big, total = size > SMALL_LIMIT, math.ceil(size / BLOCK)
     file_id = random.SystemRandom().getrandbits(63)
     sha, md5, sent, tasks = hashlib.sha256(), hashlib.md5(), 0, set()
@@ -571,13 +581,13 @@ async def upload_part(client, channel, read, offset, size, name, caption, progre
     media = types.InputMediaUploadedDocument(
         file=handle, mime_type="application/octet-stream", force_file=True,
         attributes=[types.DocumentAttributeFilename(name)])
-    msg = await client.send_file(channel, media, caption=caption, parse_mode=None, silent=True)
+    msg = await client.send_file(channel, media, caption=caption, parse_mode=None, silent=True, reply_to=topic)
     if not msg.document or msg.document.size != size:
         raise ConnectionError("Telegram stored a different size than was sent")
     return msg.id, sha.hexdigest()
 
 
-async def send_part(client, channel, read, f, idx, label, progress, whole):
+async def send_part(client, channel, read, f, idx, label, progress, whole, topic=None):
     """Upload one part, trying again after short problems. Returns (message id, sha256, whole)."""
     plan = split_parts(f["size"], f["part_size"])
     offset, size = plan[idx]
@@ -593,7 +603,7 @@ async def send_part(client, channel, read, f, idx, label, progress, whole):
         trial, before = whole.copy(), progress.done
         try:
             msg_id, sha = await upload_part(client, channel, read, offset, size,
-                                            name, caption, progress, trial)
+                                            name, caption, progress, trial, topic)
             return msg_id, sha, trial
         except errors.FloodWaitError as e:
             raise VaultError(f"Telegram asked for a {e.seconds // 60 + 1} minute break. "
@@ -609,7 +619,7 @@ async def send_part(client, channel, read, f, idx, label, progress, whole):
             await asyncio.sleep(delay)
 
 
-async def upload_file(client, channel, read, f, label, progress, saved, save) -> FileHash | bool:
+async def upload_file(client, channel, read, f, label, progress, saved, save, topic=None) -> FileHash | bool:
     """Upload whatever parts of a file are missing.
 
     `saved` holds finished part numbers and `save` records a new one. Returns
@@ -621,7 +631,7 @@ async def upload_file(client, channel, read, f, label, progress, saved, save) ->
     for idx, (offset, size) in enumerate(split_parts(f["size"], f["part_size"])):
         if idx in saved:
             continue
-        msg_id, sha, whole = await send_part(client, channel, read, f, idx, label, progress, whole)
+        msg_id, sha, whole = await send_part(client, channel, read, f, idx, label, progress, whole, topic)
         save(idx, offset, size, sha, msg_id)
     if not fresh:
         return False
@@ -792,6 +802,12 @@ async def connect(cfg: dict):
     if not await client.is_user_authorized():
         await client.disconnect()
         raise VaultError("The Telegram login has expired. Run setup again.")
+    if "channel" in cfg:
+        import mv_group
+        try:
+            await mv_group.meet(client, cfg)
+        except errors.RPCError:
+            pass                 # what needs the group says so itself
     return client
 
 
@@ -1144,6 +1160,8 @@ async def post_manifest(client, db, m) -> None:
     Legacy v1 snapshots and snapshot-less legacy rows keep the v1 manifest and
     filename without fabricating v2 hashes.
     """
+    import mv_group
+    topic = mv_group.topic_of(db, m)
     snap = mc.snapshot_for_model(db, m["id"])
     (HOME / "manifests").mkdir(exist_ok=True)
     name = manifest_name(db, m)
@@ -1161,7 +1179,7 @@ async def post_manifest(client, db, m) -> None:
         doc = io.BytesIO(manifest)
         doc.name = name
         msg = await client.send_file(
-            m["channel"], doc, force_document=True, parse_mode=None, silent=True,
+            m["channel"], doc, force_document=True, parse_mode=None, silent=True, reply_to=topic,
             caption=f"MANIFEST {model_label(m)}\nArchive {archive_id}\n"
                     "Keep this message. It can rebuild the catalogue.")
         stamp = now()
@@ -1180,7 +1198,7 @@ async def post_manifest(client, db, m) -> None:
     (HOME / "manifests" / name).write_bytes(manifest)
     doc = io.BytesIO(manifest)
     doc.name = name
-    msg = await client.send_file(m["channel"], doc, force_document=True, parse_mode=None, silent=True,
+    msg = await client.send_file(m["channel"], doc, force_document=True, parse_mode=None, silent=True, reply_to=topic,
                                  caption=f"MANIFEST {model_label(m)}\n"
                                          "Keep this message. It can rebuild the catalogue.")
     stamp = now()
@@ -1195,13 +1213,15 @@ async def post_manifest(client, db, m) -> None:
 
 
 async def cmd_archive(args) -> None:
+    import mv_group
     cfg = load_config()
     db = open_db()
-    m = None
+    m = client = None
+    places = mv_group.chats(db, cfg)
     resume_id = getattr(args, "resume_id", None)
     if resume_id is not None:
         m = find_model(db, str(resume_id))
-        if m["channel"] != cfg["channel"]:
+        if m["channel"] not in places:
             raise VaultError("This archive belongs to another Telegram channel.")
         if m["status"] != "incomplete" and all(file_complete(db, f) for f in model_files(db, m["id"])):
             print(f"Already in the vault as number {m['id']}.")
@@ -1212,8 +1232,8 @@ async def cmd_archive(args) -> None:
     else:
         repo, revision, only = parse_link(args.link)
         if not (revision or only or args.files or args.all or args.pick):
-            m = db.execute("SELECT * FROM models WHERE repo=? AND channel=? AND status='incomplete' "
-                           "ORDER BY id DESC", (repo, cfg["channel"])).fetchone()
+            m = db.execute("SELECT * FROM models WHERE repo=? AND channel IN (?,?) AND status='incomplete' "
+                           "ORDER BY id DESC", (repo, places[0], places[-1])).fetchone()
         if m:
             print(f"Continuing the unfinished archive of {repo}.")
         else:
@@ -1230,8 +1250,8 @@ async def cmd_archive(args) -> None:
             if not args.yes and input("Archive it? [Y/n] ").strip().lower() not in ("", "y", "yes"):
                 print("Nothing was archived.")
                 return
-            existing = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel=? ORDER BY id",
-                                  (info["repo"], info["commit"], cfg["channel"])).fetchall()
+            existing = db.execute("SELECT * FROM models WHERE repo=? AND commit_id=? AND channel IN (?,?) ORDER BY id",
+                                  (info["repo"], info["commit"], places[0], places[-1])).fetchall()
             same = [row for row in existing if same_selection(db, row["id"], chosen)]
             duplicate = next((row for row in same if row["status"] != "incomplete"
                               and all(file_complete(db, f) for f in model_files(db, row["id"]))), None)
@@ -1241,12 +1261,20 @@ async def cmd_archive(args) -> None:
             m = next((row for row in same if row["status"] == "incomplete"), None)
             if m:
                 print("Continuing the unfinished upload of these files.")
+            import mv_categories
+            mv_categories.choose(db, info, args)
     if m is None:
+        client = await connect(cfg)
+        try:
+            place = await mv_group.destination(client, db, cfg)
+        except BaseException:
+            await client.disconnect()
+            raise
         stamp = now()
         with db:
             cur = db.execute("INSERT INTO models(repo, commit_id, license, channel, created, status) "
                              "VALUES(?,?,?,?,?,'incomplete')",
-                             (info["repo"], info["commit"], info["license"], cfg["channel"], stamp))
+                             (info["repo"], info["commit"], info["license"], place, stamp))
             m = db.execute("SELECT * FROM models WHERE id=?", (cur.lastrowid,)).fetchone()
             for f in chosen:
                 db.execute("INSERT INTO files(model_id, path, size, sha256, git_sha1, part_size) "
@@ -1273,8 +1301,9 @@ async def cmd_archive(args) -> None:
     with db:
         db.execute("UPDATE models SET status='incomplete', verified_at=NULL WHERE id=?", (m["id"],))
 
-    client = await connect(cfg)
+    client = client or await connect(cfg)
     try:
+        topic = await mv_group.place(client, db, cfg, m)
         saved = [p for f in files for p in file_parts(db, f["id"])]
         if saved:
             import mv_health
@@ -1304,10 +1333,10 @@ async def cmd_archive(args) -> None:
                                    (fid, idx, offset, size, sha, msg_id))
                 try:
                     whole = await upload_file(
-                        client, cfg["channel"],
+                        client, m["channel"],
                         hf_source(http, m["repo"], m["commit_id"], f["path"]), f,
                         model_label(m), progress,
-                        {p["idx"] for p in file_parts(db, f["id"])}, save)
+                        {p["idx"] for p in file_parts(db, f["id"])}, save, topic)
                 except VaultError as e:
                     if "checksum" in str(e):
                         with db:
@@ -1323,7 +1352,7 @@ async def cmd_archive(args) -> None:
             progress.emit(force=True)
         files = model_files(db, m["id"])
         parts = [p for f in files for p in file_parts(db, f["id"])]
-        messages = await get_part_messages(client, cfg["channel"], parts)
+        messages = await get_part_messages(client, m["channel"], parts)
         for f in files:
             if f["sha256"] is not None:
                 continue
@@ -1347,6 +1376,7 @@ async def cmd_archive(args) -> None:
             progress.emit(force=True)
         await post_manifest(client, db, m)
         log_event(db, m["id"], "archived")
+        await mv_group.after_storing(client, db, cfg, m)
         import mv_details
         await mv_details.from_hub(db, m)       # the model card too, because the page can disappear
         print(f"\nStored as number {m['id']}: {human(progress.total - already)} sent in this run, "
@@ -1373,15 +1403,19 @@ def summaries(db) -> list[dict]:
             "original": {"kind": seen["kind"], "at": seen["at"]} if seen else None,
             "copies": [dict(c) for c in copies], "parts": parts,
             "weights": [shown(f["path"]) for f in files if f["size"] > SMALL_LIMIT]})
+    import mv_categories
+    mv_categories.fill(db, found)
     return found
 
 
 def cmd_list(_args) -> None:
+    import mv_categories
     rows = summaries(open_db())
     if not rows:
         print("The vault is empty.")
     for r in rows:
         print(f"{r['id']:>4}  {r['status']:<10}  {human(r['size']):>9}  {r['repo']} @ {r['commit'][:8]}"
+              + (f"  [{mv_categories.said(r['category'], r['uncensored'])}]" if r["category"] else "")
               + ("  [important]" if r["important"] else ""))
         seen = r["original"]
         if seen and seen["kind"] != "live":
@@ -1683,6 +1717,13 @@ def later(module: str, name: str):
     return lambda args: getattr(importlib.import_module(module), name)(args)
 
 
+def category_options(s, name: str) -> None:
+    from mv_categories import NAMES
+    s.add_argument(name, choices=NAMES, metavar="CATEGORY", help=", ".join(NAMES),
+                   **({} if name.startswith("-") else {"nargs": "?"}))
+    s.add_argument("--uncensored", action=argparse.BooleanOptionalAction, help="label it as uncensored, or not")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="modelvault", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1704,6 +1745,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true", help="accept the suggestions without asking")
     s.add_argument("--resume-id", type=int, metavar="NUMBER",
                    help="continue this exact incomplete archive number")
+    category_options(s, "--category")
     s.set_defaults(run=cmd_archive)
     sub.add_parser("list").set_defaults(run=cmd_list)
     s = sub.add_parser("verify")
@@ -1798,6 +1840,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--remove", action="store_true", help="remove the daily check")
     s.set_defaults(run=later("mv_schedule", "cmd_schedule"))
     sub.add_parser("sync").set_defaults(run=later("mv_sync", "cmd_sync"))
+    s = sub.add_parser("category")
+    s.add_argument("model", nargs="?")
+    category_options(s, "category")
+    s.add_argument("--share", action="store_true", help="only send earlier changes to the storage group")
+    s.set_defaults(run=later("mv_categories", "cmd_category"))
+    s = sub.add_parser("group")
+    s.add_argument("--yes", action="store_true", help="make it without asking")
+    s.set_defaults(run=later("mv_group", "cmd_group"))
     s = sub.add_parser("import")
     s.add_argument("manifest")
     s.set_defaults(run=cmd_import)
@@ -1808,7 +1858,7 @@ COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import
             "check", "history", "repair", "search", "mark", "unmark", "marks",
             "export", "mirror", "copies", "web", "connect", "open", "schedule", "sync",
             "publish", "unpublish", "published", "enrich", "scan", "health", "kit", "doctor",
-            "versions", "compare"}
+            "versions", "compare", "category", "group"}
 
 
 def main(argv: list[str] | None = None) -> int:

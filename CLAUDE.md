@@ -48,7 +48,12 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
   `mv_connect` the website's Connect button; `mv_sync` adds models other PCs stored in the channel;
   `mv_publish` makes a model public on GitHub and takes it down; `mv_setup_github` the page for its repo and key;
   `mv_jobs` the transfer queue; `mv_health` quick scan, health, recovery kit and doctor; `mv_versions` compares archives of one model;
-  `mv_catalogue` upgrades the local database and reads and writes manifests (version 1 up to 1.1.0, version 2 after).
+  `mv_catalogue` upgrades the local database and reads and writes manifests (version 1 up to 1.1.0, version 2 after);
+  `mv_categories` guesses and saves a model's category; `mv_group` makes, finds and fills the storage group with topics.
+- On 28 December 2026 the owner approved a private storage group with a topic for each category, next to the channel, which stays.
+  Making it, and storing in it for the first time, needs the owner's go-ahead. Only believe messages in it that this account sent
+  (`message.out`), because members can write there. Never delete a topic: that deletes every model in it.
+- Extra tables go in `mv_categories.TABLES`, made when the list is opened, so its version stays 2 and 1.5.0 can still open it.
 - `supabase/` and `docs/architecture/` came with pull request 1. Nothing connects to Supabase, and creating a hosted
   project needs the owner's go-ahead. Where those documents say the website can't open setup or sync, this file wins.
 - On 27 December 2026 the owner approved a public website, listed under "Not now" in the PDF. It is `web/`
@@ -66,7 +71,7 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - The shared Supabase catalogue isn't being built, because both PCs already share through the channel and Sync. The owner left that
   to Claude's judgement on 28 December 2026.
 - `web/app.js` serves both pages; `SITE` in it is true on the website. The website may only store, continue,
-  verify, sync and look things up. Keep `ACTIONS` in `mv_connect.py` that short.
+  verify, sync, change a category and look things up. Making the storage group or an invite link asks on the PC every time. Keep `ACTIONS` in `mv_connect.py` that short.
 - On 27 December 2026 the owner approved downloading a stored model from the website. The helper asks on the PC every
   time and picks the folder itself. Never let the website choose the folder or replace files.
 - On 28 December 2026 the owner chose a public download site with the models themselves, where the PDF planned a page
@@ -89,6 +94,7 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
   `requirements.txt`, update `installer/packages.txt` too. The Python inside ignores `PYTHON...` variables.
 - `tests/demo_web.py` shows the local page on fake data, `tests/demo_site.py` the website,
   and with `--new` the Telegram setup page. `tests/demo_public.py` shows the public site.
+  `tests/browser_*.py` click through the local page in a real browser. They need Playwright, so pytest doesn't run them.
 - Set up: `python -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements-dev.txt`
 - Test: `.venv\Scripts\python -m pytest`
 - Tests use the fake Telegram and Hugging Face in `tests/fakes.py` and GitHub in `tests/fake_github.py`, with
