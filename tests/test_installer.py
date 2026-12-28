@@ -64,3 +64,8 @@ def test_other_packages_are_only_ones_the_setup_file_has():
                 for name in found:
                     top = name.split(".")[0]
                     assert top in allowed or top in sys.stdlib_module_names, f"{file.name}: {name}"
+
+
+def test_records_name_the_version_that_wrote_them():
+    import mv_catalogue
+    assert mv_catalogue.TOOL_VERSION == f"modelvault {build.VERSION}"
