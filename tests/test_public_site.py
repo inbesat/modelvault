@@ -173,7 +173,7 @@ def git_bash():
     return next((str(f) for f in found if f.exists()), None)
 
 
-def run_command(kind, entry, home):
+def run_command(kind, entry, home, first=""):
     command = js(f"{kind}Command(given, given.files)", entry)
     if kind == "windows":
         env = {**os.environ, "HOMEDRIVE": home.drive, "HOMEPATH": str(home)[len(home.drive):], "USERPROFILE": str(home)}
@@ -183,7 +183,7 @@ def run_command(kind, entry, home):
         argv = [shutil.which("powershell"), "-NoProfile", "-NonInteractive", "-Command", "-"]
     else:
         env, argv = {**os.environ, "HOME": home.as_posix()}, [git_bash(), "-s"]
-    done = subprocess.run(argv, input=command + "\n\n", env=env, capture_output=True, text=True, timeout=120)
+    done = subprocess.run(argv, input=f"{first}\n{command}\n\n", env=env, capture_output=True, text=True, timeout=120)
     return done.stdout + done.stderr
 
 
@@ -215,6 +215,41 @@ def test_the_command_never_keeps_a_damaged_file(downloads, tmp_path, kind):
     assert not (tmp_path / "Downloads" / ("owner_tiny_" + entry["commit"]) / "tiny-Q4_K_M.gguf").exists()
 
 
+def leftovers(folder):
+    return {f.name for f in folder.iterdir() if "joining" in f.name}
+
+
+@pytest.mark.parametrize("kind", SHELLS)
+def test_a_failed_join_leaves_no_big_files_behind(downloads, tmp_path, kind):
+    entry, _, _ = downloads
+    big = max(entry["files"], key=lambda f: f["size"])
+    wrong = {**entry, "files": [{**big, "sha256": "0" * 64}]}
+    folder = tmp_path / "Downloads" / ("owner_tiny_" + entry["commit"])
+    folder.mkdir(parents=True)
+    # Left by an earlier run that was cut off, and two files that only look alike.
+    for name in ("0f8fad5b-d9cb-469f-a165-70867728950e.joining", ".joining.a1B2c3D4", "mine.joining", ".joining.txt"):
+        (folder / name).write_bytes(b"x")
+    assert "didn't pass its check" in run_command(kind, wrong, tmp_path)
+    old = "0f8fad5b-d9cb-469f-a165-70867728950e.joining" if kind == "windows" else ".joining.a1B2c3D4"
+    assert old not in leftovers(folder)
+    assert len(leftovers(folder)) == 3 and {"mine.joining", ".joining.txt"} <= leftovers(folder)
+    assert not (folder / big["path"]).exists() and list(folder.glob("*.download"))      # kept for the next try
+
+
+def test_the_commands_can_be_pasted_into_zsh(entry):
+    assert not re.search(r"^\s*#", js("unixCommand(given, given.files) + windowsCommand(given, given.files)", entry), re.M)
+
+
+@pytest.mark.skipif(not git_bash(), reason="needs bash")
+def test_stopping_the_unix_command_while_it_joins_cleans_up(downloads, tmp_path):
+    entry, _, _ = downloads
+    stop = 'cat() { command cat "$@"; kill -TERM $BASHPID; }'
+    said = run_command("unix", entry, tmp_path, stop)
+    folder = tmp_path / "Downloads" / ("owner_tiny_" + entry["commit"])
+    assert list(folder.glob("*.download")) and leftovers(folder) == set(), said
+    assert "Saved in" not in said
+
+
 # ---------------------------------------------------------------- the site's files
 
 def test_the_site_never_names_the_private_project_or_the_accounts():
@@ -235,6 +270,16 @@ def test_no_file_in_git_names_the_account_with_the_public_models():
     # Checks every file that could be committed. The handoff file is never committed.
     files = [root / name for name in listed if name and name != "modelvault-handoff.json"]
     assert [f.name for f in files if f.is_file() and owner in f.read_bytes().lower()] == []
+
+
+def test_no_file_in_git_has_the_address_of_the_public_site():
+    root, linked = SITE.parent, SITE / ".vercel" / "project.json"
+    if not (root / ".git").exists() or not linked.exists():
+        pytest.skip("the address is only known on the owner's PC")
+    address = json.loads(linked.read_text("utf-8"))["projectName"].lower().encode() + b".vercel.app"
+    listed = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout.decode().split("\0")
+    files = [root / name for name in listed if name]
+    assert [f.name for f in files if f.is_file() and address in f.read_bytes().lower()] == []
 
 
 def test_the_settings_with_the_repo_stay_out_of_git():

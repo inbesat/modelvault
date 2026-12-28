@@ -119,11 +119,15 @@ const folderName = (model) => model.repo.replace("/", "_") + "_" + model.commit;
 const partList = (f) => f.parts.map((p) => `'${p.name}:${p.sha256}'`);
 
 // Both commands do the same: fetch each part, carry on with half-finished ones, check every hash, join and check again.
+// First they delete joined files that an earlier run couldn't finish. No comments inside: pasted into zsh, they are errors.
 function windowsCommand(model, files) {
   return `& {
   $ErrorActionPreference = 'Stop'
   $to = Join-Path $HOME 'Downloads\\${folderName(model)}'
   function Test-Hash($file, $sha) { (Test-Path -LiteralPath $file) -and ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $sha) }
+  if (Test-Path -LiteralPath $to) {
+    Get-ChildItem -LiteralPath $to -File | Where-Object { $_.Name -match '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.joining$' } | Remove-Item -Force
+  }
   function Get-Model($name, $sha, $parts) {
     $target = Join-Path $to $name
     if (Test-Hash $target $sha) { Write-Host "$name is already complete"; return }
@@ -142,10 +146,12 @@ function windowsCommand(model, files) {
       $pieces += $piece
     }
     $joined = Join-Path $to "$([guid]::NewGuid()).joining"
-    $out = [IO.File]::Open($joined, [IO.FileMode]::CreateNew)
-    try { foreach ($piece in $pieces) { $in = [IO.File]::OpenRead($piece); try { $in.CopyTo($out) } finally { $in.Close() } } } finally { $out.Close() }
-    if (-not (Test-Hash $joined $sha)) { throw "$name didn't pass its check." }
-    [IO.File]::Move($joined, $target)
+    try {
+      $out = [IO.File]::Open($joined, [IO.FileMode]::CreateNew)
+      try { foreach ($piece in $pieces) { $in = [IO.File]::OpenRead($piece); try { $in.CopyTo($out) } finally { $in.Close() } } } finally { $out.Close() }
+      if (-not (Test-Hash $joined $sha)) { throw "$name didn't pass its check." }
+      [IO.File]::Move($joined, $target)
+    } finally { if (Test-Path -LiteralPath $joined) { Remove-Item -LiteralPath $joined -Force } }
     $pieces | ForEach-Object { Remove-Item -LiteralPath $_ }
     Write-Host "$name is complete and matches its checksum"
   }
@@ -156,7 +162,10 @@ ${files.map((f) => `  Get-Model '${f.path}' '${f.sha256}' @(${partList(f).join("
 
 function unixCommand(model, files) {
   return `(
-to="$HOME/Downloads/${folderName(model)}"
+to="$HOME/Downloads/${folderName(model)}"; joined=
+trap 'if [ -n "$joined" ]; then rm -f "$joined"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+if [ -d "$to" ]; then find "$to" -maxdepth 1 -type f -name '.joining.????????' -exec rm -f {} +; fi
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1; }
 check() { [ -f "$1" ] && [ "$(sum "$1")" = "$2" ]; }
 get() {
@@ -177,6 +186,7 @@ get() {
   for part in "$@"; do cat "$to/\${part%%:*}.download" >> "$joined" || exit 1; done
   check "$joined" "$sha" || { echo "$name didn't pass its check."; exit 1; }
   mv -n "$joined" "$target" && [ ! -e "$joined" ] || exit 1
+  joined=
   for part in "$@"; do rm -f "$to/\${part%%:*}.download"; done
   echo "$name is complete and matches its checksum"
 }

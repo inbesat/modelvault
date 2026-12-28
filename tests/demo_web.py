@@ -38,6 +38,7 @@ if __name__ == "__main__":
             for i, (offset, size) in enumerate(mv.split_parts(9_300_000_000, 1_887_436_800)):
                 db.execute("INSERT INTO parts VALUES(?,?,?,?,?,1)", (number, i, offset, size, "0" * 64))
         mv.log_event(db, number, "archived")
+        with db:
             mc.write_v1_snapshot(db, mv.find_model(db, str(number)))
         mv_watch.save_check(db, mv.find_model(db, str(number)), {
             "state": original, "latest": None, "renamed": None,

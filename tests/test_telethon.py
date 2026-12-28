@@ -2,9 +2,11 @@
 below it. Catches wrong use of Telethon; says nothing about the real Telegram."""
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 
-from telethon import TelegramClient, functions, types, utils
+import pytest
+from telethon import TelegramClient, errors, functions, types, utils
 from telethon.sessions import MemorySession
 
 import modelvault as mv
@@ -140,3 +142,45 @@ def test_manifests_are_found_through_real_telethon():
         found, skipped = await mv_sync.channel_manifests(client, PEER)
         assert [(mid, d["license"]) for mid, d in found] == [(3, "3"), (240, "240")] and skipped == 0
     run(job)
+
+
+# ---------------------------------------------------------------- when Telegram is slow
+
+def ask_slow_telegram(monkeypatch, failures):
+    """One request through Telethon's own retries, to a server that times out this many times first."""
+    async def job():
+        client, asked = TelegramClient(MemorySession(), 1, "hash", **mv.CLIENT), []
+
+        class Sender:
+            def send(self, request, ordered=False):
+                asked.append(request)
+                answer = asyncio.get_running_loop().create_future()
+                if len(asked) <= failures:
+                    answer.set_exception(errors.TimedoutError(request))
+                else:
+                    answer.set_result(types.upload.File(types.storage.FileUnknown(), 0, b"data"))
+                return answer
+        request = functions.upload.GetFileRequest(types.InputDocumentFileLocation(1, 1, b"", ""), 0, 4096)
+        return (await client._call(Sender(), request)).bytes
+    real = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _seconds: real(0))
+    return asyncio.run(job())
+
+
+def test_a_slow_telegram_is_counted_instead_of_printed(monkeypatch, caplog):
+    before = mv.SLOW.times
+    assert ask_slow_telegram(monkeypatch, 3) == b"data"
+    assert mv.SLOW.times == before + 3
+    assert "internal issues" not in caplog.text
+
+
+def test_other_telegram_trouble_is_still_printed(caplog):
+    log = logging.getLogger("telethon.client.users")
+    log.warning("Telegram is having internal issues %s: %s", "RpcCallFailError", "Telegram is having internal issues")
+    log.warning("Something else")
+    assert "RpcCallFailError" in caplog.text and "Something else" in caplog.text
+
+
+def test_a_telegram_that_stays_slow_ends_in_an_error_modelvault_knows(monkeypatch):
+    with pytest.raises(errors.TimedOutError):
+        ask_slow_telegram(monkeypatch, 1000)

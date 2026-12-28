@@ -46,3 +46,8 @@ def test_the_stand_in_command_line_refuses_a_real_vault(tmp_path):
     done = subprocess.run([sys.executable, str(TESTS / "fake_cli.py"), "list"], env=env, capture_output=True, text=True)
     assert done.returncode != 0 and "real vault" in done.stderr
     assert not home.exists()
+
+
+def test_every_demo_and_test_file_can_be_read_by_python():
+    for file in Path(__file__).parent.glob("*.py"):
+        compile(file.read_text("utf-8"), file.name, "exec")

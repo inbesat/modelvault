@@ -47,6 +47,7 @@ import hashlib
 import importlib
 import io
 import json
+import logging
 import math
 import os
 import random
@@ -597,7 +598,7 @@ async def send_part(client, channel, read, f, idx, label, progress, whole):
         except errors.FloodWaitError as e:
             raise VaultError(f"Telegram asked for a {e.seconds // 60 + 1} minute break. "
                              "Run the same command after that and it will continue.")
-        except (OSError, asyncio.TimeoutError, errors.ServerError) as e:
+        except (OSError, asyncio.TimeoutError, errors.ServerError, errors.TimedOutError) as e:
             progress.done = before
             if attempt == TRIES:
                 raise VaultError(f"Upload kept failing: {e}. Run the same command to continue.")
@@ -757,9 +758,33 @@ def saved_app() -> dict | None:
     return {k: cfg[k] for k in ("api_id", "api_hash")} if cfg else None
 
 
+class SlowTelegram(logging.Filter):
+    """Counts how often Telegram was too slow to answer, instead of printing a warning each time.
+
+    Telethon asks again by itself, so those warnings look like errors when nothing is wrong.
+    If it gives up, the error itself still arrives.
+    """
+    times = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.msg == "Got two timeouts in a row while downloading file":
+            return False      # the same waits, already counted
+        if record.msg == "Telegram is having internal issues %s: %s" and re.fullmatch("time(d_?)?outerror", str(record.args[0]).lower()):
+            self.times += 1
+            return False
+        return True
+
+
+SLOW = SlowTelegram()
+for _name in ("telethon.client.users", "telethon.client.downloads"):
+    logging.getLogger(_name).addFilter(SLOW)
+
+# The last setting makes Telethon end with Telegram's own error, and not with a ValueError nothing here expects.
+CLIENT = {"flood_sleep_threshold": 120, "request_retries": 8, "connection_retries": 10, "raise_last_call_error": True}
+
+
 async def connect(cfg: dict):
-    client = TelegramClient(str(SESSION), cfg["api_id"], cfg["api_hash"],
-                            flood_sleep_threshold=120, request_retries=8, connection_retries=10)
+    client = TelegramClient(str(SESSION), cfg["api_id"], cfg["api_hash"], **CLIENT)
     try:
         await client.connect()
     except sqlite3.OperationalError:
@@ -1391,6 +1416,9 @@ async def cmd_verify(args) -> None:
     if snap["state"] == "incomplete":
         raise VaultError("This archive isn't finished. Give ModelVault the same link to continue it.")
     archive_id = snap["archive_id"]
+    if mc.recall(db, "repair:" + archive_id):      # the parts may be fine, but the channel's list still names the old ones
+        raise VaultError("A repair of this archive was interrupted, so other PCs can't read it yet. "
+                         f"Finish it first: python modelvault.py repair {m['id']}")
     started_at = now()
     run_id = str(uuid.uuid4())
     progress = Progress(sum(f["size"] for f in files), "Checking")
@@ -1800,6 +1828,8 @@ def main(argv: list[str] | None = None) -> int:
         return result or 0
     except VaultError as e:
         print(f"\n{e}", file=sys.stderr)
+    except (errors.ServerError, errors.TimedOutError) as e:
+        print(f"\nTelegram is having trouble right now: {e}. Run the same command to continue.", file=sys.stderr)
     except errors.RPCError as e:
         print(f"\nTelegram refused that: {e}", file=sys.stderr)
     except (ConnectionError, httpx.HTTPError) as e:

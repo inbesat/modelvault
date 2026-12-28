@@ -60,6 +60,36 @@ def test_a_repair_clears_the_problems_a_scan_found(archived):
     assert codes() == ["one_copy", "never_looked_up"]
 
 
+def interrupt_repair(archived, monkeypatch, capsys):
+    """Every part is uploaded again, but the list in the channel still names the old ones."""
+    async def interrupted(*_args):
+        raise mv.VaultError("interrupted")
+    del archived.tg.messages[weight_message()]
+    with monkeypatch.context() as patch:
+        patch.setattr(mv, "post_manifest", interrupted)
+        assert archived.run("repair", 1, "--yes") == 1
+    capsys.readouterr()
+
+
+def test_verify_refuses_an_unfinished_repair(archived, monkeypatch, capsys):
+    interrupt_repair(archived, monkeypatch, capsys)
+    archived.tg.download_offsets.clear()
+    assert archived.run("verify", 1) == 1
+    assert "modelvault.py repair 1" in capsys.readouterr().err and archived.tg.download_offsets == []
+    assert look()["status"] == "damaged"
+    assert archived.run("repair", 1, "--yes") == 0 and archived.run("verify", 1) == 0
+    assert look()["status"] == "verified" and look()["level"] != "bad"
+
+
+def test_health_says_a_repair_is_unfinished(archived, monkeypatch, capsys):
+    interrupt_repair(archived, monkeypatch, capsys)
+    db = mv.open_db()
+    with db:                 # even if something else calls it verified
+        db.execute("UPDATE models SET status='verified'")
+    db.close()
+    assert look()["level"] == "bad" and codes()[0] == "unfinished_repair"
+
+
 def test_verify_remembers_which_part_changed(archived):
     archived.tg.corrupt(weight_message())
     assert archived.run("verify", 1) == 1

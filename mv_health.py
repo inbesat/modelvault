@@ -102,7 +102,9 @@ def health_of(db, m) -> dict:
     original = mv_versions.upstream(db, m)
     gone = original["state"] in ("missing_or_private", "disabled")
     reasons = []
-    if m["status"] == "damaged" or bad:
+    if archive and mc.recall(db, "repair:" + archive):
+        reasons.append({"level": "bad", "code": "unfinished_repair", "text": "A repair was interrupted. Repair it again to finish."})
+    elif m["status"] == "damaged" or bad:
         reasons.append({"level": "bad", "code": "damaged", "text": "Some parts are missing or damaged."})
     if m["status"] == "incomplete":
         reasons.append({"level": "bad", "code": "unfinished", "text": "The archive isn't finished."})

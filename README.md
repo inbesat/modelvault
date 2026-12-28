@@ -163,7 +163,7 @@ A model shows up a few minutes after publishing, because GitHub keeps the old li
 
 **The original is gone.** Run `restore`. It reads Telegram first. If Telegram can't supply a part, it tries your drive copy, then your private Hugging Face copy, then the original. Every part must match its hash, whichever copy it came from. To choose one yourself, add `--from drive` (or `telegram`, `mirror`, `original`).
 
-**`verify` says a model is damaged.** Run `repair`. It needs one other working copy of the damaged part. If repair stops while saving the manifest, run it again on the same PC, then verify. Sync follows the repair revisions in order. Keep the MANIFEST messages in the channel so other computers can follow that history.
+**`verify` says a model is damaged.** Run `repair`. It needs one other working copy of the damaged part. If repair stops while saving the manifest, run it again on the same PC. `verify` refuses until that is done, and Health says which archive it is. Sync follows the repair revisions in order. Keep the MANIFEST messages in the channel so other computers can follow that history.
 
 **This computer is lost.** Install ModelVault on the new one and run `setup` with the same Telegram account. Press Enter when it offers your old channel. If it doesn't find it, answer `n` to a new channel and post the code it shows in the old one. Then run `sync`, which rebuilds the list from the channel. With a bot login, `sync` can't search, so search the channel for `MANIFEST` yourself, download the manifest files and run `import` on each one. After that, `restore` works as before.
 

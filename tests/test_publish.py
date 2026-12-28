@@ -1,12 +1,14 @@
 """Publishing a stored model to a public GitHub repo, and taking it down again. GitHub is a fake here."""
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from telethon import errors
 
 import modelvault as mv
 import mv_publish
@@ -109,32 +111,34 @@ def test_a_short_telegram_break_doesnt_restart_the_part(ready, capsys):
     assert "Telegram was slow once, retried, nothing lost." in out
 
 
-def test_telegram_timeout_warnings_are_summarized_once(ready, capsys):
-    import logging
-    real_read_part = mv.read_part
-    calls = 0
+def test_hidden_telegram_timeouts_are_summarized_once(ready, monkeypatch, capsys):
+    real, waits = mv.read_part, [2]      # Telethon retries these itself, so nothing here ever sees an error
 
-    async def flaky_read_part(client, message, part, progress, start=0, sha=None):
-        nonlocal calls
-        if calls < 2:
-            calls += 1
-            logging.getLogger("telethon.client.downloads").warning(
-                "Got two timeouts in a row while downloading file"
-            )
-            raise asyncio.TimeoutError("slow")
-        async for data in real_read_part(client, message, part, progress, start, sha):
+    async def slow(*args, **kwargs):
+        for _ in range(waits.pop() if waits else 0):
+            logging.getLogger("telethon.client.users").warning(
+                "Telegram is having internal issues %s: %s", "TimedoutError", "Timeout while fetching data")
+        async for data in real(*args, **kwargs):
             yield data
+    monkeypatch.setattr(mv, "read_part", slow)
+    assert ready.run("publish", "1", "--yes") == 0
+    said = capsys.readouterr()
+    assert "internal issues" not in said.out + said.err
+    assert said.out.count("Telegram was slow 2 times, retried, nothing lost.") == 1
 
-    import asyncio
-    old = mv.read_part
-    mv.read_part = flaky_read_part
-    try:
-        assert ready.run("publish", "1", "--yes") == 0
-    finally:
-        mv.read_part = old
-    both = capsys.readouterr()
-    assert "Got two timeouts in a row" not in both.err
-    assert "Telegram was slow 2 times, retried, nothing lost." in both.out
+
+def test_publishing_carries_on_after_telethon_gives_up(ready, monkeypatch, capsys):
+    real, failures = mv.read_part, [1]
+
+    async def gives_up(*args, **kwargs):
+        if failures:
+            failures.pop()
+            raise errors.TimedOutError(None, "Timeout")
+        async for data in real(*args, **kwargs):
+            yield data
+    monkeypatch.setattr(mv, "read_part", gives_up)
+    assert ready.run("publish", "1", "--yes") == 0
+    assert rebuilt(ready.github, only(ready.github.listed)) == ready.files
 
 
 @pytest.mark.parametrize("trouble", ["cut_uploads", "lost_answers", "spoil_uploads", "no_digest"])

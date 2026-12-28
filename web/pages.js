@@ -202,7 +202,7 @@ function originalLine(o) {
 function remedy(r, errors) {
   const codes = r.reasons.map((x) => x.code);
   const has = (...wanted) => wanted.some((c) => codes.includes(c));
-  if (has("damaged")) return SITE ? null : starter("Repair", { action: "repair", id: r.id }, errors);
+  if (has("damaged", "unfinished_repair")) return SITE ? null : starter("Repair", { action: "repair", id: r.id }, errors);
   if (has("unfinished")) return starter("Continue storing", { action: "continue", id: r.id }, errors);
   if (has("never_verified", "old_check")) return starter("Verify", { action: "verify", id: r.id }, errors);
   if (has("never_looked_up")) return starter("Look up the original", { action: "check", id: r.id }, errors);
