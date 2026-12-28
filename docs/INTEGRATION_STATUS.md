@@ -25,6 +25,7 @@
 - `5cbc340..ad8352f` changed only `supabase/tests/rls_tests.sql`; `5cbc340..07e142c` changed 42 other files (`mv_connect.py`, `mv_sync.py`, `mv_publish.py`, `web/`, `public-site/`, etc.). Merging `ad8352f` via `8a8143a` had **zero Git merge conflicts**.
 - OpenCode's 10 uncommitted E0 documentation files did not overlap any file modified in `5cbc340..07e142c` and were preserved verbatim in commit `d06224e`.
 - **Three-Tier Frontend & Publishing Separation Preserved vs `origin/main` (`07e142c`):**
+  1. **`public-site/`** (introduced in `b53377e` / `v1.3.0`, live at `https://open-model-downloads.vercel.app/`), `mv_publish.py`, and `mv_setup_github.py` — strictly unmodified.
   1. **`public-site/`** (introduced in `b53377e` / `v1.3.0`), `mv_publish.py`, and `mv_setup_github.py` — strictly unmodified.
   2. **`web/`** (`web/vercel.json`, `web/app.js`, `web/search.js`, `web/index.html`, `web/app.css` for Connect-to-PC and legacy fallback `mv_web.Handler`), `mv_connect.py`, and `setup-page/` — strictly unmodified (`mv_web.FILES` and `mv_web.GETS` untouched).
   3. **`local-web/`** (private desktop/admin UI) — isolated under standalone `mv_web.LocalDesktopHandler`.
@@ -35,6 +36,7 @@
 
 - **`mv_web.py` (`620b664`, `41be28a`, `0a9ee62`)**
   - Kept `mv_web.FILES`, `mv_web.GETS`, and `mv_web.Handler` unchanged (`Handler.act` reads an independent `_LEGACY_POSTS = dict(LOCAL_POSTS)` copy) so `mv_connect.SiteHandler` (`mv_connect.py`) and `mv_setup.SetupHandler` (`mv_setup.py`) inherit zero new private routes or files.
+  - Added an independent `LocalDesktopHandler(_LoopbackHandler)` (not a subclass of `mv_web.Handler`, with no `act()` method) and `make_local_server(port)` used by `cmd_web` and `tests/local_web_demo_server.py`, while leaving `make_server(port)` defaulting to `Handler`.
   - Added an independent `LocalDesktopHandler(_LoopbackHandler)` (not a subclass of `mv_web.Handler`, with no `act()` method) and `make_local_server(port)` used by `web --desktop` and `tests/local_web_demo_server.py`. Plain `web` still opens the page in `web/`, while leaving `make_server(port)` defaulting to `Handler`.
   - Scoped `LOCAL_FILES` (`local-web/` + `/search.js` alias to `web/search.js`), explicit `LOCAL_GETS` (`/api/local/vault`, `/api/local/model`, `/api/local/outbox`, `/api/inspect`, `/api/evidence`, `/api/card`, `/api/publishing`, `/api/job`), and separate `LOCAL_POSTS` (`/api/jobs`, `/api/job/stop`, `/api/mark`, `/api/setup`, `/api/github`) exclusively to `LocalDesktopHandler`, enforced with `127.0.0.1` loopback, `X-ModelVault-Token`, `Host`/`Origin`/`Sec-Fetch-Site` checks, and `is_relative_to()` static-file root confinement.
 - **`local-web/` (new private desktop UI)**
