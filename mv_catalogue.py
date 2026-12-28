@@ -63,10 +63,10 @@ def _sha_check(col: str, size: int = 64, nullable: bool = True) -> str:
     return f"({col} IS NULL OR {core})" if nullable else core
 
 
-def _vault_error(message: str) -> Exception:
+def _vault_error(message: str, kind: str = "VaultError") -> Exception:
     try:
         import modelvault
-        return modelvault.VaultError(message)
+        return getattr(modelvault, kind)(message)
     except Exception:
         return RuntimeError(message)
 
@@ -1178,7 +1178,7 @@ def import_v1_manifest(db, info: dict) -> int:
     created = info["created_at"]
     if db.execute("SELECT 1 FROM models WHERE repo=? AND commit_id=? AND channel=?",
                   (repo, revision, channel)).fetchone():
-        raise _vault_error("That model is already in the catalogue.")
+        raise _vault_error("That model is already in the catalogue.", "AlreadyThere")
     model_id = model_row(db, info)
     messages = {(f["path"], p["idx"]): p["message_id"]
                 for f in info["files"] for p in f["parts"]}
@@ -1204,7 +1204,7 @@ def import_v2_manifest(db, info: dict, model_id: int | None = None) -> int:
         if existing_hash is None and latest is not None:
             existing_hash = latest["manifest_sha256"]
         if existing_hash == manifest_sha and existing["inventory_sha256"] == inventory:
-            raise _vault_error("That model is already in the catalogue.")
+            raise _vault_error("That model is already in the catalogue.", "AlreadyThere")
         raise _vault_error("That manifest conflicts with an archive already in the catalogue.")
     repo, revision = info["repo"], info["revision"]
     license_, channel = info["license"], info["channel"]
@@ -1396,6 +1396,16 @@ def local_device_id(db) -> str:
                    (value, _now()))
         return value
     return _require_uuid(row["value"], "The local device id")
+
+
+def remember(db, key: str, value: str) -> None:
+    """Keep one small fact about this computer, like when it last read the channel."""
+    db.execute("INSERT OR REPLACE INTO local_identity(key, value, created_at) VALUES(?,?,?)", (key, value, _now()))
+
+
+def recall(db, key: str) -> str | None:
+    row = db.execute("SELECT value FROM local_identity WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
 
 
 def mark_model_damaged(db, model_id: int) -> str | None:

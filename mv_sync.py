@@ -166,6 +166,8 @@ async def cmd_sync(_args) -> None:
                 mv.log_event(db, number, "synced", {"added": "found in the channel",
                                                     "updated": "newer details found in the channel"}[result])
                 print(f"  {result:<8} {mv.model_label(mv.find_model(db, str(number)))}")
+        with db:
+            mc.remember(db, "last_sync", mv.now())
     finally:
         db.close()
     if skipped:
