@@ -169,6 +169,7 @@ def test_the_script_never_inserts_html():
 def test_private_desktop_handler_is_strictly_isolated_from_connect_and_legacy_handler(page, desktop_page):
     assert not issubclass(mv_web.LocalDesktopHandler, mv_web.Handler)
     assert not hasattr(mv_web.LocalDesktopHandler, "act")
+    assert mv_web._LEGACY_POSTS is not mv_web.LOCAL_POSTS
     assert mv_web.Handler.gets is mv_web.GETS and mv_web.Handler.files is mv_web.FILES
     for priv in ("/api/local/vault", "/api/local/model", "/api/local/outbox"):
         assert priv not in mv_web.GETS

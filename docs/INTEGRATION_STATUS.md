@@ -25,10 +25,10 @@
 
 ## 2. Files Added or Modified in Integration Commit (`620b664`)
 
-- **`mv_web.py`**
-  - Kept `mv_web.FILES` and `mv_web.GETS` strictly unchanged so `mv_connect.SiteHandler` (`mv_connect.py`) and `mv_setup.SetupHandler` (`mv_setup.py`) inherit zero new private routes or files.
-  - Added isolated `LOCAL_FILES` (serving `local-web/` + aliasing `/search.js` -> `web/search.js`) and `LOCAL_GETS` (`/api/local/vault`, `/api/local/model`, `/api/local/outbox`) on `mv_web.Handler` only (`127.0.0.1` loopback + session token + `Origin`/`Sec-Fetch-Site` CSRF checks).
-  - Updated `Handler.do_GET` path resolution using `is_relative_to()` across allowed asset roots (`web`, `setup-page`, `local-web`).
+- **`mv_web.py` (including follow-up isolation in `41be28a`)**
+  - Kept `mv_web.FILES`, `mv_web.GETS`, and `mv_web.Handler` unchanged so `mv_connect.SiteHandler` (`mv_connect.py`) and `mv_setup.SetupHandler` (`mv_setup.py`) inherit zero new private routes or files.
+  - Added an independent `LocalDesktopHandler(_LoopbackHandler)` (not a subclass of `mv_web.Handler`, with no `act()` method) and `make_local_server(port)` used by `cmd_web` and `tests/local_web_demo_server.py`.
+  - Scoped `LOCAL_FILES` (`local-web/` + `/search.js` alias to `web/search.js`), explicit `LOCAL_GETS` (`/api/local/vault`, `/api/local/model`, `/api/local/outbox`, `/api/inspect`, `/api/evidence`, `/api/card`, `/api/publishing`), and separate `LOCAL_POSTS` (`_LEGACY_POSTS` copied independently) exclusively to `LocalDesktopHandler`, enforced with `127.0.0.1` loopback, `X-ModelVault-Token`, `Host`/`Origin`/`Sec-Fetch-Site` checks, and `is_relative_to()` static-file root confinement.
 - **`local-web/` (new private desktop UI)**
   - `index.html`, `icon.svg`, `styles/tokens.css`, `styles/app.css`
   - `src/api.js`, `src/app.js`, `src/components/ui.js`
@@ -65,12 +65,13 @@ C:\Users\Laptop\AppData\Local\Temp\opencode\mv-audit-venv\Scripts\python.exe -m 
 
 ---
 
-## 4. Verified Test & Browser QA Summary (at `620b664`)
+## 4. Verified Test & Browser QA Summary
 
-- **Full Python suite (`pytest -n 2 -rs`):** `849 passed, 2 skipped`
+- **Full Python suite (`620b664`, `pytest -n 2 -rs`):** `849 passed, 2 skipped`
   - Skipped `tests/test_shared_catalogue_schema.py:760` (`set MODELVAULT_LOCAL_PG_URL` for PostgreSQL RLS runtime tests — PostgreSQL server not installed in environment)
   - Skipped `tests/test_public_site.py:169` (`the account is only named on the owner's PC` — `public-site/config.json` absent by design)
-- **Headless Chromium CDP End-to-End Check (`verify_integrated_cdp.mjs` against `local_web_demo_server.py` + `fake_cli.py`):**
+- **Relevant suites after `LocalDesktopHandler` isolation (`41be28a`, `.venv`):** `260 passed` across `tests/test_web.py`, `tests/test_connect.py`, `tests/test_setup_page.py`, `tests/test_installer.py`, `tests/test_hub_search.py`, and `tests/test_local_web_ui.py`.
+- **Headless Chromium CDP End-to-End Check (`verify_integrated_cdp.mjs` against `local_web_demo_server.py` + `fake_cli.py` at `41be28a`):**
   - `9` route/theme checks across Desktop (`1440×900`) and Mobile (`390×844`), Light & Dark themes
   - Verified live `Verify again` job start -> subprocess progress -> completion -> auto-refresh (`verifyRunCount: 2`), Repair confirmation `<dialog>` open (`repairDialogOpen: true`), `/search.js` + `/api/evidence` rendering (`findHasEvidence: true`), `0` horizontal overflow (`hScroll <= 0`), `0` undersized mobile touch targets (`>= 44px`), `0` console errors, `0` unexpected external network requests.
 

@@ -619,7 +619,7 @@ class Handler(_LoopbackHandler):
         return handler(self, body)
 
 
-_LEGACY_POSTS = LOCAL_POSTS
+_LEGACY_POSTS = dict(LOCAL_POSTS)
 
 
 class LocalDesktopHandler(_LoopbackHandler):
