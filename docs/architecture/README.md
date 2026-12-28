@@ -14,6 +14,13 @@ projection of sanitized catalogue metadata.
   manifest v2 writer and v1/v2 readers, file-level SHA-256, verification run
   records, and the local synchronization outbox. Archive, verify, and restore keep
   working against local SQLite + Telegram without any Supabase code in their path.
+- **Milestone D (local/test-only checkpoint):** versioned shared-catalogue
+  PostgreSQL/Supabase schema, workspace RLS and protected RPCs, read queries,
+  static contract tests and a local PostgreSQL RLS harness. No hosted Supabase
+  project has been contacted or configured. Runtime PostgreSQL/RLS integration
+  tests were not executed in the implementation environment, so live runtime
+  behavior remains unverified until run against a disposable local database (see
+  [`SHARED_CATALOGUE_FOUNDATION.md`](SHARED_CATALOGUE_FOUNDATION.md)).
 - **Not approved yet:** a hosted Supabase project or credentials, production
   migrations, website changes, installer publishing, release creation, restore
   through the Connect bridge, merging to `main`, or any work on the owner's real
@@ -34,6 +41,7 @@ prioritized recommendations and rejected alternatives, is preserved verbatim in
 | [`STATUS_AND_VERIFICATION.md`](STATUS_AND_VERIFICATION.md) | Separate health dimensions, archive states, and append-only verification evidence |
 | [`PRIVACY_ALLOWLIST.md`](PRIVACY_ALLOWLIST.md) | What may and may never enter the shared database, outbox, or activity payloads |
 | [`SYNC_OUTBOX.md`](SYNC_OUTBOX.md) | Local outbox, idempotent publication, retries, conflicts, and offline behavior |
+| [`SHARED_CATALOGUE_FOUNDATION.md`](SHARED_CATALOGUE_FOUNDATION.md) | Milestone D local/test-only implementation: shared schema, RLS/RPCs, privacy boundary, and local PostgreSQL test instructions |
 | [`DECISIONS.md`](DECISIONS.md) | Adopted decisions, non-goals, and rejected alternatives |
 
 ## Load-bearing principles
