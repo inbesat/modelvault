@@ -4,9 +4,11 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import mv_details
 import mv_web
 
 WEB = Path(__file__).parent.parent / "web"
@@ -176,3 +178,46 @@ def test_a_model_page_says_what_it_is_waiting_for():
 @pytest.mark.parametrize("job", [None, {"state": "done", "title": "Verifying big/model", "progress": HALF}])
 def test_a_model_page_shows_no_note_when_nothing_runs(job):
     assert note(job)[0]
+
+
+TOLD = {"gguf": {"total": 134_515_008, "architecture": "llama", "context_length": 8192}, "pipeline_tag": "text-generation",
+        "tags": ["gguf", "base_model:quantized:owner/base", "base_model:owner/base"]}
+ODD = {"gguf": {"total": "many", "architecture": "<b>", "context_length": -1}, "config": ["x"], "pipeline_tag": {"a": 1},
+       "tags": ["base_model:../../x", 7]}
+
+
+@pytest.mark.parametrize("info", [TOLD, ODD, {}, {"tags": None, "gguf": None, "config": {"model_type": "qwen3_5"},
+                                                  "safetensors": {"total": 2_000_000_000}}])
+def test_the_website_reads_the_same_facts_as_modelvault(info):
+    about = SimpleNamespace(**info)
+    if "safetensors" in info:
+        about.safetensors = SimpleNamespace(**info["safetensors"])
+    assert js("return factsFrom(given.info)", info=info) == mv_details.facts_of(about)
+
+
+def test_the_website_asks_hugging_face_about_the_stored_version():
+    ask = "return [await hubFacts('owner/tiny', 'abc', fetcher), asked]"
+    known, asked = js(ask, pages=[{"models": TOLD}])
+    assert asked == ["https://huggingface.co/api/models/owner/tiny/revision/abc"]
+    assert known["facts"]["context"] == 8192 and known["at"]
+    assert js(ask, pages=[{"status": 404}])[0] == {"facts": {}}
+
+
+def test_each_list_in_the_menu_holds_the_right_models():
+    page = (WEB / "app.js").read_text("utf-8")
+    parts = "\n".join([re.search(r"^const SHELVES = .*?;$", page, re.S | re.M)[0],
+                       re.search(r"^function onShelf\(.*?^}", page, re.S | re.M)[0]])
+    models = [{"id": 1, "status": "verified", "important": True}, {"id": 2, "status": "stored"},
+              {"id": 3, "status": "damaged"}, {"id": 4, "status": "incomplete"}]
+    shown = js(parts + """
+      const published = new Set([2]);
+      return Object.fromEntries(SHELVES.map(([shelf]) => [shelf, given.models.filter((m) => onShelf(m, shelf)).map((m) => m.id)]));
+      """, models=models)
+    assert shown == {"": [1, 2, 3, 4], "verified": [1], "stored": [2], "damaged": [3], "incomplete": [4],
+                     "public": [2], "important": [1]}
+
+
+def test_every_part_the_script_looks_up_is_in_the_page():
+    script, page = ((WEB / name).read_text("utf-8") for name in ("app.js", "index.html"))
+    wanted = set(re.findall(r'byId\("([\w-]+)"\)', script))
+    assert {"shelves", "job", "connection"} <= wanted <= set(re.findall(r'id="([\w-]+)"', page))

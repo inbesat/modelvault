@@ -333,8 +333,9 @@ def inspect_repo(repo: str, revision: str | None) -> dict:
               "git_sha1": None if s.lfs else s.blob_id} for s in info.siblings or []]
     if not files:
         raise VaultError(f"{repo} has no files.")
+    import mv_details
     return {"repo": info.id, "commit": info.sha, "gated": bool(info.gated),
-            "license": str(licence) if licence else None, "files": files}
+            "license": str(licence) if licence else None, "files": files, "details": mv_details.facts_of(info)}
 
 
 def hf_source(http: httpx.AsyncClient, repo: str, commit: str, path: str):
@@ -1114,6 +1115,8 @@ async def cmd_archive(args) -> None:
                 [{"path": f["path"], "size": f["size"], "sha256": f["sha256"],
                   "git_sha1": f["git_sha1"], "part_size": PART_SIZE} for f in chosen],
                 created_at=stamp)
+        import mv_details
+        mv_details.save(db, info["repo"], info["commit"], info.get("details", {}))
     files = model_files(db, m["id"])
     if mc.snapshot_for_model(db, m["id"]) is None:
         with db:

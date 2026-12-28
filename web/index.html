@@ -10,7 +10,7 @@
   <script src="/search.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
-<body>
+<body class="app">
   <a class="skip" href="#view" id="skip">Skip to content</a>
   <header>
     <a class="name" href="#/">ModelVault</a>
@@ -18,30 +18,33 @@
       <a href="#/" data-page="vault">Vault</a>
       <a href="#/find" data-page="find">Find models</a>
     </nav>
+    <nav id="shelves" aria-label="Show in your vault" hidden></nav>
     <p id="connection" hidden><span id="connection-state" role="status"></span>
       <button type="button" id="disconnect">Disconnect</button></p>
   </header>
-  <section id="job" aria-label="Running command" hidden>
-    <div class="job-head">
-      <h2 id="job-title"></h2>
-      <button type="button" id="job-stop">Stop</button>
-      <button type="button" id="job-close" hidden>Close</button>
-    </div>
-    <div class="bar" id="job-bar" role="progressbar" aria-labelledby="job-title" aria-valuemin="0" aria-valuemax="100">
-      <div id="job-fill"></div>
-    </div>
-    <p id="job-numbers"></p>
-    <p id="job-state" role="status"></p>
-    <details id="job-details">
-      <summary>What the command printed</summary>
-      <pre id="job-log" tabindex="0"></pre>
-    </details>
-  </section>
+  <div class="page">
   <main id="view" tabindex="-1">
     <noscript><p>This page needs JavaScript. Everything here also works in the terminal: python modelvault.py --help</p></noscript>
   </main>
   <footer>
     <p id="about">Runs on this computer only. Transfers continue if you close the browser, but not if you close the ModelVault terminal window.</p>
   </footer>
+  <section id="job" aria-label="Running command" hidden>
+    <div class="job-head">
+      <div><h2 id="job-title"></h2>
+        <p id="job-numbers"></p>
+        <p id="job-state" role="status"></p></div>
+      <button type="button" id="job-stop">Stop</button>
+      <button type="button" id="job-close" hidden>Close</button>
+    </div>
+    <div class="bar" id="job-bar" role="progressbar" aria-labelledby="job-title" aria-valuemin="0" aria-valuemax="100">
+      <div id="job-fill"></div>
+    </div>
+    <details id="job-details">
+      <summary>What the command printed</summary>
+      <pre id="job-log" tabindex="0"></pre>
+    </details>
+  </section>
+  </div>
 </body>
 </html>

@@ -35,6 +35,8 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 **Find models** searches every public model on Hugging Face, on the website and on the local page. The icon beside a model copies its link, and **Store** opens its versions. Searching works before you connect, and on a phone.
 
+**Your vault** lists every stored model. The menu on the left narrows it to verified, damaged, unfinished, public or important ones, and the box above the list searches by model or file name. A model's page shows its parameters, architecture and context length as Hugging Face gave them, and the checksum of every file. Whatever is running stays in sight at the bottom of the page.
+
 - The website can store, continue, verify, sync, list and search. It can't delete, replace or repair anything in your channel.
 - **Make it public** and **Take it down** on a model's page are described below. ModelVault asks on the PC each time.
 - **Sync** adds models that another PC stored in the channel to this PC's list. It only reads the channel. Models that are still uploading appear after they finish.

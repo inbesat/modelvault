@@ -44,6 +44,7 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - Improve `modelvault.py`; do not rewrite it. New features go in small modules beside it.
   `mv_watch` check, history, repair; `mv_search` search and marks; `mv_copies` mirror, export and
   reading from any copy; `mv_web` + `web/` local page; `mv_schedule` daily check;
+  `mv_details` what a model is, saved from Hugging Face (`factsFrom` in `web/search.js` does the same for older versions);
   `mv_connect` the website's Connect button; `mv_sync` adds models other PCs stored in the channel;
   `mv_publish` makes a model public on GitHub and takes it down; `mv_setup_github` the page for its repo and key;
   `mv_catalogue` upgrades the local database and reads and writes manifests (version 1 up to 1.1.0, version 2 after).
@@ -70,6 +71,8 @@ with it, the PDF wins. Read it with `pdftotext -layout docs/ModelVault-Context.p
 - On 27 December 2026 the owner approved a Telegram setup page and a Windows setup file. `mv_setup.py` serves
   `setup-page/` on 127.0.0.1 only. Never put boxes for login details in `web/`, which is public. The owner may type
   login details there as well as in the terminal, but still never in the chat.
+- Never load `modelvault` before `MODELVAULT_HOME` is set in a script that writes settings. On 28 December 2026 that
+  replaced the owner's real settings with a demo's. Don't add a way around the check in the demo files.
 - `installer/build.py` makes `dist/ModelVault-Setup.exe`. Publishing it needs the owner's go-ahead. After changing
   `requirements.txt`, update `installer/packages.txt` too. The Python inside ignores `PYTHON...` variables.
 - `tests/demo_web.py` shows the local page on fake data, `tests/demo_site.py` the website,

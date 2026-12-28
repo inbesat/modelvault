@@ -22,6 +22,7 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qs, urlsplit
 
 import modelvault as mv
+import mv_details
 import mv_publish
 import mv_search
 import mv_watch
@@ -32,7 +33,7 @@ FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
 BODY_LIMIT = 100_000
-FEATURES = ["sync", "download", "publish"]      # the website may be newer than the ModelVault on this computer
+FEATURES = ["sync", "download", "publish", "details"]      # the website may be newer than the ModelVault on this computer
 # As options, because the Python that comes with the Windows setup file ignores PYTHON... variables.
 PYTHON_OPTIONS = ["-u", "-X", "utf8"]
 HEADERS = {
@@ -237,6 +238,15 @@ def get_card(query) -> dict:
     return {"text": None if card is None else mv_search.card_text(card).strip()}
 
 
+def get_details(query) -> dict:
+    need(query.get("id", "").isdigit(), "Which model?")
+    db = mv.open_db()
+    try:
+        return mv_details.of_model(db, mv.find_model(db, query["id"]))
+    finally:
+        db.close()
+
+
 def get_publishing(_query) -> dict:
     db = mv.open_db()
     try:
@@ -256,7 +266,8 @@ def post_mark(body) -> dict:
 
 
 GETS = {"/api/vault": get_vault, "/api/model": get_model, "/api/inspect": get_inspect,
-        "/api/evidence": get_evidence, "/api/card": get_card, "/api/publishing": get_publishing}
+        "/api/evidence": get_evidence, "/api/card": get_card, "/api/details": get_details,
+        "/api/publishing": get_publishing}
 
 
 # ---------------------------------------------------------------- server
