@@ -18,10 +18,12 @@ import sys
 import threading
 import time
 import uuid
+import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import modelvault as mv
+import mv_jobs
 import mv_publish
 import mv_web
 
@@ -31,9 +33,9 @@ except ImportError:
     winreg = None
 
 PORT = 8391                      # web/app.js and web/vercel.json name it too
-IDLE_SECONDS = 15 * 60           # an open page asks more often than this
 KEY = r"Software\Classes\modelvault"
-ACTIONS = ("archive", "continue", "verify", "sync")      # restore, publish and unpublish are separate, because they ask first
+# Storing, checking and looking things up. Restore, publish and unpublish are separate, because they ask first.
+ACTIONS = ("archive", "continue", "verify", "sync", "check", "scan", "enrich", "doctor")
 COPY_KINDS = {"drive": "External drive copy", "mirror": "Private Hugging Face copy"}
 COPY_STATUSES = ("ready", "pending", "partial", "damaged")
 
@@ -220,7 +222,7 @@ def get_model(query) -> dict:
 
 
 class SiteHandler(mv_web.Handler):
-    files = {}
+    files, origin = {}, "site"
     gets = {**mv_web.GETS, "/api/vault": get_vault, "/api/model": get_model}
 
     def site(self) -> str | None:
@@ -257,13 +259,22 @@ class SiteHandler(mv_web.Handler):
             self.send_header(name, value)
         self.end_headers()
 
-    def free(self) -> None:
-        if self.server.jobs.busy():
-            raise mv_web.Refused(409, "Something is already running. Wait for it to finish, or stop it first.")
+    def job_view(self, job):
+        """Without this computer's folders, except that a download is in Downloads."""
+        if job and job["message"]:
+            job = {**job, "message": job["message"].replace(str(downloads_folder()), "Downloads")}
+        return mv_jobs.public(job)
 
-    def download(self, body: dict) -> None:
+    def open_page(self) -> None:
+        """Show ModelVault's own page on this computer, for what the website may not do. The site gets no link to it."""
+        page, log = self.server.page, mv.HOME / "web.log"
+        if page is not None and page.poll() is None and (found := re.search(r"http://127\.0\.0\.1:\d+/#token=\S+", log.read_text("utf-8"))):
+            webbrowser.open(found[0])
+            return
+        self.server.page = mv_web.start_hidden("web", "--idle")
+
+    def download(self, body: dict) -> int:
         """Save a stored model on this computer. The site only names it: the folder is chosen here."""
-        self.free()
         db = mv.open_db()
         try:
             m = mv_web.known_model(db, body)
@@ -273,17 +284,17 @@ class SiteHandler(mv_web.Handler):
             db.close()
         drive = folder.anchor
         room = f" ({drive} has {mv.human(shutil.disk_usage(drive).free)} free)" if os.path.exists(drive) else ""
-        self.start_if_allowed(f"Download {m['repo']} to this computer?\n\n"
+        return self.start_if_allowed(f"Download {m['repo']} to this computer?\n\n"
                               f"Size: {mv.human(size)}{room}\nFolder: {mv.restore_folder(str(folder), m)}\n\n"
                               "Choose No if you didn't just click Download on the website.", "nothing was downloaded",
-                              f"Downloading {m['repo']}", ["restore", str(m["id"]), str(folder)])
+                                     {"action": "restore", "title": f"Downloading {m['repo']}", "model_id": m["id"], "repo": m["repo"],
+                                      "argv": ["restore", str(m["id"]), str(folder)]})
 
-    def publishing(self, body: dict) -> None:
+    def publishing(self, body: dict) -> int:
         """Make a stored model public, or take it down."""
-        self.free()
         db = mv.open_db()
         try:
-            title, argv = mv_web.job_command(db, body)
+            job = mv_web.job_command(db, body)
             m = mv_web.known_model(db, body)
             size, cfg = mv_publish.describe(db, m)["size"], mv_publish.load_settings()
             if body["action"] == "publish" and (reason := mv_publish.refusal(db, m)):
@@ -296,19 +307,38 @@ class SiteHandler(mv_web.Handler):
         else:
             question, no = (f"Take down {m['repo']}?\n\nIt will be deleted from {cfg['repo']} on GitHub. "
                             "Your private copy in Telegram stays."), "nothing was taken down"
-        self.start_if_allowed(f"{question}\n\nChoose No if you didn't just click this on the website.", no, title, argv)
+        return self.start_if_allowed(f"{question}\n\nChoose No if you didn't just click this on the website.", no, job)
 
-    def start_if_allowed(self, question: str, no: str, title: str, argv: list[str]) -> None:
+    def start_if_allowed(self, question: str, no: str, job: dict) -> int:
         """Ask on this computer, and only start the command after a yes."""
+        self.server.jobs.refuse_twin(job["argv"])
         if not self.server.asking.acquire(blocking=False):
             raise mv_web.Refused(409, "ModelVault is already showing a question on this PC. Answer that one first.")
         try:
             if not ask_owner(question):
                 raise mv_web.Refused(409, f"You chose No on this PC, so {no}.")
-            self.server.jobs.start(title, argv)
+            return self.server.jobs.add(**job, origin=self.origin)
         finally:
             self.server.last_used = time.monotonic()
             self.server.asking.release()
+
+    def start(self, body: dict) -> dict:
+        if body.get("action") == "restore":
+            return {"id": self.download(body)}
+        if body.get("action") in ("publish", "unpublish"):
+            return {"id": self.publishing(body)}
+        if body.get("action") not in ACTIONS:
+            raise mv_web.Refused(403, "The website can't do that. Use the terminal on this computer.")
+        return super().start(body)
+
+    def retry(self, number: int) -> int:
+        """Trying again needs the same yes as the first time."""
+        row = self.server.jobs.row(number)
+        if row["action"] in ("restore", "publish", "unpublish"):
+            return self.start({"action": row["action"], "id": row["model_id"]})["id"]
+        if row["action"] not in ACTIONS:
+            raise mv_web.Refused(403, "The website can't do that. Open ModelVault on this PC.")
+        return super().retry(number)
 
     def act(self, body: dict) -> dict:
         if self.path == "/api/disconnect":
@@ -316,18 +346,11 @@ class SiteHandler(mv_web.Handler):
                 raise mv_web.Refused(409, "A transfer is running. Wait for it to finish, or stop it first.")
             self.server.close_soon()
             return {}
-        if self.path == "/api/job/stop":
+        if self.path in ("/api/jobs", "/api/job/stop") or self.path.startswith("/api/queue/"):
             return super().act(body)
-        if self.path == "/api/jobs":
-            if body.get("action") == "restore":
-                self.download(body)
-                return {}
-            if body.get("action") in ("publish", "unpublish"):
-                self.publishing(body)
-                return {}
-            if body.get("action") not in ACTIONS:
-                raise mv_web.Refused(403, "The website can't do that. Use the terminal on this computer.")
-            return super().act(body)
+        if self.path == "/api/open-page":
+            self.open_page()
+            return {}
         if self.path == "/api/setup":      # the page's Connect Telegram button, which opens setup on this computer
             if mv_web.telegram_ready():
                 raise mv_web.Refused(409, "Telegram is already connected on this PC.")
@@ -340,21 +363,15 @@ class SiteHandler(mv_web.Handler):
 
 
 class SiteServer(mv_web.Server):
+    idle = True
+
     def __init__(self, port: int):
         super().__init__(port, SiteHandler)
-        self.last_used, self.closing = time.monotonic(), False
         self.asking = threading.Lock()      # held while a question is on the screen
+        self.page = None                    # the local page this helper opened, if any
 
-    def close_soon(self) -> None:
-        if not self.closing:
-            self.closing = True      # shutdown() waits for the server's own loop, so it can't be called from it
-            threading.Thread(target=self.shutdown, daemon=True).start()
-
-    def service_actions(self) -> None:
-        if self.jobs.busy() or self.asking.locked():
-            self.last_used = time.monotonic()
-        elif time.monotonic() - self.last_used > IDLE_SECONDS:
-            self.close_soon()
+    def in_use(self) -> bool:
+        return super().in_use() or self.asking.locked()
 
 
 def make_site_server(port: int) -> SiteServer:

@@ -1637,7 +1637,9 @@ def build_parser() -> argparse.ArgumentParser:
         s.set_defaults(run=later("mv_search", "cmd_mark"))
     sub.add_parser("marks").set_defaults(run=later("mv_search", "cmd_marks"))
     s = sub.add_parser("web")
-    s.add_argument("--port", type=int, choices=range(1024, 65536), default=8377, metavar="PORT")
+    s.add_argument("--port", type=int, choices=range(1024, 65536), metavar="PORT",
+                   help="default: 8377, or the next free one")
+    s.add_argument("--idle", action="store_true", help="close by itself after 15 minutes without use")
     s.add_argument("--no-browser", action="store_true", help="only print the link")
     s.set_defaults(run=later("mv_web", "cmd_web"))
     s = sub.add_parser("connect")

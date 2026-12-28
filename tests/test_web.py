@@ -163,7 +163,7 @@ def test_tokens_differ_between_sessions():
 # ---------------------------------------------------------------- what it may run
 
 @pytest.mark.parametrize("body", [
-    {}, {"action": "setup"}, {"action": "mirror", "id": 1}, {"action": "verify"}, {"action": "verify", "id": "--help"},
+    {}, {"action": "setup"}, {"action": "mirror"}, {"action": "verify"}, {"action": "verify", "id": "--help"},
     {"action": "verify", "id": 99}, {"action": "verify", "id": True},
     {**ARCHIVE, "repo": "--all"}, {**ARCHIVE, "repo": "https://evil.example/a/b"}, {**ARCHIVE, "commit": "main"},
     {**ARCHIVE, "picks": "all"}, {**ARCHIVE, "picks": [1]},
@@ -180,7 +180,7 @@ def test_requests_that_make_no_sense_are_refused(page, body):
 
 
 def test_a_file_name_that_looks_like_an_option_stays_a_name(page):
-    argv = mv_web.job_command(mv.open_db(), {**ARCHIVE, "picks": ["--all"]})[1]
+    argv = mv_web.job_command(mv.open_db(), {**ARCHIVE, "picks": ["--all"]})["argv"]
     assert "--pick=--all" in argv and "--all" not in argv
 
 
@@ -224,8 +224,7 @@ def test_progress_is_live_and_a_closed_browser_changes_nothing(page, monkeypatch
             seen.append(job["progress"]["done"])
         time.sleep(0.05)
     # No requests at all for a while, like a closed browser.
-    server_job = page.server.jobs.current
-    server_job.process.wait(40)
+    page.server.jobs.thread.join(40)
     assert page.wait()["state"] == "done"
 
 
@@ -351,3 +350,37 @@ def test_a_model_can_be_made_public_and_taken_down(stored):
     assert "made public" in [e["word"] for e in stored.get("/api/model?id=1")[1]["timeline"]]
     assert stored.post("/api/jobs", {"action": "unpublish", "id": 1})[0] == 200
     assert stored.wait()["state"] == "done"
+
+
+# ---------------------------------------------------------------- what only this computer may do
+
+def test_a_recovery_kit_can_be_saved_and_read_back_from_the_page(stored, tmp_path):
+    assert stored.post("/api/jobs", {"action": "kit", "folder": str(tmp_path / "usb")})[0] == 200
+    assert "Saved the lists of 1" in stored.wait()["message"]
+    [kit] = (tmp_path / "usb").iterdir()
+    assert stored.post("/api/jobs", {"action": "import", "folder": str(kit)})[0] == 200
+    assert "Added 0 of 1" in stored.wait()["message"]
+
+
+def test_the_next_free_port_is_used(vault, monkeypatch):
+    first = mv_web.make_server(0)
+    monkeypatch.setattr(mv_web, "PORTS", (first.server_address[1], 0))
+    second = mv_web.make_server()
+    assert second.server_address[1] != first.server_address[1]
+    with pytest.raises(mv.VaultError, match="already in use"):
+        mv_web.make_server(first.server_address[1])
+    first.server_close()
+    second.server_close()
+
+
+def test_an_unused_page_closes_itself_only_when_asked_to(vault, monkeypatch):
+    monkeypatch.setattr(mv_web, "IDLE_SECONDS", 0)
+    for idle in (True, False):
+        server = mv_web.make_server(0)
+        server.idle = idle
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        thread.join(2)
+        assert thread.is_alive() is not idle
+        server.shutdown()
+        server.server_close()

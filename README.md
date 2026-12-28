@@ -77,6 +77,13 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 | `python modelvault.py verify <number>` | Downloads everything again and checks every hash |
 | `python modelvault.py restore <number> <folder>` | Writes the model to a folder and checks it |
 | `python modelvault.py check [number]` | Asks whether the originals are still online |
+| `python modelvault.py scan [number]` | Checks that every part is still in the channel at the right size. Takes seconds, downloads nothing |
+| `python modelvault.py health` | Lists what needs attention: damage, models never verified, originals that are gone |
+| `python modelvault.py versions <number>` | Shows every archive of the same model |
+| `python modelvault.py compare <number> <number>` | Shows what changed between two archives of a model |
+| `python modelvault.py enrich [number]` | Saves the model card and details of models stored earlier |
+| `python modelvault.py kit <folder>` | Saves a recovery kit: the lists needed to find every archive again |
+| `python modelvault.py doctor` | Tests the catalogue, Telegram, the channel and Hugging Face, and says what is wrong |
 | `python modelvault.py history <number>` | Shows everything that happened to a model |
 | `python modelvault.py repair <number>` | Uploads only missing or changed parts again |
 | `python modelvault.py search [words]` | Finds abliterated models and shows the evidence for each label |
@@ -88,11 +95,12 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 | `python modelvault.py copies <number>` | Checks the second copies |
 | `python modelvault.py schedule` | Adds a daily `check` to Windows Task Scheduler. Asks first |
 | `python modelvault.py sync` | Adds models that another PC stored in the channel |
-| `python modelvault.py import <manifest>` | Adds a model back to the catalogue |
+| `python modelvault.py import <manifest>` | Adds a model back to the catalogue. Also takes a recovery kit folder |
 | `python modelvault.py publish <number>` | Makes a stored model public on GitHub. Shows the size and licence, then asks |
 | `python modelvault.py unpublish <number>` | Takes a public model down again. Asks first |
 | `python modelvault.py published` | Lists the public models |
 | `python modelvault.py setup` | Connects Telegram |
+| `python modelvault.py setup --previous` | Goes back to the Telegram settings from before the last change |
 | `python modelvault.py setup --github` | Chooses the public GitHub repo for `publish` |
 | `python modelvault.py selftest` | Tests the connection with dummy data |
 
