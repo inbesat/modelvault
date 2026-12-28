@@ -6,15 +6,15 @@ differently from the command line, and closing the browser doesn't stop anything
 from __future__ import annotations
 
 import asyncio
-import collections
 import json
 import os
 import re
 import secrets
-import signal
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,14 +23,19 @@ from urllib.parse import parse_qs, urlsplit
 
 import modelvault as mv
 import mv_catalogue as mc
+import mv_details
+import mv_health
 import mv_publish
 import mv_search
+import mv_versions
 import mv_watch
+from mv_jobs import PYTHON_OPTIONS, Queue, Refused
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "modelvault.py"
 FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
+         "/pages.js": ("pages.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
 # Private desktop UI assets served exclusively on `modelvault.py web` (never exposed via mv_connect.py).
 LOCAL_FILES = {
@@ -51,9 +56,10 @@ LOCAL_FILES = {
     "/src/views/onboarding.js": ("local-web", "src/views/onboarding.js", "text/javascript"),
 }
 BODY_LIMIT = 100_000
-FEATURES = ["sync", "download", "publish"]      # the website may be newer than the ModelVault on this computer
-# As options, because the Python that comes with the Windows setup file ignores PYTHON... variables.
-PYTHON_OPTIONS = ["-u", "-X", "utf8"]
+PORTS = range(8377, 8387)        # the first free one, unless the owner chose
+IDLE_SECONDS = 15 * 60           # an open page asks more often than this
+FEATURES = ["sync", "download", "publish", "details", "queue", "status", "health", "versions", "saved-card", "enrich", "scan",
+            "check", "doctor"]      # the website may be newer than the ModelVault on this computer
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://huggingface.co; "
                                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -62,59 +68,7 @@ HEADERS = {
 }
 
 
-class Refused(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
-
-
 # ---------------------------------------------------------------- running commands
-
-class Job:
-    """One command in its own process, with its latest progress and output."""
-
-    def __init__(self, title: str, argv: list[str]):
-        self.title, self.progress, self.stopping = title, None, False
-        self.state, self.message = "running", ""
-        self.log = collections.deque(maxlen=200)
-        flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
-        self.process = subprocess.Popen(
-            [sys.executable, *PYTHON_OPTIONS, str(SCRIPT), *argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", **flags,
-            env={**os.environ, mv.PROGRESS_ENV: "1"})
-        self.reader = threading.Thread(target=self.read, daemon=True)
-        self.reader.start()
-
-    def read(self) -> None:
-        for line in self.process.stdout:
-            if line.startswith(mv.PROGRESS_MARK):
-                self.progress = json.loads(line[len(mv.PROGRESS_MARK):])
-            elif line.strip():
-                self.log.append(line.rstrip())
-        code = self.process.wait()
-        # The page has buttons for the next step, so skip hints about what to type.
-        said = [line.strip() for line in self.log if "python modelvault.py " not in line]
-        self.message = said[-1] if said else ""
-        self.state = "done" if code == 0 else "stopped" if self.stopping else "failed"
-
-    def stop(self) -> None:
-        """Ask the command to stop. Finished parts are already saved, so force is safe too."""
-        self.stopping = True
-        for patience in (3, 7):      # a command that is still starting up can miss the first request
-            try:
-                self.process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
-                self.process.wait(patience)
-                return
-            except subprocess.TimeoutExpired:
-                continue
-            except OSError:
-                return               # it had already ended
-        self.process.kill()
-
-    def view(self) -> dict:
-        return {"title": self.title, "state": self.state, "progress": self.progress,
-                "message": self.message, "log": list(self.log)}
-
 
 def start_hidden(*argv: str) -> subprocess.Popen:
     """Run a command on its own, without a window."""
@@ -124,26 +78,6 @@ def start_hidden(*argv: str) -> subprocess.Popen:
         return subprocess.Popen([str(python if python.exists() else sys.executable), *PYTHON_OPTIONS, str(SCRIPT), *argv],
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=SCRIPT.parent,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-
-
-class Jobs:
-    """At most one command at a time, because they share one Telegram login."""
-
-    def __init__(self):
-        self.lock, self.current = threading.Lock(), None
-
-    def start(self, title: str, argv: list[str]) -> None:
-        with self.lock:
-            if self.busy():
-                raise Refused(409, "Something is already running. Wait for it to finish, or stop it first.")
-            self.current = Job(title, argv)
-
-    def busy(self) -> bool:
-        return bool(self.current and self.current.state == "running")
-
-    def close(self) -> None:
-        if self.busy():
-            self.current.stop()
 
 
 def need(ok, message: str) -> None:
@@ -165,35 +99,49 @@ def chosen_folder(body: dict) -> str:
     return folder
 
 
-def job_command(db, body: dict) -> tuple[str, list[str]]:
-    """(title, arguments) for an action from the page. Everything in it is checked here."""
+TITLES = {"verify": "Verifying", "check": "Checking the original of", "repair": "Repairing", "scan": "Looking for the parts of",
+          "copies": "Checking second copies of", "enrich": "Filling in details of", "mirror": "Copying to Hugging Face:"}
+ALL_TITLES = {"check": "Checking every original", "scan": "Looking for the parts of every model",
+              "enrich": "Filling in missing details"}
+
+
+def job_command(db, body: dict) -> dict:
+    """What to run for an action from the page. Everything in it is checked here."""
     action = body.get("action")
+
+    def job(title, argv, m=None, repo=None):
+        return {"action": action, "title": title, "argv": argv, "model_id": m["id"] if m else None, "repo": m["repo"] if m else repo}
     if action == "archive":
         repo, commit, picks = body.get("repo"), body.get("commit"), body.get("picks")
         need(isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_][\w.\-]*(/[\w.\-]+)?", repo), "Which model?")
         need(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit), "Which version of the model?")
         need(isinstance(picks, list) and len(picks) <= 500 and all(isinstance(p, str) for p in picks),
              "Choose which files to archive.")
-        return f"Storing {repo}", ["archive", f"https://huggingface.co/{repo}/tree/{commit}", "--yes",
-                                     *(f"--pick={p}" for p in picks)]
+        return job(f"Storing {repo}", ["archive", f"https://huggingface.co/{repo}/tree/{commit}", "--yes",
+                                       *(f"--pick={p}" for p in picks)], repo=repo)
     if action == "sync":
-        return "Reading the channel", ["sync"]
-    need(action in ("continue", "verify", "check", "repair", "copies", "restore", "export", "publish", "unpublish"),
-         "Unknown action.")
+        return job("Reading the channel", ["sync"])
+    if action == "doctor":
+        return job("Testing the connections", ["doctor"])
+    if action in ALL_TITLES and "id" not in body:
+        return job(ALL_TITLES[action], [action])
+    if action == "import":
+        return job("Adding lists from a recovery kit", ["import", chosen_folder(body)])
+    if action == "kit":
+        return job("Saving a recovery kit", ["kit", chosen_folder(body)])
+    need(action in (*TITLES, "continue", "restore", "export", "publish", "unpublish"), "Unknown action.")
     m = known_model(db, body)
     name, number = m["repo"], str(m["id"])
     if action == "continue":
         need(m["status"] == "incomplete", "That archive is already finished.")
-        return f"Storing {name}", ["archive", name, "--yes"]
+        return job(f"Storing {name}", ["archive", name, "--yes"], m)
     if action in ("restore", "export"):
         replace = ["--replace"] if body.get("replace") is True else []
         title = "Restoring" if action == "restore" else "Copying to a drive:"
-        return f"{title} {name}", [action, number, chosen_folder(body), *replace]
+        return job(f"{title} {name}", [action, number, chosen_folder(body), *replace], m)
     if action in ("publish", "unpublish"):       # the page has already asked
-        return f"Making {name} public" if action == "publish" else f"Taking down {name}", [action, number, "--yes"]
-    titles = {"verify": "Verifying", "check": "Checking the original of", "repair": "Repairing",
-              "copies": "Checking second copies of"}
-    return f"{titles[action]} {name}", [action, number, *(["--yes"] if action == "repair" else [])]
+        return job(f"Making {name} public" if action == "publish" else f"Taking down {name}", [action, number, "--yes"], m)
+    return job(f"{TITLES[action]} {name}", [action, number, *(["--yes"] if action in ("repair", "mirror") else [])], m)
 
 
 # ---------------------------------------------------------------- answers for the page
@@ -247,6 +195,15 @@ def get_evidence(query) -> dict:
 
 
 def get_card(query) -> dict:
+    if "id" in query:                # the card saved with a stored model
+        need(query["id"].isdigit(), "Which model?")
+        db = mv.open_db()
+        try:
+            found = mv_details.known(db, mv.find_model(db, query["id"]))
+        finally:
+            db.close()
+        text = found["card"]
+        return {"text": None if text is None else mv_search.card_text(text).strip(), "from": found["card_from"], "at": found["card_at"]}
     repo = mv.parse_link(query.get("repo", ""))[0]
 
     async def read():
@@ -256,12 +213,53 @@ def get_card(query) -> dict:
     return {"text": None if card is None else mv_search.card_text(card).strip()}
 
 
+def get_details(query) -> dict:
+    need(query.get("id", "").isdigit(), "Which model?")
+    db = mv.open_db()
+    try:
+        return mv_details.of_model(db, mv.find_model(db, query["id"]))
+    finally:
+        db.close()
+
+
 def get_publishing(_query) -> dict:
     db = mv.open_db()
     try:
         return mv_publish.state(db)
     finally:
         db.close()
+
+
+def get_health(_query) -> dict:
+    db = mv.open_db()
+    try:
+        return mv_health.health(db)
+    finally:
+        db.close()
+
+
+def get_versions(query) -> dict:
+    need(query.get("id", "").isdigit(), "Which model?")
+    db = mv.open_db()
+    try:
+        return {"versions": mv_versions.of_model(db, mv.find_model(db, query["id"]))}
+    finally:
+        db.close()
+
+
+def get_compare(query) -> dict:
+    need(query.get("from", "").isdigit() and query.get("to", "").isdigit(), "Which two archives?")
+    db = mv.open_db()
+    try:
+        a, b = mv.find_model(db, query["from"]), mv.find_model(db, query["to"])
+        need(a["repo"].lower() == b["repo"].lower(), "Choose two archives of the same model.")
+        return mv_versions.compare(db, a, b)
+    finally:
+        db.close()
+
+
+def get_status(_query) -> dict:
+    return {**mv_health.status(), "features": FEATURES, "publishing": mv_publish.settings_file().exists()}
 
 
 def post_mark(body) -> dict:
@@ -275,7 +273,9 @@ def post_mark(body) -> dict:
 
 
 GETS = {"/api/vault": get_vault, "/api/model": get_model, "/api/inspect": get_inspect,
-        "/api/evidence": get_evidence, "/api/card": get_card, "/api/publishing": get_publishing}
+        "/api/evidence": get_evidence, "/api/card": get_card, "/api/details": get_details,
+        "/api/publishing": get_publishing, "/api/health": get_health, "/api/versions": get_versions,
+        "/api/compare": get_compare, "/api/status": get_status}
 
 
 def _snapshot_meta(db, model_id: int) -> dict:
@@ -445,16 +445,11 @@ LOCAL_GETS = {
 
 
 def _post_jobs(handler, body: dict) -> dict:
-    db = mv.open_db()
-    try:
-        handler.server.jobs.start(*job_command(db, body))
-    finally:
-        db.close()
-    return {}
+    return handler.start(body)
 
 
 def _post_job_stop(handler, _body: dict) -> dict:
-    handler.server.jobs.close()
+    handler.server.jobs.stop_current()
     return {}
 
 
@@ -487,11 +482,28 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     # On Windows this option would let another program listen on the same port.
     allow_reuse_address = os.name != "nt"
+    idle = False             # whether to close by itself when nobody uses it
 
     def __init__(self, port: int, handler=None):
         super().__init__(("127.0.0.1", port), handler or Handler)
-        self.token, self.jobs = secrets.token_urlsafe(32), Jobs()
+        self.token, self.jobs = secrets.token_urlsafe(32), Queue(SCRIPT)
         self.hosts = {f"{name}:{self.server_address[1]}" for name in ("127.0.0.1", "localhost")}
+        self.last_used, self.closing = time.monotonic(), False
+        self.jobs.recover()
+
+    def in_use(self) -> bool:
+        return self.jobs.busy()
+
+    def close_soon(self) -> None:
+        if not self.closing:
+            self.closing = True      # shutdown() waits for the server's own loop, so it can't be called from it
+            threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def service_actions(self) -> None:
+        if self.in_use():
+            self.last_used = time.monotonic()
+        elif self.idle and time.monotonic() - self.last_used > IDLE_SECONDS:
+            self.close_soon()
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exception(), ConnectionError):     # a closed tab isn't an error
@@ -502,8 +514,8 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version, sys_version = "ModelVault", ""
     timeout = 60
-    files = {}
-    gets = {}
+    unread = False           # whether a request's body is still waiting
+    files, gets, origin = {}, {}, "page"
     expired = "This page is from an earlier session. Open the link from the terminal again."
 
     def extra_headers(self) -> dict:
@@ -522,6 +534,18 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         self.wfile.write(data)
+        if status >= 400 and self.unread:
+            self.skip_body()
+
+    def skip_body(self) -> None:
+        """Windows drops the answer when a connection closes with part of the request still unread."""
+        size = self.headers.get("Content-Length", "")
+        if size.isdigit():
+            self.connection.settimeout(2)
+            try:
+                self.rfile.read(min(int(size), BODY_LIMIT))
+            except OSError:
+                pass
 
     def check_sender(self, changes: bool) -> None:
         """Refuse anything that didn't come from this page."""
@@ -537,6 +561,7 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
         given = self.headers.get("X-ModelVault-Token", "")
         if not secrets.compare_digest(given.encode("utf-8", "replace"), self.server.token.encode()):
             raise Refused(401, self.expired)
+        self.server.last_used = time.monotonic()
 
     def body(self) -> dict:
         if self.headers.get_content_type() != "application/json":
@@ -545,6 +570,7 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
         need(size.isdigit(), "Send JSON.")
         if int(size) > BODY_LIMIT:
             raise Refused(413, "That request is too large.")
+        self.unread = False
         try:
             data = json.loads(self.rfile.read(int(size)))
         except ValueError:
@@ -559,9 +585,12 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
             status, result = e.status, {"error": str(e)}
         except mv.VaultError as e:
             status, result = 400, {"error": str(e)}
-        except Exception:     # keep serving, and keep the details in the terminal
+        except sqlite3.Error:
             traceback.print_exc()
-            status, result = 500, {"error": "Something went wrong. The terminal window has the details."}
+            status, result = 503, {"error": "The catalogue on this PC is busy or can't be read. Try again in a moment."}
+        except Exception:     # keep serving, and keep the details in the terminal or the helper's log
+            traceback.print_exc()
+            status, result = 500, {"error": "ModelVault hit a problem it didn't expect. Its log has the details."}
         if isinstance(result, tuple):
             self.reply(status, *result)
         else:
@@ -591,12 +620,32 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
         if not url.path.startswith("/api/"):
             raise Refused(404, "Nothing here.")
         self.check_token()
-        if url.path == "/api/job":
-            job = self.server.jobs.current
-            return {"job": job.view() if job else None}
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if url.path == "/api/job":         # what version 1.3.0 of the website asks for
+            return {"job": self.job_view(self.server.jobs.current())}
         if url.path not in self.gets:
-            raise Refused(404, "Nothing here.")
-        return self.gets[url.path]({k: v[0] for k, v in parse_qs(url.query).items()})
+            return self.more(url.path, query)
+        return self.gets[url.path](query)
+
+    def more(self, _path: str, _query: dict):
+        """Anything a page offers that needs its server and not only the list."""
+        raise Refused(404, "Nothing here.")
+
+    def job_view(self, job):
+        return job
+
+    def start(self, body: dict) -> dict:
+        """Put a command in the queue, and a check after it if the page asked for one."""
+        db = mv.open_db()
+        try:
+            job = job_command(db, body)
+        finally:
+            db.close()
+        number = self.server.jobs.add(**job, origin=self.origin)
+        if job["action"] in ("archive", "continue") and body.get("then_verify") is True:
+            self.server.jobs.add(action="verify", title=f"Verifying {job['repo']}", argv=["verify", "@stored"], repo=job["repo"],
+                                 origin=self.origin, after=number)
+        return {"id": number}
 
 
 class Handler(_LoopbackHandler):
@@ -610,16 +659,51 @@ class Handler(_LoopbackHandler):
             self.check_sender(changes=True)
             self.check_token()
             return self.act(self.body())
+        self.unread = True
         self.answer(work)
 
-    def act(self, body: dict) -> dict:
-        handler = _LEGACY_POSTS.get(self.path)
-        if handler is None:
+    def more(self, path: str, query: dict):
+        if path == "/api/queue":
+            found = self.server.jobs.view()
+            return {**found, "jobs": [self.job_view(j) for j in found["jobs"]]}
+        if path == "/api/queue/job":
+            need(query.get("id", "").isdigit(), "Which transfer?")
+            return self.job_view(self.server.jobs.shown(self.server.jobs.row(int(query["id"])), log=True))
+        return super().more(path, query)
+
+    def queue(self, body: dict) -> dict:
+        jobs, what = self.server.jobs, self.path.rpartition("/")[2]
+        if what in ("cancel", "retry"):
+            need(type(body.get("id")) is int, "Which transfer?")
+            return {"id": self.retry(body["id"])} if what == "retry" else jobs.cancel(body["id"]) or {}
+        if what == "pause":
+            jobs.hold("You paused the queue. The transfer that was running finishes first.")
+        elif what == "resume":
+            jobs.go_on()
+        else:
             raise Refused(404, "Nothing here.")
-        return handler(self, body)
+        return {}
 
+    def retry(self, number: int) -> int:
+        return self.server.jobs.retry(number)
 
-_LEGACY_POSTS = dict(LOCAL_POSTS)
+    def act(self, body: dict) -> dict:
+        if self.path == "/api/jobs":
+            return self.start(body)
+        if self.path.startswith("/api/queue/"):
+            return self.queue(body)
+        if self.path == "/api/job/stop":
+            self.server.jobs.stop_current()
+            return {}
+        if self.path == "/api/mark":
+            return post_mark(body)
+        if self.path == "/api/setup":
+            start_hidden("setup", "--web")
+            return {}
+        if self.path == "/api/github":
+            start_hidden("setup", "--github")
+            return {}
+        raise Refused(404, "Nothing here.")
 
 
 class LocalDesktopHandler(_LoopbackHandler):
@@ -640,23 +724,27 @@ class LocalDesktopHandler(_LoopbackHandler):
             if url.path not in self.posts:
                 raise Refused(404, "Nothing here.")
             return self.posts[url.path](self, self.body())
+        self.unread = True
         self.answer(work)
 
 
-def make_server(port: int, handler=None) -> Server:
-    try:
-        return Server(port, handler)
-    except OSError:
-        raise mv.VaultError(f"Port {port} is already in use, perhaps by another ModelVault window. "
-                            "Close that one, or choose another with --port 8400.")
+def make_server(port: int | None = None, handler=None) -> Server:
+    for number in PORTS if port is None else [port]:
+        try:
+            return Server(number, handler)
+        except OSError:
+            continue
+    raise mv.VaultError("That port is already in use, perhaps by another ModelVault window. "
+                        "Close that one, or choose another with --port 8400.")
 
 
-def make_local_server(port: int) -> Server:
+def make_local_server(port: int | None = None) -> Server:
     return make_server(port, LocalDesktopHandler)
 
 
 def cmd_web(args) -> None:
-    server = make_local_server(args.port)
+    server = (make_local_server if getattr(args, "desktop", False) else make_server)(args.port)
+    server.idle = getattr(args, "idle", False)
     # The part after # stays in the browser: it is never sent to a server or written to a log.
     address = f"http://127.0.0.1:{server.server_address[1]}/#token={server.token}"
     print(f"ModelVault is open at:\n  {address}\n\nThe link only works on this computer and only until you close "
@@ -667,7 +755,7 @@ def cmd_web(args) -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         if server.jobs.busy():
-            print("\nStopping the running transfer. Finished parts are kept.")
+            print("\nStopping the running transfer. Finished parts are kept, and what was waiting stays in the list.")
         else:
             print("\nClosed.")
     finally:

@@ -1,15 +1,18 @@
 """The website's Connect button: who may use this computer, and for what."""
 import json
+import sqlite3
 import os
 import pickle
 import threading
 import time
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
 
 import modelvault as mv
 import mv_connect
+import mv_health
 import mv_publish
 import mv_web
 from fake_github import KEY, REPO
@@ -278,7 +281,7 @@ def test_a_pasted_link_ends_up_in_the_channel(helper):
     assert helper.get("/api/vault")[1]["models"][0]["status"] == "verified"
 
 
-@pytest.mark.parametrize("action", ["export", "repair", "copies", "check", "mirror", "setup", "", None])
+@pytest.mark.parametrize("action", ["export", "repair", "copies", "mirror", "import", "kit", "setup", "", None])
 def test_the_site_cannot_run_anything_else(helper, tmp_path, action):
     db = mv.open_db()
     with db:
@@ -320,7 +323,7 @@ def test_a_stored_model_is_downloaded_to_this_computer(downloads):
     assert downloads.post("/api/jobs", DOWNLOAD)[0] == 200
     job = downloads.wait()
     target = downloads.folder / "ModelVault" / "owner_tiny-abliterated"
-    assert job["state"] == "done" and str(target) in job["message"] and "Downloading" in job["title"]
+    assert job["state"] == "done" and r"Downloads\ModelVault\owner_tiny-abliterated" in job["message"] and "Downloading" in job["title"]
     files = downloads.vault.hub.repos["owner/tiny-abliterated"].files
     for name in ("config.json", "README.md", "tiny-Q4_K_M.gguf"):
         assert (target / name).read_bytes() == files[name]
@@ -386,23 +389,90 @@ def test_only_one_question_at_a_time(downloads, monkeypatch):
     status, reply = downloads.post("/api/jobs", DOWNLOAD)
     assert status == 409 and "question" in reply["error"]
     assert downloads.get("/api/vault")[0] == 200, "the page keeps working while the question is open"
-    monkeypatch.setattr(mv_connect, "IDLE_SECONDS", 0)
+    monkeypatch.setattr(mv_web, "IDLE_SECONDS", 0)
     time.sleep(0.3)
     assert downloads.thread.is_alive(), "an open question isn't idle"
-    monkeypatch.setattr(mv_connect, "IDLE_SECONDS", 900)
+    monkeypatch.setattr(mv_web, "IDLE_SECONDS", 900)
     answer.set()
     first.join(10)
     assert replies[0][0] == 200 and len(downloads.vault.shown) == 1
     assert downloads.wait()["state"] == "done"
 
 
-def test_a_running_transfer_is_not_interrupted_by_a_question(downloads, monkeypatch):
+def test_a_download_waits_its_turn_and_is_asked_about_once(downloads, monkeypatch):
     monkeypatch.setenv("FAKE_PAUSE", "2")
     downloads.post("/api/jobs", {**ARCHIVE, "picks": ["tiny-Q8_0.gguf"]})
+    assert downloads.post("/api/jobs", DOWNLOAD)[0] == 200
     assert downloads.post("/api/jobs", DOWNLOAD)[0] == 409
-    assert downloads.vault.shown == []
+    assert len(downloads.vault.shown) == 1
+    waiting = [j["state"] for j in downloads.get("/api/queue")[1]["jobs"][:2]]
+    assert waiting[1] == "queued" and list(downloads.folder.iterdir()) == []
     downloads.post("/api/job/stop", {})
-    downloads.wait()
+    downloads.server.jobs.thread.join(40)
+    assert (downloads.folder / "ModelVault").exists()
+
+
+def test_trying_a_download_again_asks_again(downloads):
+    downloads.vault.answer = True
+    mine = downloads.folder / "ModelVault" / "owner_tiny-abliterated" / "config.json"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("mine", "utf-8")
+    number = downloads.post("/api/jobs", DOWNLOAD)[1]["id"]
+    assert downloads.wait()["state"] == "failed"
+    downloads.vault.answer = False
+    assert downloads.post("/api/queue/retry", {"id": number})[0] == 409
+    assert len(downloads.vault.shown) == 2
+
+
+def test_the_website_never_sees_folders_on_this_computer(downloads):
+    downloads.post("/api/jobs", DOWNLOAD)
+    job = downloads.wait()
+    assert job["message"] == r"Restored to Downloads\ModelVault\owner_tiny-abliterated. Every file matches the original."
+    everything = json.dumps([job, downloads.get("/api/queue")[1], downloads.get("/api/queue/job?id=1")[1]])
+    assert str(downloads.folder)[3:].replace("\\", "\\\\") not in everything and "Users" not in everything
+
+
+def test_the_site_can_open_the_local_page_but_never_learns_its_link(helper, monkeypatch):
+    started, opened = [], []
+    monkeypatch.setattr(mv_web, "start_hidden", lambda *argv: started.append(argv) or SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(mv_connect.webbrowser, "open", opened.append)
+    assert helper.post("/api/open-page", {}) == (200, {})
+    (mv.HOME / "web.log").write_text("ModelVault is open at:\n  http://127.0.0.1:8378/#token=abc\n", "utf-8")
+    assert helper.post("/api/open-page", {}) == (200, {})
+    assert started == [("web", "--idle")] and opened == ["http://127.0.0.1:8378/#token=abc"]
+
+
+def test_storing_and_checking_in_one_go(helper):
+    assert helper.post("/api/jobs", {**ARCHIVE, "then_verify": True})[0] == 200
+    helper.server.jobs.thread.join(60)
+    jobs = helper.get("/api/queue")[1]["jobs"]
+    assert [(j["action"], j["state"], j["model_id"]) for j in jobs] == [("verify", "done", 1), ("archive", "done", 1)]
+    assert helper.get("/api/vault")[1]["models"][0]["status"] == "verified"
+
+
+def test_what_the_site_can_look_up(helper):
+    helper.post("/api/jobs", ARCHIVE)
+    helper.wait()
+    status = helper.get("/api/status")[1]
+    assert status["version"] == "1.4.0" and "queue" in status["features"] and status["catalogue"]["ok"]
+    [health] = helper.get("/api/health")[1]["models"]
+    assert health["level"] == "warn" and health["reasons"][0]["code"] == "never_verified"
+    [version] = helper.get("/api/versions?id=1")[1]["versions"]
+    assert version["quantizations"] == ["Q4_K_M"]
+    assert "Tiny" in helper.get("/api/card?id=1")[1]["text"]
+    assert helper.get("/api/compare?from=1&to=1")[1]["added"] == []
+    assert helper.get("/api/compare?from=1")[0] == 400
+    assert str(mv.HOME) not in json.dumps([status, health, version])
+
+
+@pytest.mark.parametrize("action", ["repair", "export", "import", "kit"])
+def test_the_website_cannot_repeat_what_only_the_pc_may_start(helper, action):
+    db = mv.open_db()
+    with db:
+        db.execute("INSERT INTO jobs(id, action, title, argv, same_as, origin, state, created_at) "
+                   "VALUES(5, ?, 'x', '[]', 'x', 'page', 'failed', 'x')", (action,))
+    db.close()
+    assert helper.post("/api/queue/retry", {"id": 5})[0] == 403
 
 
 def test_two_versions_of_a_model_get_their_own_folders(downloads):
@@ -433,6 +503,20 @@ def test_nothing_else_is_there(helper, method, path):
     assert helper.raw(method, path, body)[0] == 404
 
 
+def test_the_status_for_the_site_names_nothing_private(helper, monkeypatch):
+    monkeypatch.setattr(mv_health, "telegram_state", lambda: ("unreadable", f"The settings can't be read. They are in {mv.CONFIG}."))
+    status = helper.get("/api/status")[1]
+    text = json.dumps(status)
+    assert "device" not in status and str(mv.HOME).replace("\\", "\\\\") not in text and "config.json" not in text
+    assert status["telegram"]["state"] == "unreadable" and "can't be read" in status["telegram"]["detail"]
+
+    def broken():
+        raise sqlite3.DatabaseError(f"file is not a database: {mv.HOME / 'vault.db'}")
+    monkeypatch.setattr(mv, "open_db", broken)
+    catalogue = helper.get("/api/status")[1]["catalogue"]
+    assert catalogue["ok"] is False and "vault.db" not in catalogue["detail"]
+
+
 def test_connect_bridge_never_inherits_private_desktop_routes():
     for priv in ("/api/local/vault", "/api/local/model", "/api/local/outbox"):
         assert priv not in mv_web.GETS
@@ -443,9 +527,13 @@ def test_connect_bridge_never_inherits_private_desktop_routes():
 
 def test_the_site_can_open_setup_only_until_telegram_is_connected(helper):
     """The page's Connect Telegram button. Setup itself stays on this computer."""
-    before = list(helper.vault.started)
+    before, login = list(helper.vault.started), mv.SESSION.with_name(mv.SESSION.name + ".session")
+    login.touch()
     assert helper.post("/api/setup", {})[0] == 409
     assert helper.vault.started == before
+    login.unlink()               # the settings alone can't sign in
+    assert helper.post("/api/setup", {})[0] == 200
+    before.append(None)
     mv.CONFIG.unlink()
     assert helper.get("/api/vault")[1]["connected"] is False
     assert helper.post("/api/setup", {})[0] == 200
@@ -517,7 +605,7 @@ def test_disconnecting_never_cuts_off_a_transfer(helper, monkeypatch):
 
 
 def test_the_helper_closes_when_nobody_uses_it(helper, monkeypatch):
-    monkeypatch.setattr(mv_connect, "IDLE_SECONDS", 0)
+    monkeypatch.setattr(mv_web, "IDLE_SECONDS", 0)
     helper.thread.join(5)
     assert not helper.thread.is_alive()
 
@@ -525,10 +613,10 @@ def test_the_helper_closes_when_nobody_uses_it(helper, monkeypatch):
 def test_the_helper_stays_open_during_a_transfer(helper, monkeypatch):
     monkeypatch.setenv("FAKE_PAUSE", "0.3")
     helper.post("/api/jobs", ARCHIVE)
-    monkeypatch.setattr(mv_connect, "IDLE_SECONDS", 0)
+    monkeypatch.setattr(mv_web, "IDLE_SECONDS", 0)
     time.sleep(0.5)
     assert helper.thread.is_alive()
-    helper.server.jobs.current.process.wait(40)
+    helper.server.jobs.thread.join(40)
     helper.thread.join(5)
     assert not helper.thread.is_alive()
 

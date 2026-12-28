@@ -189,8 +189,9 @@ class FakeHub:
                 rfilename=path, size=len(data),
                 lfs=SimpleNamespace(sha256=hashlib.sha256(data).hexdigest()) if is_lfs else None,
                 blob_id=hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()))
-        return SimpleNamespace(id=repo, sha=r.commit, gated=r.gated, tags=[], private=r.private,
-                               card_data=SimpleNamespace(license=r.licence), siblings=siblings)
+        return SimpleNamespace(**{"id": repo, "sha": r.commit, "gated": r.gated, "tags": [], "private": r.private,
+                                  "card_data": SimpleNamespace(license=r.licence), "siblings": siblings,
+                                  **getattr(r, "about", {})})
 
     def handle(self, request):
         self.requests.append(request)

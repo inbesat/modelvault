@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import httpx2
 from huggingface_hub.errors import (
-    DisabledRepoError, GatedRepoError, HfHubHTTPError, RepositoryNotFoundError,
+    DisabledRepoError, GatedRepoError, HfHubHTTPError, RepositoryNotFoundError, RevisionNotFoundError,
 )
 
 import modelvault as mv
@@ -22,22 +22,44 @@ SENTENCES = {"live": "is still online and unchanged", "changed": "has changed si
              "gone": "is gone or private", "unknown": "couldn't be checked just now"}
 
 
-def look_up(repo: str, commit: str) -> tuple[str, str]:
-    """(result, detail) for one original. Only a clear answer counts as gone."""
+# What `events` calls each answer. Only a clear answer counts as gone.
+KINDS = {"available": "live", "gated": "live", "changed": "changed", "missing_or_private": "gone", "disabled": "gone"}
+
+
+def ask_original(repo: str, commit: str) -> dict:
+    """{"state", "detail", "latest", "renamed"} for one original. The states are mc.UPSTREAM_STATES."""
+    def answer(state, detail="", latest=None, renamed=None):
+        return {"state": state, "detail": detail, "latest": latest, "renamed": renamed}
     try:
         info = mv.HfApi().model_info(repo)
     except GatedRepoError:
-        return "live", "now gated"
-    except RepositoryNotFoundError:
-        return "gone", "Hugging Face says it doesn't exist or is private"
+        return answer("gated", "now gated")
+    except RepositoryNotFoundError:      # Hugging Face doesn't say which of the two it is
+        return answer("missing_or_private", "Hugging Face says it doesn't exist or is private")
     except DisabledRepoError:
-        return "gone", "disabled by Hugging Face"
-    except (HfHubHTTPError, httpx2.HTTPError, OSError, ValueError) as e:
-        return "unknown", f"couldn't check: {type(e).__name__}"
-    notes = [f"renamed to {info.id}"] if info.id != repo else []
+        return answer("disabled", "disabled by Hugging Face")
+    except HfHubHTTPError as e:
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        if code == 429:
+            return answer("rate_limited", "Hugging Face asked for a break")
+        return answer("unknown", f"couldn't check: {type(e).__name__}")
+    except (httpx2.HTTPError, OSError) as e:
+        return answer("network_error", f"couldn't check: {type(e).__name__}")
+    except ValueError as e:
+        return answer("unknown", f"couldn't check: {type(e).__name__}")
+    renamed = info.id if info.id != repo else None
+    notes = [f"renamed to {info.id}"] if renamed else []
     if info.sha != commit:
-        return "changed", ", ".join([f"now at version {info.sha[:12]}", *notes])
-    return "live", ", ".join(notes)
+        try:
+            mv.HfApi().model_info(repo, revision=commit)
+        except RevisionNotFoundError:
+            notes.append("your version is no longer there")
+        except (HfHubHTTPError, httpx2.HTTPError, OSError, ValueError):
+            pass
+        return answer("changed", ", ".join([f"now at version {info.sha[:12]}", *notes]), info.sha, renamed)
+    if info.gated:
+        return answer("gated", ", ".join(["now gated", *notes]), info.sha, renamed)
+    return answer("available", ", ".join(notes), info.sha, renamed)
 
 
 def network_is_honest() -> bool:
@@ -46,6 +68,15 @@ def network_is_honest() -> bool:
         return True
     except (HfHubHTTPError, httpx2.HTTPError, OSError, ValueError):
         return False
+
+
+def save_check(db, m, found: dict) -> None:
+    with db:
+        db.execute("INSERT INTO upstream_checks(repo, commit_id, state, latest_commit, renamed_to, detail, checked_at) "
+                   "VALUES(?,?,?,?,?,?,?)", (m["repo"], m["commit_id"], found["state"], found["latest"], found["renamed"],
+                                             found["detail"], mv.now()))
+        db.execute("INSERT INTO events(model_id, at, kind, detail) VALUES(?,?,?,?)",
+                   (m["id"], mv.now(), KINDS.get(found["state"], "unknown"), found["detail"]))
 
 
 def cmd_check(args) -> None:
@@ -58,13 +89,17 @@ def cmd_check(args) -> None:
         print("The vault is empty, so there is nothing to check.")
     honest = None
     for m in models:
-        result, detail = look_up(m["repo"], m["commit_id"])
-        if result == "gone":
+        found = ask_original(m["repo"], m["commit_id"])
+        if found["state"] == "missing_or_private":
             honest = network_is_honest() if honest is None else honest
             if not honest:
-                result, detail = "unknown", "Hugging Face isn't answering normally"
-        mv.log_event(db, m["id"], result, detail)
+                found |= {"state": "network_error", "detail": "Hugging Face isn't answering normally"}
+        save_check(db, m, found)
+        result, detail = KINDS.get(found["state"], "unknown"), found["detail"]
         print(f"{m['id']:>4}  {WORDS[result]:<15}  {m['repo']}" + (f"  ({mv.shown(detail)})" if detail else ""))
+        if found["state"] == "rate_limited" and not args.model:
+            print("Hugging Face asked for a break, so the rest wasn't checked. Try again in an hour.")
+            break
     if args.model:
         print(f"The original {SENTENCES[result]}.")
 
@@ -188,6 +223,7 @@ async def cmd_repair(args) -> None:
             await mv.post_manifest(client, db, m)
             mv.log_event(db, m["id"], "repaired", f"{len(bad)} parts uploaded again")
             with db:
+                mc.fix_part_problems(db, archive_id)
                 mc.safe_enqueue_repair_record(db, archive_id, len(bad))
             print(f"Repaired {len(bad)} parts. The damaged messages are still in the channel, and "
                   "you can delete them yourself.")

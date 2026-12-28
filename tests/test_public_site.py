@@ -4,12 +4,14 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+import mv_details
 import mv_publish
 from fake_github import KEY, REPO
 
@@ -71,6 +73,63 @@ def test_ordinary_file_names_are_kept(entry, path):
 @pytest.mark.parametrize("doc", [None, [], {}, {"version": 2, "models": []}, {"version": 1}])
 def test_a_list_from_another_version_is_reported(doc):
     assert js("(() => { try { return readList(given); } catch (e) { return e.message; } })()", doc) == "The list of models can't be read."
+
+
+@pytest.mark.parametrize("about, kept", [
+    ({"family": "Qwen", "parameters": 8_190_735_360, "base": "owner/base"}, {"family": "Qwen", "parameters": 8_190_735_360, "base": "owner/base"}),
+    ({"family": "<b>", "parameters": -1, "context": "8", "task": ["x"], "base": "javascript:alert(1)", "more": 1}, {}), (None, {}), ("x", {})])
+def test_facts_about_a_model_are_checked_too(entry, about, kept):
+    [shown] = js("readList(given)", {"version": 1, "models": [{**entry, "about": about}]})
+    assert shown["about"] == kept
+
+
+def test_publishing_adds_what_is_known_about_the_model(archived):
+    db = mv_publish.mv.open_db()
+    m = mv_publish.mv.find_model(db, "1")
+    mv_details.save(db, m["repo"], m["commit_id"], {"architecture": "qwen3", "parameters": 7, "author": "someone"})
+    db.close()
+    mv_publish.save_settings(REPO, KEY)
+    assert archived.run("publish", "1", "--yes") == 0
+    [entry] = archived.github.listed
+    assert entry["about"] == {"family": "Qwen", "architecture": "qwen3", "parameters": 7}
+    assert js("readList(given)", json.loads(archived.github.files["models.json"])) == [entry]
+
+
+# ---------------------------------------------------------------- filters
+
+NAMES = ["Model-8B-Q4_K_M.gguf", "a/model.IQ3_XS.gguf", "model-q8_0-00001-of-00003.gguf", "mmproj-model-f16.gguf", "model-F16.gguf",
+         "draft-model-Q4_0.gguf", "model.safetensors", "model.gguf", "onnx/decoder.onnx", "README.md", "x.TQ1_0.gguf"]
+
+
+def test_the_site_reads_file_names_the_way_the_archive_does():
+    for name in NAMES:
+        known = mv_details.read_names([name], {})
+        assert js("[formatOf(given) || null, quantOf(given)]", name) == [
+            next(iter(known["formats"]), None), next(iter(known["quantizations"]), None)], name
+
+
+def made(repo, licence, size, *paths, **more):
+    return {"repo": repo, "license": licence, "size": size * len(paths), "files": [{"path": p, "size": size} for p in paths], **more}
+
+
+SHELF = [made("a/small", "mit", 900_000_000, "small-Q4_K_M.gguf", published="2026-12-01"),
+         made("b/two", "mit", 5_000_000_000, "two-Q4_K_M.gguf", "two-Q8_0.gguf", published="2026-12-03", about={"family": "Qwen"}),
+         made("c/plain", "apache-2.0", 3_000_000_000, "model.safetensors", published="2026-12-02")]
+
+
+@pytest.mark.parametrize("asked, found", [
+    ({}, ["b/two", "c/plain", "a/small"]), ({"order": "name"}, ["a/small", "b/two", "c/plain"]),
+    ({"order": "small"}, ["a/small", "c/plain", "b/two"]), ({"order": "nonsense"}, ["b/two", "c/plain", "a/small"]),
+    ({"format": "GGUF"}, ["b/two", "a/small"]), ({"quant": "Q8_0"}, ["b/two"]), ({"licence": "mit", "upto": "1"}, ["a/small"]),
+    ({"family": "Qwen"}, ["b/two"]), ({"words": "q8"}, ["b/two"]), ({"quant": "Q2_K"}, [])])
+def test_models_can_be_filtered_and_put_in_order(asked, found):
+    assert js("choose(given.shelf, given.asked).map((m) => m.repo)", {"shelf": SHELF, "asked": asked}) == found
+
+
+def test_only_filters_that_separate_the_models_are_offered():
+    assert js("usefulFilters(given)", SHELF) == {"family": ["Qwen"], "format": ["GGUF", "Safetensors"], "quant": ["Q4_K_M", "Q8_0"],
+                                                 "licence": ["apache-2.0", "mit"], "upto": ["1", "2", "4"]}
+    assert js("usefulFilters(given)", SHELF[:1]) == {}
 
 
 # ---------------------------------------------------------------- the commands, run for real
@@ -183,9 +242,88 @@ def test_the_settings_with_the_repo_stay_out_of_git():
 
 
 def test_the_script_never_inserts_html_and_the_page_is_locked_down():
-    script = "".join((SITE / f).read_text("utf-8") for f in ("catalogue.js", "site.js"))
+    script = "".join((SITE / f).read_text("utf-8") for f in ("catalogue.js", "site.js", "home.js", "scene.js"))
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
     [rule] = json.loads((SITE / "vercel.json").read_text("utf-8"))["headers"]
     policy = {h["key"]: h["value"] for h in rule["headers"]}["Content-Security-Policy"]
     assert "default-src 'none'" in policy and "unsafe" not in policy
     assert re.search(r"connect-src ([^;]+);", policy)[1].split() == ["'self'", "https://raw.githubusercontent.com", "https://huggingface.co"]
+
+
+# ---------------------------------------------------------------- the home page
+
+def test_the_picture_of_a_checksum_shows_its_bits_in_order():
+    assert js("bitsOf(given)", "a1" + "0" * 62)[:9] == [1, 0, 1, 0, 0, 0, 0, 1, 0]
+    assert js("patternPath(given)", "8" + "0" * 62 + "1") == "M0 0h1v1h-1zM15 15h1v1h-1z"
+
+
+@pytest.mark.parametrize("size", [1, 5_000, 88_202_080, 4_563_402_752, 41_300_000_000])
+def test_any_file_becomes_a_number_of_cubes_a_browser_can_draw(size):
+    made = js("cubesFor(given)", size)
+    assert 256 <= made["cubes"] <= 1400 and made["unit"] * made["cubes"] >= size
+
+
+PAGE = """
+class Node {
+  constructor(tag) { if (!/^[a-z]\\w*$/i.test(String(tag))) throw new Error(`bad tag ${tag}`);
+    Object.assign(this, { tag, attrs: {}, kids: [], value: "", classList: { add() {}, remove() {}, toggle() {} } }); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "value") this.value = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener() {}
+  append(...kids) { this.kids.push(...kids); }
+  querySelector(tag) { return this.all().find((n) => n.tag === tag); }
+  replaceChildren(...kids) { this.kids = kids; }
+  set textContent(t) { this.kids = [String(t)]; }
+  get textContent() { return this.kids.map((k) => (k instanceof Node ? k.textContent : String(k))).join(""); }
+  all() { return [this, ...this.kids.filter((k) => k instanceof Node).flatMap((k) => k.all())]; }
+}
+const spots = {};
+const document = { createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), getElementById: (id) => (spots[id] ??= new Node("div")) };
+spots.view = Object.assign(new Node("main"), { querySelector: () => spots.view.all().find((n) => n.tag === "h1") });
+const history = { replaceState() {} };
+const location = { hash: "" }, matchMedia = () => ({ matches: true });
+Object.defineProperty(globalThis, "navigator", { value: { platform: "Win32" }, configurable: true });
+globalThis.window = { addEventListener() {}, scrollTo() {}, innerHeight: 900 };
+"""
+
+
+def pages(models):
+    """Every page as [title, text, links], built by the site's own scripts on a small stand-in for a browser."""
+    scripts = "\n".join((SITE / f).read_text("utf-8").replace('"use strict";', "") for f in ("catalogue.js", "home.js", "site.js"))
+    script = PAGE + """
+    const given = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    const fetch = async (address) => ({ ok: true, status: 200, json: async () => (address === "/config.json"
+      ? { name: "Site", list: "/models.json" } : { version: 1, models: given }) });
+    """ + scripts + """
+    (async () => {
+      const seen = {};
+      for (const hash of ["", "#/", "#/models", given.length ? `#/model/${given[0].id}` : "#/model/none"]) {
+        location.hash = hash;
+        await render(false);
+        seen[hash] = [document.title, view.textContent, view.all().map((n) => n.attrs.href).filter(Boolean)];
+      }
+      console.log(JSON.stringify(Object.values(seen)));
+    })();"""
+    with tempfile.TemporaryDirectory() as folder:      # too long for a Windows command line
+        file = Path(folder) / "page.cjs"
+        file.write_text(script, "utf-8")
+        done = subprocess.run(["node", str(file)], input=json.dumps(models), capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_every_page_is_built_and_leads_to_the_others(entry):
+    first, home, everything, model = pages([entry])
+    assert first == home and home[0] == "Site" and "#/models" in home[2]
+    for page in (home, everything):
+        assert f"#/model/{entry['id']}" in page[2] and entry["repo"] in page[1]
+    big = max(entry["files"], key=lambda f: f["size"])
+    assert big["sha256"] in home[1] and big["sha256"] in model[1]
+    assert "Format" in model[1] and "same model at different sizes" not in model[1]
+    assert everything[0] != home[0] and model[0].startswith(entry["repo"]) and "#/models" in model[2]
+
+
+def test_an_empty_site_says_so_on_every_page():
+    _, home, everything, model = pages([])
+    assert "No models have been published yet" in home[1] and "No models have been published yet" in everything[1]
+    assert "isn't here" in model[1]

@@ -2,6 +2,7 @@ import http.client
 import json
 import pickle
 import re
+import socket
 import threading
 import time
 from pathlib import Path
@@ -130,6 +131,18 @@ def test_other_websites_cannot_start_anything(page, headers):
     assert page.get("/api/job")[1]["job"] is None
 
 
+def test_a_refusal_arrives_even_when_the_body_comes_late(page):
+    """Windows drops the answer if ModelVault hangs up with part of the request unread."""
+    body = b"x" * 50_000
+    with socket.create_connection(("127.0.0.1", page.port), timeout=10) as s:
+        s.sendall(f"POST /api/jobs HTTP/1.1\r\nHost: 127.0.0.1:{page.port}\r\nOrigin: https://evil.example\r\n"
+                  f"Content-Length: {len(body)}\r\n\r\n".encode())
+        time.sleep(0.2)
+        s.sendall(body)
+        time.sleep(0.2)
+        assert s.recv(100).startswith(b"HTTP/1.1 403")
+
+
 def test_a_post_without_an_origin_is_refused(page):
     c = http.client.HTTPConnection("127.0.0.1", page.port)
     c.request("POST", "/api/jobs", json.dumps(ARCHIVE),
@@ -160,7 +173,7 @@ def test_only_the_page_files_are_served(page, path):
 
 
 def test_the_script_never_inserts_html():
-    public_script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "search.js"))
+    public_script = "".join((ROOT.parent / "web" / f).read_text("utf-8") for f in ("app.js", "pages.js", "search.js"))
     local_scripts = "".join(f.read_text("utf-8") for f in (ROOT.parent / "local-web").rglob("*.js"))
     for script in (public_script, local_scripts):
         assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(", script)
@@ -169,7 +182,6 @@ def test_the_script_never_inserts_html():
 def test_private_desktop_handler_is_strictly_isolated_from_connect_and_legacy_handler(page, desktop_page):
     assert not issubclass(mv_web.LocalDesktopHandler, mv_web.Handler)
     assert not hasattr(mv_web.LocalDesktopHandler, "act")
-    assert mv_web._LEGACY_POSTS is not mv_web.LOCAL_POSTS
     assert mv_web.Handler.gets is mv_web.GETS and mv_web.Handler.files is mv_web.FILES
     for priv in ("/api/local/vault", "/api/local/model", "/api/local/outbox"):
         assert priv not in mv_web.GETS
@@ -209,7 +221,7 @@ def test_tokens_differ_between_sessions():
 # ---------------------------------------------------------------- what it may run
 
 @pytest.mark.parametrize("body", [
-    {}, {"action": "setup"}, {"action": "mirror", "id": 1}, {"action": "verify"}, {"action": "verify", "id": "--help"},
+    {}, {"action": "setup"}, {"action": "mirror"}, {"action": "verify"}, {"action": "verify", "id": "--help"},
     {"action": "verify", "id": 99}, {"action": "verify", "id": True},
     {**ARCHIVE, "repo": "--all"}, {**ARCHIVE, "repo": "https://evil.example/a/b"}, {**ARCHIVE, "commit": "main"},
     {**ARCHIVE, "picks": "all"}, {**ARCHIVE, "picks": [1]},
@@ -226,7 +238,7 @@ def test_requests_that_make_no_sense_are_refused(page, body):
 
 
 def test_a_file_name_that_looks_like_an_option_stays_a_name(page):
-    argv = mv_web.job_command(mv.open_db(), {**ARCHIVE, "picks": ["--all"]})[1]
+    argv = mv_web.job_command(mv.open_db(), {**ARCHIVE, "picks": ["--all"]})["argv"]
     assert "--pick=--all" in argv and "--all" not in argv
 
 
@@ -270,8 +282,7 @@ def test_progress_is_live_and_a_closed_browser_changes_nothing(page, monkeypatch
             seen.append(job["progress"]["done"])
         time.sleep(0.05)
     # No requests at all for a while, like a closed browser.
-    server_job = page.server.jobs.current
-    server_job.process.wait(40)
+    page.server.jobs.thread.join(40)
     assert page.wait()["state"] == "done"
 
 
@@ -384,7 +395,8 @@ def test_a_taken_port_is_explained(page, desktop_page):
         mv_web.make_local_server(desktop_page.port)
 
 
-def test_cmd_web_launches_private_local_desktop_handler(monkeypatch):
+@pytest.mark.parametrize("desktop, opened", [(False, "make_server"), (True, "make_local_server")])
+def test_web_opens_the_usual_page_or_the_desktop_layout(monkeypatch, desktop, opened):
     launched = []
 
     class DummyServer:
@@ -400,14 +412,10 @@ def test_cmd_web_launches_private_local_desktop_handler(monkeypatch):
         def serve_forever(self): raise KeyboardInterrupt()
         def server_close(self): pass
 
-    def fake_local(port):
-        launched.append(port)
-        return DummyServer()
-
-    monkeypatch.setattr(mv_web, "make_local_server", fake_local)
-    monkeypatch.setattr(mv_web, "make_server", lambda _p: (_ for _ in ()).throw(AssertionError("cmd_web must not use Handler")))
-    mv_web.cmd_web(type("Args", (), {"port": 8377, "no_browser": True})())
-    assert launched == [8377]
+    for name in ("make_server", "make_local_server"):
+        monkeypatch.setattr(mv_web, name, lambda port, name=name: launched.append((name, port)) or DummyServer())
+    mv_web.cmd_web(type("Args", (), {"port": 8377, "no_browser": True, "desktop": desktop})())
+    assert launched == [(opened, 8377)]
 
 
 def test_the_result_is_shown_without_terminal_instructions(stored):
@@ -427,7 +435,39 @@ def test_a_model_can_be_made_public_and_taken_down(stored):
     assert stored.wait()["state"] == "done"
 
 
-# ---------------------------------------------------------------- private local endpoints (vault.db + outbox)
+# ---------------------------------------------------------------- what only this computer may do
+
+def test_a_recovery_kit_can_be_saved_and_read_back_from_the_page(stored, tmp_path):
+    assert stored.post("/api/jobs", {"action": "kit", "folder": str(tmp_path / "usb")})[0] == 200
+    assert "Saved the lists of 1" in stored.wait()["message"]
+    [kit] = (tmp_path / "usb").iterdir()
+    assert stored.post("/api/jobs", {"action": "import", "folder": str(kit)})[0] == 200
+    assert "Added 0 of 1" in stored.wait()["message"]
+
+
+def test_the_next_free_port_is_used(vault, monkeypatch):
+    first = mv_web.make_server(0)
+    monkeypatch.setattr(mv_web, "PORTS", (first.server_address[1], 0))
+    second = mv_web.make_server()
+    assert second.server_address[1] != first.server_address[1]
+    with pytest.raises(mv.VaultError, match="already in use"):
+        mv_web.make_server(first.server_address[1])
+    first.server_close()
+    second.server_close()
+
+
+def test_an_unused_page_closes_itself_only_when_asked_to(vault, monkeypatch):
+    monkeypatch.setattr(mv_web, "IDLE_SECONDS", 0)
+    for idle in (True, False):
+        server = mv_web.make_server(0)
+        server.idle = idle
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        thread.join(2)
+        assert thread.is_alive() is not idle
+        server.shutdown()
+        server.server_close()
+
 
 def test_local_endpoints_return_real_snapshot_verification_and_outbox_data(desktop_stored):
     status, vault_data = desktop_stored.get("/api/local/vault")

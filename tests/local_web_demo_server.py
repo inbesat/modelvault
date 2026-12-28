@@ -5,16 +5,16 @@ Uses a disposable temporary MODELVAULT_HOME with `tests/fake_cli.py` (never touc
 import json
 import os
 import sys
-import tempfile
 import threading
 from pathlib import Path
 
-HOME = tempfile.mkdtemp(prefix="mv-integrated-browser-")
-os.environ["MODELVAULT_HOME"] = HOME
-os.environ.setdefault("FAKE_PAUSE", "0.02")
-
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT)]
+
+import isolated
+
+HOME = str(isolated.new_home("local-web"))      # before modelvault is loaded
+os.environ.setdefault("FAKE_PAUSE", "0.02")
 
 import fake_cli
 import modelvault as mv

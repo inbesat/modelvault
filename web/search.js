@@ -99,3 +99,21 @@ class HubSearch {
     return found;
   }
 }
+
+// The same facts as mv_details.py, from Hugging Face's answer about one model. The repo's owner chose some of this text.
+function factsFrom(info) {
+  const word = (v) => (typeof v === "string" && /^[\w.-]{1,80}$/.test(v) ? v : null);
+  const number = (v) => (Number.isInteger(v) && v > 0 && v < 1e15 ? v : null);
+  const { gguf, config, safetensors, pipeline_tag: task, tags } = info;
+  const base = (Array.isArray(tags) ? tags : []).find((t) => /^base_model:\w[\w.-]{0,95}\/\w[\w.-]{0,95}$/.test(t));
+  const found = { architecture: word(gguf?.architecture) || word(config?.model_type),
+    parameters: number(gguf?.total) || number(safetensors?.total), context: number(gguf?.context_length),
+    task: word(task), base: base && base.slice("base_model:".length) };
+  return Object.fromEntries(Object.entries(found).filter(([, value]) => value));
+}
+
+async function hubFacts(repo, commit, fetcher = (address) => fetch(address, { credentials: "omit" })) {
+  const name = repo.split("/").map(encodeURIComponent).join("/");
+  const reply = await fetcher(`https://huggingface.co/api/models/${name}/revision/${encodeURIComponent(commit)}`);
+  return reply.ok ? { facts: factsFrom(await reply.json()), at: new Date().toISOString() } : { facts: {} };
+}

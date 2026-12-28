@@ -99,12 +99,42 @@ def test_an_interrupted_publish_isnt_public_and_continues(ready):
     assert len(ready.github.releases) == 1
 
 
-def test_a_short_telegram_break_doesnt_restart_the_part(ready):
+def test_a_short_telegram_break_doesnt_restart_the_part(ready, capsys):
     ready.tg.cut_downloads = [None, None, 2]
     ready.tg.download_offsets.clear()
     assert ready.run("publish", "1", "--yes") == 0
     assert 2 * mv.BLOCK in ready.tg.download_offsets
     assert rebuilt(ready.github, only(ready.github.listed)) == ready.files
+    out = capsys.readouterr().out
+    assert "Telegram was slow once, retried, nothing lost." in out
+
+
+def test_telegram_timeout_warnings_are_summarized_once(ready, capsys):
+    import logging
+    real_read_part = mv.read_part
+    calls = 0
+
+    async def flaky_read_part(client, message, part, progress, start=0, sha=None):
+        nonlocal calls
+        if calls < 2:
+            calls += 1
+            logging.getLogger("telethon.client.downloads").warning(
+                "Got two timeouts in a row while downloading file"
+            )
+            raise asyncio.TimeoutError("slow")
+        async for data in real_read_part(client, message, part, progress, start, sha):
+            yield data
+
+    import asyncio
+    old = mv.read_part
+    mv.read_part = flaky_read_part
+    try:
+        assert ready.run("publish", "1", "--yes") == 0
+    finally:
+        mv.read_part = old
+    both = capsys.readouterr()
+    assert "Got two timeouts in a row" not in both.err
+    assert "Telegram was slow 2 times, retried, nothing lost." in both.out
 
 
 @pytest.mark.parametrize("trouble", ["cut_uploads", "lost_answers", "spoil_uploads", "no_digest"])

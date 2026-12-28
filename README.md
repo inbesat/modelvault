@@ -35,7 +35,13 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 **Find models** searches every public model on Hugging Face, on the website and on the local page. The icon beside a model copies its link, and **Store** opens its versions. Searching works before you connect, and on a phone.
 
-- The website can store, continue, verify, sync, list and search. It can't delete, replace or repair anything in your channel.
+**Your vault** lists every stored model. The menu on the left narrows it to verified, damaged, unfinished, public or important ones, or those whose original is gone or changed. The box above the list searches by model or file name. A model's page shows its parameters, architecture and context length as Hugging Face gave them, its saved model card, its checks, the checksum of every file, and what changed if you stored it more than once. Whatever is running stays in sight at the bottom of the page.
+
+**Transfers** lists what is running, waiting and finished. You can start several things: they run one after another, because they share one Telegram login. The list survives closing the page or restarting the PC. What was waiting then stays on hold until you click **Carry on**, and an interrupted transfer continues from its finished parts with **Try again**.
+
+**Health** lists the models that need attention and the button that helps. **Quick scan** asks Telegram whether every part is still there and downloads nothing. Only **Verify** checks what is inside the parts. **This PC** shows the version and the Telegram connection, and tests the connections.
+
+- The website can store, continue, verify, sync, scan, list and search. It can't delete, replace or repair anything in your channel.
 - **Make it public** and **Take it down** on a model's page are described below. ModelVault asks on the PC each time.
 - **Sync** adds models that another PC stored in the channel to this PC's list. It only reads the channel. Models that are still uploading appear after they finish.
 - **Download** saves a stored model to `ModelVault` in this PC's Downloads folder and checks every file. ModelVault asks on the PC each time and shows the size, the free space and the folder. The website can't choose the folder or replace files that are already there. To use another folder, open the local page or run `restore`.
@@ -44,6 +50,8 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 - It works on Windows, not on phones. To undo it, run `connect --remove`.
 
 **A second PC with the same Telegram account:** install ModelVault there and run `setup`, `selftest` and `connect`. In `setup`, use the same `api_id` and `api_hash`, log in with the same phone number, and press Enter when it offers the existing channel. Never copy the `.modelvault` folder: Telegram can cancel a login that is used in two places. Each PC keeps its own list, so click **Sync** or run `sync` to add models stored from the other one. Keep both PCs on the same version: 1.1.0 and older can't read models stored by a newer one.
+
+**Going back to an older version:** 1.4.0 changes how the list on this PC is saved, so 1.3.0 can't open it afterwards. ModelVault keeps a copy from before the change in `.modelvault\backups`. Models in the channel aren't affected.
 
 ## The Windows setup file
 
@@ -67,7 +75,7 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 
 | Command | What it does |
 |---|---|
-| `python modelvault.py web` | Opens a local page with most of the commands below |
+| `python modelvault.py web` | Opens a local page with most of the commands below. `--desktop` opens it in another layout |
 | `python modelvault.py connect <website>` | Lets your website use ModelVault on this PC. `--remove` undoes it |
 | `python modelvault.py open` | Used by the Connect button. You don't need to run it |
 | `python modelvault.py archive <link>` | Archives a model. Shows the versions and sizes, then asks |
@@ -75,6 +83,13 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 | `python modelvault.py verify <number>` | Downloads everything again and checks every hash |
 | `python modelvault.py restore <number> <folder>` | Writes the model to a folder and checks it |
 | `python modelvault.py check [number]` | Asks whether the originals are still online |
+| `python modelvault.py scan [number]` | Checks that every part is still in the channel at the right size. Takes seconds, downloads nothing |
+| `python modelvault.py health` | Lists what needs attention: damage, models never verified, originals that are gone |
+| `python modelvault.py versions <number>` | Shows every archive of the same model |
+| `python modelvault.py compare <number> <number>` | Shows what changed between two archives of a model |
+| `python modelvault.py enrich [number]` | Saves the model card and details of models stored earlier |
+| `python modelvault.py kit <folder>` | Saves a recovery kit: the lists needed to find every archive again |
+| `python modelvault.py doctor` | Tests the catalogue, Telegram, the channel and Hugging Face, and says what is wrong |
 | `python modelvault.py history <number>` | Shows everything that happened to a model |
 | `python modelvault.py repair <number>` | Uploads only missing or changed parts again |
 | `python modelvault.py search [words]` | Finds abliterated models and shows the evidence for each label |
@@ -86,17 +101,20 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 | `python modelvault.py copies <number>` | Checks the second copies |
 | `python modelvault.py schedule` | Adds a daily `check` to Windows Task Scheduler. Asks first |
 | `python modelvault.py sync` | Adds models that another PC stored in the channel |
-| `python modelvault.py import <manifest>` | Adds a model back to the catalogue |
+| `python modelvault.py import <manifest>` | Adds a model back to the catalogue. Also takes a recovery kit folder |
 | `python modelvault.py publish <number>` | Makes a stored model public on GitHub. Shows the size and licence, then asks |
 | `python modelvault.py unpublish <number>` | Takes a public model down again. Asks first |
 | `python modelvault.py published` | Lists the public models |
 | `python modelvault.py setup` | Connects Telegram |
+| `python modelvault.py setup --previous` | Goes back to the Telegram settings from before the last change |
 | `python modelvault.py setup --github` | Chooses the public GitHub repo for `publish` |
 | `python modelvault.py selftest` | Tests the connection with dummy data |
 
 If a transfer stops, run the same command again. Finished parts are kept.
 
 `mirror` needs a Hugging Face token with write access. Log in with `.venv\Scripts\hf auth login`.
+
+A recovery kit holds the lists of your archives, in case the PC and the lists in the channel are both lost. It holds no models and no login, but it names your models and channel, so keep it private.
 
 ## Making models public
 
@@ -118,6 +136,10 @@ The key is encrypted for your Windows account and only sent to GitHub. Make a se
 ### The public download site
 
 `public-site` is a separate website for visitors. It reads `models.json` from the models repo and links to the files on GitHub. It never connects to ModelVault or Telegram, and doesn't mention them.
+
+Its home page shows the newest model's largest file as cubes in 3D, with the bits of the file's checksum as the pattern, and tells how the downloads work while you scroll. Visitors who ask for less motion, or whose browser has no WebGL, get the flat pattern. `public-site/three.js` is three.js 0.188.0 cut down with esbuild to the parts that `scene.js` imports. To use another part of it, make that file again.
+
+Visitors can search, sort and filter by family, format, quantization, licence and file size. A filter only shows when it would separate the models. The address keeps the choices, so a filtered list can be shared. Parameters and similar facts show for models published with 1.4.0 or newer.
 
 Copy `public-site/config.example.json` to `public-site/config.json` and fill in the site's name and the address of your list. Git ignores that file, because it names the account with the models. Then put the folder on any static host, as its own project. On Vercel, run this inside `public-site`:
 

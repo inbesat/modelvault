@@ -113,7 +113,6 @@ function word([text, kind]) {
 function facts(m) {
   return h("p", { class: "facts", "data-model": String(m.id) },
     word(STATUS[m.status]),
-    h("span", {}, human(m.size)),
     m.original && word(ORIGINAL[m.original.kind]),
     m.copies.length > 0 && h("span", {}, count(m.copies.length, "second copy", "second copies")),
     m.important && h("span", {}, "Marked important"));
@@ -124,6 +123,10 @@ function facts(m) {
 let job = null;
 let dismissed = false;
 let timer = 0;
+let onTick = null;     // set by a page that follows the transfers itself
+
+// Whether buttons have to wait. ModelVault 1.3.0 had no queue, so it refused a second command.
+const mustWait = () => !can("queue") && Boolean(job && job.state === "running");
 
 function timeLeft(p) {
   if (p.speed < 20_000) return "";     // just started, so any estimate would be nonsense
@@ -138,7 +141,7 @@ function numbers(p) {
 
 // Stands beside buttons that wait for the running command. `own` is the title of the command those buttons start.
 function busyNote(own) {
-  const note = h("p", { class: "busy", "data-own": own });
+  const note = h("p", { class: "busy", "data-own": own, "data-queue": can("queue") && "1" });
   tellBusy(note);
   return note;
 }
@@ -149,18 +152,28 @@ function tellBusy(note) {
   const p = job.progress;
   note.textContent = job.title === note.dataset.own
     ? (p ? `Uploading: ${numbers(p)}. Keep this PC on and awake.` : "Starting the upload...")
-    : `Busy now: ${job.title}${p ? `, ${numbers(p)}` : ""}. ModelVault does one thing at a time, so wait for this to finish or stop it at the top of the page.`;
+    : `Busy now: ${job.title}${p ? `, ${numbers(p)}` : ""}. ModelVault does one thing at a time, ${note.dataset.queue
+      ? "so anything you start now waits its turn." : "so wait for this to finish or stop it at the bottom of the page."}`;
 }
+
+let jobRetry = null;     // { key: "id:state", label: "Resume" | "Try again" | null }
 
 function showJob() {
   const box = byId("job");
-  box.hidden = !job || dismissed;
+  const listed = can("queue") && location.hash.startsWith("#/transfers");      // that page shows it already
+  if (listed && job && job.state !== "running") dismissed = true;
+  box.hidden = !job || dismissed || listed;
   if (box.hidden) return;
   const running = job.state === "running";
+  const key = `${job.id}:${job.state}`;
+  const retryLabel = !running && jobRetry && jobRetry.key === key ? jobRetry.label : null;
   const p = job.progress;
   const percent = job.state === "done" ? 100 : p ? Math.min(100, (100 * p.done) / p.total) : 0;
   byId("job-title").textContent = job.title;
   byId("job-stop").hidden = !running;
+  const retry = byId("job-retry");
+  retry.hidden = !retryLabel;
+  if (retryLabel) retry.textContent = retryLabel;
   byId("job-close").hidden = running;
   byId("job-bar").hidden = !p || !(running || job.state === "done");
   byId("job-bar").setAttribute("aria-valuenow", percent.toFixed(0));
@@ -175,12 +188,39 @@ function showJob() {
   byId("job-log").textContent = job.log.join("\n");
 }
 
+async function checkJobRetry() {
+  if (!can("queue") || !job || !["stopped", "failed"].includes(job.state)) {
+    jobRetry = null;
+    return;
+  }
+  const key = `${job.id}:${job.state}`;
+  if (jobRetry && jobRetry.key === key) return;
+  jobRetry = { key, label: null };
+  try {
+    const row = await api(`/api/queue/job?id=${job.id}`);
+    if (!job || `${job.id}:${job.state}` !== key) return;
+    jobRetry = {
+      key,
+      label: mayRetry(row) ? (["cancelled", "interrupted"].includes(row.state) ? "Resume" : "Try again") : null,
+    };
+  } catch {
+    if (job && `${job.id}:${job.state}` === key) jobRetry = { key, label: null };
+  }
+  showJob();
+}
+
+// Drawing the page again would throw away what someone is choosing or typing.
+const filling = () => /^#\/(add|pc)/.test(location.hash)
+  || (view.contains(document.activeElement) && document.activeElement.matches("input, select"));
+
 async function followJob() {
   clearTimeout(timer);
   const before = job && job.state;
+  const number = job && job.id;
   try {
     job = (await api("/api/job")).job;
     showJob();
+    checkJobRetry();
   } catch (e) {
     if (e instanceof NotConnected) lost();
     if (before === "running") {
@@ -189,10 +229,12 @@ async function followJob() {
     }
   }
   if (!connected) return;
-  if (before === "running" && job.state !== "running") render(false);
+  if (job && number !== job.id) dismissed = false;
+  if (onTick) onTick();
+  else if (before === "running" && (job.state !== "running" || job.id !== number) && !filling()) render(false);
   if (job && job.state === "running") timer = setTimeout(followJob, 1000);
   for (const b of document.querySelectorAll("[data-starts]")) {
-    b.disabled = b.dataset.off === "1" || Boolean(job && job.state === "running");
+    b.disabled = b.dataset.off === "1" || mustWait();
   }
   for (const note of document.querySelectorAll(".busy")) tellBusy(note);
 }
@@ -200,11 +242,12 @@ async function followJob() {
 async function start(body, errorBox, waiting) {
   errorBox.replaceChildren(...(waiting ? [h("p", {}, waiting)] : []));
   try {
-    await api("/api/jobs", body);
-    errorBox.replaceChildren();
+    const { id } = await api("/api/jobs", body);
     dismissed = false;
     await followJob();
-    byId("job").scrollIntoView({ block: "start" });
+    const waits = can("queue") && job && (job.id !== id || job.state === "stopped") && job.id <= id;
+    errorBox.replaceChildren(...(waits ? [h("p", {}, "Added to ", h("a", { href: "#/transfers" }, "Transfers"),
+      job.id === id ? ", which are on hold." : `. It starts after ${job.title}.`)] : []));
   } catch (e) {
     errorBox.replaceChildren(h("p", { class: "bad" }, e.message));
   }
@@ -212,7 +255,7 @@ async function start(body, errorBox, waiting) {
 
 function starter(text, body, errorBox, main, waiting) {
   return h("button", { type: "button", class: main && "main", "data-starts": "1",
-    disabled: Boolean(job && job.state === "running"),
+    disabled: mustWait(),
     onclick: () => start(typeof body === "function" ? body() : body, errorBox, waiting) }, text);
 }
 
@@ -235,6 +278,26 @@ byId("job-stop").addEventListener("click", async (e) => {
   followJob();
 });
 
+byId("job-retry").addEventListener("click", async (e) => {
+  if (!job) return;
+  const button = e.target;
+  const state = byId("job-state");
+  button.disabled = true;
+  state.className = "";
+  state.textContent = SITE ? "If this needs your yes, ModelVault is asking on this PC." : "Starting...";
+  try {
+    await api("/api/queue/retry", { id: job.id });
+    dismissed = false;
+    jobRetry = null;
+    await followJob();
+  } catch (problem) {
+    state.className = "bad";
+    state.textContent = problem.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 byId("job-close").addEventListener("click", () => {
   dismissed = true;
   showJob();
@@ -245,11 +308,13 @@ byId("job-close").addEventListener("click", () => {
 
 let connected = !SITE;
 let features = [];     // what the ModelVault on this PC can do. Versions before Sync don't say.
+const can = (feature) => !SITE || features.includes(feature);
 const onFind = () => location.hash.startsWith("#/find");
 
 function showConnection() {
   byId("connection").hidden = !SITE || !connected;
   document.querySelector("nav a").textContent = connected ? "Vault" : "Connect to PC";
+  for (const a of document.querySelectorAll("nav [data-needs]")) a.hidden = !connected || !can(a.dataset.needs);
   if (SITE) {
     byId("connection-state").textContent = connected ? "This PC is connected" : "";
     byId("about").textContent = "Models go from Hugging Face through your PC to your Telegram channel, never through this website. "
@@ -261,7 +326,9 @@ function lost() {
   if (!connected) return;
   connected = false;
   job = null;
+  onTick = null;
   showJob();
+  showShelves([], "");
   showConnection();
   if (!onFind()) render(true);      // searching works without the PC, so leave the results there
 }
@@ -358,6 +425,37 @@ byId("disconnect").addEventListener("click", async () => {
   }
 });
 
+// ---------------------------------------------------------------- the vault's shelves
+
+const SHELVES = [["", "All models"], ["verified", "Verified"], ["stored", "Not verified yet"], ["damaged", "Damaged"],
+  ["incomplete", "Unfinished"], ["public", "Public"], ["lost", "Original gone or changed"],
+  ["important", "Marked important"]];
+let published = new Set();     // numbers of the models that anyone can download
+
+function onShelf(m, shelf) {
+  if (shelf === "public") return published.has(m.id);
+  if (shelf === "lost") return Boolean(m.original) && m.original.kind !== "live";
+  if (shelf === "important") return m.important;
+  return !shelf || m.status === shelf;
+}
+
+const shelfLinks = SHELVES.map(([shelf, name]) =>
+  h("a", { href: shelf ? `#/?show=${shelf}` : "#/", "data-shelf": shelf }, h("span", {}, name), h("span", { class: "count" })));
+byId("shelves").append(...shelfLinks);
+
+// Empty shelves stay away, except the one being looked at.
+function showShelves(models, open) {
+  byId("shelves").hidden = !connected || models.length === 0;
+  for (const link of shelfLinks) {
+    const { shelf } = link.dataset;
+    const size = models.filter((m) => onShelf(m, shelf)).length;
+    link.hidden = size === 0 && shelf !== open;
+    link.querySelector(".count").textContent = size;
+    if (shelf === open) link.setAttribute("aria-current", "true");
+    else link.removeAttribute("aria-current");
+  }
+}
+
 // ---------------------------------------------------------------- pages
 
 function linkForm() {
@@ -392,38 +490,89 @@ function telegramNote() {
 }
 
 function updateNote() {
-  return h("div", { class: "note" }, h("p", {}, h("strong", {}, "Update ModelVault on this PC to sync and download models.")),
-    h("p", {}, "Click Disconnect above, then open the new setup file. It keeps your Telegram login and your list of models."),
+  return h("div", { class: "note" }, h("p", {}, h("strong", {}, features.includes("sync")
+    ? "Update ModelVault on this PC for a transfer list, health checks and saved model details."
+    : "Update ModelVault on this PC to sync and download models.")),
+    h("p", {}, "Click Disconnect, then open the new setup file. It keeps your Telegram login and your list of models."),
     h("a", { class: "button plain", href: DOWNLOAD }, "Download the update"));
 }
 
-async function vaultPage() {
+// Both kept while looking at a model and coming back.
+let vaultWords = "";
+let vaultOrder = "new";
+const ORDERS = {
+  new: ["Newest first", (a, b) => b.id - a.id], name: ["Name", (a, b) => a.repo.localeCompare(b.repo)],
+  size: ["Largest first", (a, b) => b.size - a.size],
+  checked: ["Longest unchecked first", (a, b) => (a.verified_at || "").localeCompare(b.verified_at || "")],
+};
+
+function vaultRow(m) {
+  const problem = h("div", { role: "alert" });
+  const weights = m.weights || [];
+  return h("li", { class: "model" },
+    h("div", { class: "title" }, h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)),
+      weights.length > 0 && h("p", { class: "muted file" }, weights[0], weights.length > 1 && ` and ${count(weights.length - 1, "more file", "more files")}`)),
+    h("span", { class: "weight" }, human(m.size)), strip(m), facts(m),
+    SITE && features.includes("download") && m.status !== "incomplete" && h("div", { class: "actions" }, downloader(m, problem)), problem);
+}
+
+async function vaultPage(query) {
+  const show = SHELVES.some(([shelf]) => shelf === query.get("show")) ? query.get("show") : "";
   const v = await api("/api/vault");
   const saved = new Set(v.models.map((m) => m.repo));
   const wanted = Object.keys(v.marks).filter((repo) => !saved.has(repo));
   const errors = h("div", { role: "alert" });
-  const canSync = features.includes("sync") || !SITE;
-  const row = (m) => {
-    const problem = h("div", { role: "alert" });
-    return h("li", {}, h("h2", {}, h("a", { href: modelLink(m.id) }, m.repo)), strip(m), facts(m),
-      SITE && features.includes("download") && m.status !== "incomplete" && h("div", { class: "actions" }, downloader(m, problem)), problem);
-  };
-  const list = h("ul", { class: "models" }, v.models.slice().reverse().map(row));
-  if (v.models.length > 0 && canPublish()) markPublic(list);
+  const canSync = can("sync");
+  const rows = v.models.map((m) => [m, vaultRow(m)]);
+  const order = select("vault-order", "Order", Object.entries(ORDERS).map(([key, [name]]) => [key, name]), vaultOrder);
+  order.addEventListener("change", (e) => { vaultOrder = e.target.value; fill(); });
+  const list = h("ul", { class: "models" });
+  const status = h("p", { class: "muted", role: "status" });
+  const words = h("input", { type: "search", id: "vault-words", autocomplete: "off", spellcheck: "false", value: vaultWords,
+    placeholder: "Model or file name", oninput: () => { vaultWords = words.value; fill(); } });
+
+  function fill() {
+    const typed = vaultWords.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = rows.filter(([m]) => onShelf(m, show) && typed.every((w) => [m.repo, ...(m.weights || [])].join(" ").toLowerCase().includes(w)))
+      .sort(([a], [b]) => ORDERS[vaultOrder][1](a, b));
+    list.replaceChildren(...found.map(([, node]) => node));
+    list.hidden = found.length === 0;
+    status.textContent = found.length > 0 ? "" : typed.length > 0 ? `No model here matches "${vaultWords.trim()}".` : "Nothing here right now.";
+  }
+
+  // Asked separately, because GitHub can be slow and the vault should show without it.
+  async function markPublic() {
+    const now = await api("/api/publishing").catch(() => null);
+    if (!now) return;
+    published = new Set(now.public);
+    for (const [m, node] of rows) if (published.has(m.id)) node.querySelector(".facts").append(word(["Public", "good"]));
+    if (!list.isConnected && !status.isConnected) return;
+    showShelves(v.models, show);
+    fill();
+  }
+  if (v.models.length > 0 && canPublish()) {
+    const asked = markPublic();
+    if (show === "public") await asked;
+  }
+  showShelves(v.models, show);
+  fill();
+  const size = v.models.reduce((a, m) => a + m.size, 0);
   return [
-    h("h1", {}, "Your vault"),
-    v.connected ? linkForm() : telegramNote(),
-    !canSync && updateNote(),
-    v.connected && canSync && h("div", { class: "next" }, starter("Sync", { action: "sync" }, errors),
-      h("p", { class: "muted" }, "Adds models that another PC stored in your channel.")),
+    h("div", { class: "head" }, h("div", {}, h("h1", {}, show ? SHELVES.find(([shelf]) => shelf === show)[1] : "Your vault"),
+      v.models.length > 0 && h("p", { class: "muted" }, `${count(v.models.length, "model", "models")}, ${human(size)} in your Telegram channel`)),
+    v.connected && canSync && h("div", { class: "sync" }, starter("Sync", { action: "sync" }, errors),
+      h("p", { class: "muted" }, "Adds models that another PC stored"))),
     errors,
+    h("div", { class: "panel" }, v.connected ? linkForm() : telegramNote()),
+    !can("queue") && updateNote(),
     v.models.length === 0
       ? h("p", { class: "muted" }, v.connected ? "No models are on this PC's list yet. Paste a link above to store one, or click Sync if another PC already has."
         : "No models are on this PC's list yet.")
-      : list,
-    wanted.length > 0 && h("section", {}, h("h2", {}, "Marked important, not archived"),
-      h("ul", { class: "models" }, wanted.map((repo) => h("li", {}, h("a", { href: addLink(repo) }, repo))))),
-  ];
+      : [v.models.length > 1 && h("div", { class: "row finder" }, h("div", { class: "field wide" }, h("label", { for: "vault-words" }, "Search your vault"), words), order),
+        status, list],
+    wanted.length > 0 && !show && h("section", {}, h("h2", {}, "Marked important, not stored"),
+      h("ul", { class: "plain" }, wanted.map((repo) => h("li", {}, h("a", { href: addLink(repo) }, repo))))),
+  ].flat();
 }
 
 async function addPage(query) {
@@ -431,7 +580,8 @@ async function addPage(query) {
   const errors = h("div", { role: "alert" });
   const boxes = info.choices.map((c, i) => h("input", { type: "checkbox", id: `pick-${i}`, checked: c.suggested, onchange: update }));
   const total = h("p");
-  const button = starter("", () => ({ action: "archive", repo: info.repo, commit: info.commit,
+  const check = h("input", { type: "checkbox", id: "then-verify" });
+  const button = starter("", () => ({ action: "archive", repo: info.repo, commit: info.commit, then_verify: check.checked,
     picks: info.choices.filter((_, i) => boxes[i].checked).map((c) => c.name) }), errors, true);
 
   function update() {
@@ -439,7 +589,7 @@ async function addPage(query) {
     const size = info.small.size + picked.reduce((a, c) => a + c.size, 0);
     const none = info.choices.length > 0 && picked.length === 0;
     button.dataset.off = none ? "1" : "";
-    button.disabled = none || Boolean(job && job.state === "running");
+    button.disabled = none || mustWait();
     button.textContent = `Store ${human(size)} in Telegram`;
     total.textContent = none ? "Choose at least one version."
       : `This uses about ${human(2 * size)} of internet data: once down from Hugging Face, once up to Telegram. Nothing is saved on this computer.`;
@@ -448,40 +598,47 @@ async function addPage(query) {
   return [
     h("h1", {}, info.repo),
     h("p", { class: "facts" }, h("span", {}, `Licence: ${info.license || "not stated"}`),
-      h("span", { class: "hash" }, info.commit.slice(0, 12)),
+      h("span", {}, "Version ", h("span", { class: "hash" }, info.commit.slice(0, 12))),
       info.gated && h("span", { class: "warn" }, "Gated: accept its terms on Hugging Face first")),
-    h("section", {}, h("h2", {}, "Versions"),
-      info.choices.length === 0 ? h("p", {}, "This model only has small files.")
-        : h("ul", { class: "choices" }, info.choices.map((c, i) => h("li", {}, h("label", { for: `pick-${i}` }, boxes[i],
-          h("span", { class: "what" }, c.name, c.count > 1 && h("span", { class: "muted" }, ` (${c.count} files)`),
-            c.suggested && h("span", { class: "good" }, " Suggested")),
-          h("span", { class: "size" }, human(c.size)))))),
-      h("p", { class: "muted" }, `Always included: ${count(info.small.count, "small file", "small files")}, ${human(info.small.size)}.`)),
-    h("div", { class: "next" }, button, total), errors, cardSection(info.repo),
+    h("div", { class: "split" },
+      h("div", { class: "lead" }, h("section", {}, h("h2", {}, "Choose what to store"),
+        info.choices.length === 0 ? h("p", {}, "This model only has small files.")
+          : h("ul", { class: "choices" }, info.choices.map((c, i) => h("li", {}, h("label", { for: `pick-${i}` }, boxes[i],
+            h("span", { class: "what" }, c.name, c.count > 1 && h("span", { class: "muted" }, ` (${c.count} files)`),
+              c.suggested && h("span", { class: "good" }, " Suggested")),
+            h("span", { class: "size" }, human(c.size)))))),
+        h("p", { class: "muted" }, `Always included: ${count(info.small.count, "small file", "small files")}, ${human(info.small.size)}.`))),
+      h("div", { class: "side" }, h("section", { class: "panel" }, h("h2", {}, "Store in Telegram"), total,
+        can("queue") && h("label", { class: "tick", for: "then-verify" }, check, "Then check it in full, which downloads it once more"), button, errors, busyNote(`Storing ${info.repo}`))),
+      h("div", { class: "rest" }, cardSection("Model card on Hugging Face", `repo=${encodeURIComponent(info.repo)}`))),
   ];
 }
 
-function cardSection(repo) {
+function cardSection(title, which) {
   const body = h("div");
   const button = h("button", { type: "button", onclick: async () => {
     button.disabled = true;
     body.replaceChildren(h("p", {}, "Reading the model card..."));
     try {
-      const card = await api(`/api/card?repo=${encodeURIComponent(repo)}`);
-      body.replaceChildren(card.text === null
-        ? h("p", {}, "There is no model card to read. It may be missing, or the repo may be gone or gated.")
-        : h("pre", { tabindex: "0" }, card.text));
+      const card = await api(`/api/card?${which}`);
+      body.replaceChildren(...(card.text === null ? [h("p", {}, "There is no model card to read. It may be missing, or the repo may be gone or gated.")]
+        : [card.at && h("p", { class: "muted" }, `Saved ${when(card.at)}, from ${card.from === "archive" ? "the stored files" : "Hugging Face"}. It stays readable if the original goes.`),
+          h("pre", { tabindex: "0" }, card.text)].filter(Boolean)));
       button.hidden = card.text !== null;
     } catch (e) {
       body.replaceChildren(h("p", { class: "bad" }, e.message));
     }
     button.disabled = false;
   } }, "Read the model card");
-  return h("section", {}, h("h2", {}, "Model card on Hugging Face"), button, body);
+  return h("section", {}, h("h2", {}, title), button, body);
 }
 
 function nextStep(m, errors) {
   if (SITE && m.status === "damaged") {
+    if (can("queue")) {
+      return h("div", { class: "note problem" }, h("p", {}, h("strong", {}, "Some parts are missing or damaged in Telegram.")),
+        h("p", {}, "Repairing finds them and uploads only those again. It is done on ModelVault's own page."), openPageButton());
+    }
     return h("div", { class: "note problem" }, h("p", {}, "Some parts are missing or damaged in Telegram. Repair it in the terminal on this PC:"),
       h("p", {}, h("code", {}, `.venv\\Scripts\\python modelvault.py repair ${m.id}`)));
   }
@@ -519,7 +676,7 @@ function downloadSection(m) {
       : updateNote());
 }
 
-const canPublish = () => !SITE || features.includes("publish");
+const canPublish = () => can("publish");
 
 function publishSection(m) {
   const box = h("div", {}, h("p", { class: "muted", role: "status" }, "Checking what is public..."));
@@ -528,7 +685,7 @@ function publishSection(m) {
 
   // The website's question appears on the PC. Here the page asks it.
   function act(text, action, question, main) {
-    return h("button", { type: "button", class: main && "main", "data-starts": "1", disabled: Boolean(job && job.state === "running"),
+    return h("button", { type: "button", class: main && "main", "data-starts": "1", disabled: mustWait(),
       onclick: () => (SITE || confirm(question)) && start({ action, id: m.id }, problem, waiting) }, text);
   }
 
@@ -569,18 +726,59 @@ function publishSection(m) {
   return h("section", {}, h("h2", {}, "Public download"), box, busyNote(`Making ${m.repo} public`), problem);
 }
 
-// Asked separately, because GitHub can be slow and the vault should show without it.
-async function markPublic(list) {
-  const now = await api("/api/publishing").catch(() => null);
-  for (const id of (now && now.public) || []) {
-    const line = list.querySelector(`.facts[data-model="${id}"]`);
-    if (line) line.append(word(["Public", "good"]));
+const TASKS = { "text-generation": "Text generation", "image-text-to-text": "Text from images and text" };
+const whole = new Intl.NumberFormat("en");
+
+function detailsSection(m) {
+  const fact = (name, ...value) => h("div", {}, h("dt", {}, name), h("dd", {}, ...value));
+  const list = h("dl", { class: "about" }, fact("Size", human(m.size)), fact("Licence", m.license || "Not stated"),
+    fact("Stored", when(m.created)));
+  const version = h("div", { class: "wide" }, h("dt", {}, "Version"), h("dd", { class: "hash" }, m.commit));
+  list.append(version);
+  const source = h("p", { class: "muted", hidden: true });
+
+  async function fill() {
+    // ModelVault 1.3.0 and older don't keep these facts, so the website asks Hugging Face itself.
+    const { facts: known, at, source: from, formats = [], quantizations = [] } = await (can("details")
+      ? api(`/api/details?id=${m.id}`) : hubFacts(m.repo, m.commit)).catch(() => ({ facts: {} }));
+    const task = known.task && (TASKS[known.task] || known.task.replaceAll("-", " ").replace(/^./, (c) => c.toUpperCase()));
+    version.before(...[formats.length > 0 && fact("Format", formats.join(", ")),
+      quantizations.length > 0 && fact(quantizations.length > 1 ? "Quantizations" : "Quantization", quantizations.join(", ")),
+      known.parameters && fact("Parameters", brief.format(known.parameters)),
+      known.context && fact("Context length", `${whole.format(known.context)} tokens`),
+      known.architecture && fact("Architecture", known.architecture), task && fact("Made for", task),
+      known.base && fact("Based on", h("a", { href: `${HUB}/${known.base}`, target: "_blank", rel: "noopener noreferrer" }, known.base))].filter(Boolean));
+    if (!at) return;
+    source.textContent = from === "archive" ? "Parameters and similar facts were read from the stored files."
+      : `Parameters and similar facts are what Hugging Face said on ${when(at)}.`;
+    source.hidden = Object.keys(known).length === 0;
   }
+  fill();
+  return h("section", {}, h("h2", {}, "About this model"), list, source);
+}
+
+function filesSection(m) {
+  const sum = (f) => f.hash && h("p", { class: "hash muted" }, `${f.hash.length === 64 ? "SHA-256" : "Git SHA-1"} ${f.hash}`);
+  return h("section", {}, h("h2", {}, count(m.files.length, "file", "files")),
+    h("ul", { class: "files" }, m.files.slice().sort((a, b) => b.size - a.size).map((f) => h("li", {}, h("strong", {}, f.path), h("span", {}, human(f.size)),
+      h("span", { class: "muted" }, f.parts === f.needed ? count(f.parts, "part", "parts") : `${f.parts} of ${f.needed} parts`), sum(f)))));
+}
+
+function copiesSection(m, errors) {
+  return h("section", {}, h("h2", {}, "Second copies"),
+    m.copies.length === 0 ? h("p", {}, "None yet. To make one on a drive, use the restore box.")
+      : h("ul", { class: "plain" }, m.copies.map((c) => h("li", {},
+        h("span", { class: c.status === "damaged" ? "bad" : "" }, c.kind === "drive" ? `Drive, ${c.status}` : `Hugging Face, ${c.status}`),
+        h("p", { class: "muted" }, c.location)))),
+    m.copies.length > 0 && h("div", { class: "actions" }, starter("Check second copies", { action: "copies", id: m.id }, errors)),
+    h("p", { class: "muted" }, "A private Hugging Face copy needs your login there, so it is made in the terminal: ",
+      h("code", {}, `python modelvault.py mirror ${m.id}`)));
 }
 
 async function modelPage(query) {
   const m = await api(`/api/model?id=${encodeURIComponent(query.get("id") || "")}`);
   const errors = h("div", { role: "alert" });
+  const finished = m.status !== "incomplete";
   const mark = h("button", { type: "button", onclick: async () => {
     try {
       await api("/api/mark", { repo: m.repo, important: !m.important });
@@ -589,28 +787,22 @@ async function modelPage(query) {
       errors.replaceChildren(h("p", { class: "bad" }, e.message));
     }
   } }, m.important ? "Remove the important mark" : "Mark as important");
+  const side = [finished && (SITE ? downloadSection(m) : restoreSection(m, errors)), finished && canPublish() && publishSection(m),
+    !SITE && finished && copiesSection(m, errors)].filter(Boolean);
+  for (const box of side) box.classList.add("panel");
   return [
-    h("h1", {}, m.repo), facts(m), strip(m, true), nextStep(m, errors), errors,
-    SITE && m.status !== "incomplete" && downloadSection(m),
-    !SITE && m.status !== "incomplete" && restoreSection(m, errors),
-    m.status !== "incomplete" && canPublish() && publishSection(m),
-    !SITE && m.status !== "incomplete" && h("section", {}, h("h2", {}, "Second copies"),
-      m.copies.length === 0 ? h("p", {}, "None yet. To make one on a drive, use the restore section above.")
-        : h("ul", { class: "timeline" }, m.copies.map((c) => h("li", {},
-          h("span", { class: c.status === "damaged" ? "bad" : "" }, c.kind === "drive" ? `Drive, ${c.status}` : `Hugging Face, ${c.status}`),
-          h("span", {}, c.location)))),
-      m.copies.length > 0 && h("div", { class: "actions" }, starter("Check second copies", { action: "copies", id: m.id }, errors)),
-      h("p", { class: "muted" }, "A private Hugging Face copy needs your login there, so it is made in the terminal: ",
-        h("code", {}, `python modelvault.py mirror ${m.id}`))),
-    h("section", {}, h("h2", {}, "History"),
-      h("ol", { class: "timeline" }, m.timeline.map((e) => h("li", {}, h("time", { datetime: e.at }, when(e.at)),
-        h("span", {}, e.word, e.detail && `: ${e.detail}`, e.checks > 1 && ` (${e.checks} checks, last ${when(e.until)})`)))),
-      !SITE && h("div", { class: "actions" }, m.status !== "incomplete" && starter("Check the original", { action: "check", id: m.id }, errors), mark)),
-    h("section", {}, h("h2", {}, "Files"),
-      h("ul", { class: "files" }, m.files.map((f) => h("li", {}, h("span", {}, f.path), h("span", {}, human(f.size)),
-        h("span", { class: "muted" }, f.parts === f.needed ? count(f.parts, "part", "parts") : `${f.parts} of ${f.needed} parts`)))),
-      h("p", { class: "muted" }, `Licence: ${m.license || "not stated"}. Version `, h("span", { class: "hash" }, m.commit), ".")),
-    cardSection(m.repo),
+    h("a", { class: "back", href: "#/" }, "Your vault"), h("h1", {}, m.repo), facts(m),
+    h("div", { class: "split" },
+      h("div", { class: "lead" }, strip(m, true), nextStep(m, errors), errors),
+      side.length > 0 && h("div", { class: "side" }, side),
+      h("div", { class: "rest" }, detailsSection(m), filesSection(m),
+        can("health") && healthSection(m), can("versions") && versionsSection(m),
+        h("section", {}, h("h2", {}, "History"),
+          h("ol", { class: "timeline" }, m.timeline.map((e) => h("li", {}, h("time", { datetime: e.at }, when(e.at)),
+            h("span", {}, e.word, e.detail && `: ${e.detail}`, e.checks > 1 && ` (${e.checks} checks, last ${when(e.until)})`)))),
+          !SITE && h("div", { class: "actions" }, mark)),
+        can("saved-card") ? cardSection("Saved model card", `id=${m.id}`)
+          : cardSection("Model card on Hugging Face", `repo=${encodeURIComponent(m.repo)}`))),
   ];
 }
 
@@ -657,7 +849,7 @@ function copyButton(repo) {
   return [h("div", { class: "copy" }, said, button), refused];
 }
 
-const brief = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const brief = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const EVIDENCE = { documented: "Documented", claimed: "Claimed", unclear: "Unclear" };
 
 function markButton(repo, marks) {
@@ -787,7 +979,7 @@ function findPage(query) {
   sort.addEventListener("change", run);
   run();
   return [h("h1", {}, "Find models"),
-    h("form", { onsubmit: (e) => { e.preventDefault(); run(); } },
+    h("form", { class: "panel", onsubmit: (e) => { e.preventDefault(); run(); } },
       h("div", { class: "row" }, h("div", { class: "field wide" }, h("label", { for: "words" }, "Search every public model on Hugging Face"), words), order),
       h("div", { class: "ticks" }, ggufLabel, abliteratedLabel)),
     vaultProblem, status, list, more];
@@ -796,13 +988,18 @@ function findPage(query) {
 // ---------------------------------------------------------------- moving between pages
 
 const PAGES = { "/": ["vault", vaultPage, "Your vault"], "/find": ["find", findPage, "Find models"],
-  "/add": ["vault", addPage, "Choose versions"], "/model": ["vault", modelPage, "Model"] };
+  "/add": ["vault", addPage, "Choose versions"], "/model": ["vault", modelPage, "Model"],
+  "/transfers": ["transfers", transfersPage, "Transfers", "queue"], "/health": ["health", healthPage, "Health", "health"],
+  "/pc": ["pc", pcPage, "This PC", "status"] };
 let latest = 0;
 
 async function render(moved) {
   const mine = ++latest;
   const [path, query] = location.hash.replace(/^#/, "").split("?");
-  const [tab, page, title] = connected || onFind() ? PAGES[path] || PAGES["/"] : ["vault", connectPage, "Connect this PC"];
+  const known = PAGES[path] && (!PAGES[path][3] || can(PAGES[path][3])) ? PAGES[path] : PAGES["/"];
+  const [tab, page, title] = connected || onFind() ? known : ["vault", connectPage, "Connect this PC"];
+  onTick = null;
+  showJob();
   const draw = (nodes) => {
     if (mine === latest) view.replaceChildren(...nodes.filter(Boolean));
   };
@@ -821,6 +1018,8 @@ async function render(moved) {
     draw([h("h1", {}, title), h("div", { class: "note problem", role: "alert" }, h("p", {}, e.message)),
       path === "/add" ? linkForm() : h("button", { type: "button", onclick: () => render(true) }, "Try again")]);
   }
+  // The menu shows the shelves on every page, also when this one was opened directly.
+  if (connected && byId("shelves").hidden) api("/api/vault").then((v) => showShelves(v.models, null)).catch(() => null);
   if (moved && mine === latest) {
     window.scrollTo(0, 0);
     view.focus({ preventScroll: true });
@@ -832,12 +1031,14 @@ byId("skip").addEventListener("click", (e) => {
   view.focus();
 });
 
-window.addEventListener("hashchange", () => {
+const onVault = (address) => /^(#\/?(\?.*)?)?$/.test(address);
+
+window.addEventListener("hashchange", (e) => {
   if (!SITE && location.hash.startsWith("#token=")) {
     token = takeToken();
     followJob();
   }
-  render(true);
+  render(!(connected && onVault(location.hash) && onVault(new URL(e.oldURL).hash)));
 });
 
 showConnection();

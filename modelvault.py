@@ -13,6 +13,13 @@ this computer's disk unless you run `restore`.
     python modelvault.py verify <number>       read it all back and check hashes
     python modelvault.py restore <number> <folder>
     python modelvault.py check [number]        are the originals still on Hugging Face?
+    python modelvault.py enrich [number]       save what a model is, for models stored earlier
+    python modelvault.py versions <number>     every archive of the same model
+    python modelvault.py compare <number> <number>  what changed between two archives
+    python modelvault.py scan [number]         are all parts still in the channel? (quick)
+    python modelvault.py health                which archives need attention
+    python modelvault.py kit <folder>          save the lists needed to find everything again
+    python modelvault.py doctor                test every connection
     python modelvault.py history <number>      everything that happened to a model
     python modelvault.py repair <number>       upload only the bad parts again
     python modelvault.py export <number> <drive>  checked second copy on an external drive
@@ -85,6 +92,14 @@ class SourceError(VaultError):
     """One copy of a model can't be read. Another copy might still work."""
 
 
+class AlreadyThere(VaultError):
+    """The catalogue already has this model."""
+
+
+class SettingsError(VaultError):
+    """The saved Telegram settings are there but can't be used."""
+
+
 class DamagedError(SourceError):
     """What came back is not what was archived."""
 
@@ -146,6 +161,22 @@ class Progress:
 
     def finish(self) -> None:
         print()
+
+
+class CountProgress(Progress):
+    """Progress through a number of things, where bytes would be misleading."""
+
+    def add(self, n: int) -> None:
+        self.done += n
+        t = time.monotonic()
+        if t - self.shown < 0.5 and self.done < self.total:
+            return
+        self.shown = t
+        if os.environ.get(PROGRESS_ENV):
+            print(PROGRESS_MARK + json.dumps({"label": self.label, "done": self.done, "total": self.total, "unit": "items"}),
+                  flush=True)
+        else:
+            print(f"\r  {self.label} {self.done} of {self.total}", end="", flush=True)
 
 
 class SilentProgress:
@@ -333,8 +364,9 @@ def inspect_repo(repo: str, revision: str | None) -> dict:
               "git_sha1": None if s.lfs else s.blob_id} for s in info.siblings or []]
     if not files:
         raise VaultError(f"{repo} has no files.")
+    import mv_details
     return {"repo": info.id, "commit": info.sha, "gated": bool(info.gated),
-            "license": str(licence) if licence else None, "files": files}
+            "license": str(licence) if licence else None, "files": files, "details": mv_details.facts_of(info)}
 
 
 def hf_source(http: httpx.AsyncClient, repo: str, commit: str, path: str):
@@ -666,13 +698,18 @@ def dpapi(action: str, data: bytes) -> bytes:
 
 def read_config() -> dict:
     """The saved settings, with the API hash decrypted."""
-    cfg = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else {}
+    try:
+        cfg = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else {}
+        if not isinstance(cfg, dict):
+            raise ValueError
+    except ValueError:
+        raise SettingsError("The saved Telegram settings are damaged. Run: python modelvault.py setup --previous")
     secret = cfg.get("api_hash", "")
     if secret.startswith("dpapi:"):
         try:
             cfg["api_hash"] = dpapi("Unprotect", base64.b64decode(secret[6:])).decode()
         except (OSError, ValueError, AttributeError):
-            raise VaultError("The saved Telegram settings belong to another computer or Windows account. "
+            raise SettingsError("The saved Telegram settings belong to another computer or Windows account. "
                              "Run: python modelvault.py setup")
     elif secret and os.name == "nt":
         try:
@@ -745,10 +782,38 @@ def ask_app() -> dict:
     return {"api_id": api_id, "api_hash": api_hash}
 
 
+def previous_config() -> Path:
+    return CONFIG.with_suffix(".previous")
+
+
+def keep_previous(new: dict) -> None:
+    """Before other settings replace working ones, keep a copy so `setup --previous` can bring them back."""
+    try:
+        old = json.loads(CONFIG.read_text("utf-8"))
+        if "channel" in old and (old["channel"], old.get("api_id")) != (new.get("channel"), new.get("api_id")):
+            shutil.copyfile(CONFIG, previous_config())
+    except (OSError, ValueError, TypeError):
+        pass                 # nothing worth keeping
+
+
+def swap_previous() -> None:
+    """Go back to the settings from before the last change. Doing it twice changes nothing."""
+    if not previous_config().exists():
+        raise VaultError("There are no earlier Telegram settings on this computer. Run: python modelvault.py setup")
+    aside = CONFIG.with_suffix(".new")
+    if CONFIG.exists():
+        os.replace(CONFIG, aside)
+    os.replace(previous_config(), CONFIG)
+    if aside.exists():
+        os.replace(aside, previous_config())
+    print("The earlier Telegram settings are back. To test them: python modelvault.py doctor")
+
+
 def save_config(cfg: dict) -> None:
     if os.name == "nt":
         secret = base64.b64encode(dpapi("Protect", cfg["api_hash"].encode())).decode()
         cfg = {**cfg, "api_hash": f"dpapi:{secret}"}
+    keep_previous(cfg)
     fresh = CONFIG.with_suffix(".new")
     fresh.write_text(json.dumps(cfg), "utf-8")
     os.replace(fresh, CONFIG)
@@ -897,6 +962,8 @@ async def use_channel(client, app: dict, channel: int) -> None:
 
 def cmd_setup(args):
     HOME.mkdir(parents=True, exist_ok=True)
+    if args.previous:
+        return swap_previous()
     if args.github:
         return later("mv_setup_github", "cmd_github_page")(args)
     return later("mv_setup", "cmd_setup_page")(args) if args.web else setup_in_terminal()
@@ -1114,6 +1181,8 @@ async def cmd_archive(args) -> None:
                 [{"path": f["path"], "size": f["size"], "sha256": f["sha256"],
                   "git_sha1": f["git_sha1"], "part_size": PART_SIZE} for f in chosen],
                 created_at=stamp)
+        import mv_details
+        mv_details.save(db, info["repo"], info["commit"], info.get("details", {}))
     files = model_files(db, m["id"])
     if mc.snapshot_for_model(db, m["id"]) is None:
         with db:
@@ -1180,6 +1249,8 @@ async def cmd_archive(args) -> None:
             mc.seal_snapshot(db, m["id"])
         await post_manifest(client, db, m)
         log_event(db, m["id"], "archived")
+        import mv_details
+        await mv_details.from_hub(db, m)       # the model card too, because the page can disappear
         print(f"\nStored as number {m['id']}: {human(progress.total - already)} sent in this run, "
               "and every part is in the channel at the right size.")
         print(f"For a full check (downloads it all again): python modelvault.py verify {m['id']}")
@@ -1270,6 +1341,8 @@ async def cmd_verify(args) -> None:
                         whole.update(data)
                 except DamagedError:
                     failure_summary = "part hash mismatch"
+                    with db:
+                        mc.note_part_problem(db, archive_id, f["path"], p["idx"], "changed")
                     raise
                 checked_parts += 1
                 checked_bytes += p["size"]
@@ -1304,6 +1377,8 @@ async def cmd_verify(args) -> None:
         started_at=started_at, finished_at=finished_at)
     if result == "passed":
         progress.finish()
+        with db:
+            mc.fix_part_problems(db, archive_id)
         log_event(db, m["id"], "verified")
         print(f"Verified. All {len(files)} files match the originals from Hugging Face.")
         return
@@ -1416,9 +1491,9 @@ async def cmd_restore(args) -> None:
     print(f"Restored to {folder}. Every file matches the original.")
 
 
-def cmd_import(args) -> None:
+def import_manifest(source: Path) -> str:
+    """Add one manifest file to the catalogue. Returns what to say about it."""
     try:
-        source = Path(args.manifest)
         if source.stat().st_size > mc.MAX_MANIFEST_BYTES:
             raise VaultError("That manifest is too large to be a ModelVault manifest.")
         doc = mc.parse_manifest_bytes(source.read_bytes())
@@ -1433,10 +1508,33 @@ def cmd_import(args) -> None:
         log_event(db, model_id, "imported", "from its manifest")
         db.close()
     except sqlite3.IntegrityError:
-        raise VaultError("That model is already in the catalogue.")
+        raise AlreadyThere("That model is already in the catalogue.")
     except (OSError, ValueError, KeyError, TypeError, AssertionError):
         raise VaultError("That isn't a ModelVault manifest file.")
-    print(f"Added {info['repo']} as number {model_id}.")
+    return f"Added {info['repo']} as number {model_id}."
+
+
+def cmd_import(args) -> int:
+    source = Path(args.manifest)
+    if not source.is_dir():
+        print(import_manifest(source))
+        return 0
+    files = sorted(source.glob("*.json"))      # a recovery kit
+    if not files:
+        raise VaultError("There are no ModelVault manifests in that folder.")
+    added = problems = 0
+    for file in files:
+        try:
+            print(f"  {import_manifest(file)}")
+            added += 1
+        except AlreadyThere:
+            pass
+        except VaultError as e:
+            problems += 1
+            print(f"  {shown(file.name)}: {e}")
+    print(f"Added {added} of {len(files)}. " + (f"{problems} couldn't be read." if problems else
+                                               "The rest were already in the catalogue." if added < len(files) else ""))
+    return 1 if problems else 0
 
 
 # ---------------------------------------------------------------- start
@@ -1453,6 +1551,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("setup")
     s.add_argument("--web", action="store_true", help="answer the questions on a page in the browser")
     s.add_argument("--github", action="store_true", help="choose the public GitHub repo for `publish`, on a page in the browser")
+    s.add_argument("--previous", action="store_true", help="go back to the Telegram settings from before the last change")
     s.set_defaults(run=cmd_setup)
     s = sub.add_parser("selftest")
     s.add_argument("--mb", type=int, default=100, help="size of the dummy file (default 100)")
@@ -1501,6 +1600,24 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("check")
     s.add_argument("model", nargs="?", help="one model, or leave out for all")
     s.set_defaults(run=later("mv_watch", "cmd_check"))
+    s = sub.add_parser("enrich")
+    s.add_argument("model", nargs="?", help="one model, or leave out for every model without details")
+    s.set_defaults(run=later("mv_details", "cmd_enrich"))
+    s = sub.add_parser("scan")
+    s.add_argument("model", nargs="?", help="one model, or leave out for all")
+    s.set_defaults(run=later("mv_health", "cmd_scan"))
+    sub.add_parser("health").set_defaults(run=later("mv_health", "cmd_health"))
+    s = sub.add_parser("kit")
+    s.add_argument("folder", help="where to put the recovery kit, ideally on another drive")
+    s.set_defaults(run=later("mv_health", "cmd_kit"))
+    sub.add_parser("doctor").set_defaults(run=later("mv_health", "cmd_doctor"))
+    s = sub.add_parser("versions")
+    s.add_argument("model")
+    s.set_defaults(run=later("mv_versions", "cmd_versions"))
+    s = sub.add_parser("compare")
+    s.add_argument("first")
+    s.add_argument("second")
+    s.set_defaults(run=later("mv_versions", "cmd_compare"))
     s = sub.add_parser("history")
     s.add_argument("model")
     s.set_defaults(run=later("mv_watch", "cmd_history"))
@@ -1520,8 +1637,11 @@ def build_parser() -> argparse.ArgumentParser:
         s.set_defaults(run=later("mv_search", "cmd_mark"))
     sub.add_parser("marks").set_defaults(run=later("mv_search", "cmd_marks"))
     s = sub.add_parser("web")
-    s.add_argument("--port", type=int, choices=range(1024, 65536), default=8377, metavar="PORT")
+    s.add_argument("--port", type=int, choices=range(1024, 65536), metavar="PORT",
+                   help="default: 8377, or the next free one")
+    s.add_argument("--idle", action="store_true", help="close by itself after 15 minutes without use")
     s.add_argument("--no-browser", action="store_true", help="only print the link")
+    s.add_argument("--desktop", action="store_true", help="open the other layout, from the local-web folder")
     s.set_defaults(run=later("mv_web", "cmd_web"))
     s = sub.add_parser("connect")
     s.add_argument("site", nargs="?", help="the address of your ModelVault website")
@@ -1546,7 +1666,8 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {"setup", "selftest", "archive", "list", "verify", "restore", "import",
             "check", "history", "repair", "search", "mark", "unmark", "marks",
             "export", "mirror", "copies", "web", "connect", "open", "schedule", "sync",
-            "publish", "unpublish", "published"}
+            "publish", "unpublish", "published", "enrich", "scan", "health", "kit", "doctor",
+            "versions", "compare"}
 
 
 def main(argv: list[str] | None = None) -> int:

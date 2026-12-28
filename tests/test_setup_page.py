@@ -305,6 +305,7 @@ def test_the_website_cannot_open_setup_once_telegram_is_connected(vault, monkeyp
     assert started == [("setup", "--web")]
 
     started.clear()
+    mv.SESSION.with_name(mv.SESSION.name + ".session").touch()
     site = object.__new__(mv_connect.SiteHandler)
     site.path = "/api/setup"
     with pytest.raises(mv_web.Refused) as refused:

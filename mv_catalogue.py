@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 UUID_GLOB = (
     "[0-9a-f]" * 8 + "-" + "[0-9a-f]" * 4 + "-" + "[0-9a-f]" * 4 + "-"
@@ -63,10 +63,10 @@ def _sha_check(col: str, size: int = 64, nullable: bool = True) -> str:
     return f"({col} IS NULL OR {core})" if nullable else core
 
 
-def _vault_error(message: str) -> Exception:
+def _vault_error(message: str, kind: str = "VaultError") -> Exception:
     try:
         import modelvault
-        return modelvault.VaultError(message)
+        return getattr(modelvault, kind)(message)
     except Exception:
         return RuntimeError(message)
 
@@ -241,7 +241,84 @@ def write_v1_snapshot(db, m) -> None:
              f["git_sha1"], f["part_size"], len(stored), parts_digest(stored) if complete else None))
 
 
-MIGRATIONS = [(1, "catalogue_foundation", _migrate_1)]
+UPSTREAM_STATES = ("available", "changed", "gated", "missing_or_private", "disabled", "rate_limited",
+                   "network_error", "unknown")
+JOB_STATES = ("queued", "running", "done", "failed", "cancelled", "interrupted", "skipped")
+PART_PROBLEMS = ("missing", "wrong_size", "changed")
+
+
+def _one_of(col: str, values) -> str:
+    return f"{col} IN ({', '.join(repr(v) for v in values)})"
+
+
+def _version_2_ddl() -> list[str]:
+    return [
+        # What a model said about itself at one version. A row is never changed, so a later
+        # answer from Hugging Face is kept beside the earlier one.
+        f"""CREATE TABLE metadata_snapshots(
+  id INTEGER PRIMARY KEY, repo TEXT NOT NULL, commit_id TEXT NOT NULL,
+  source TEXT NOT NULL CHECK({_one_of("source", ("huggingface", "archive"))}),
+  format INTEGER NOT NULL DEFAULT 1, facts TEXT NOT NULL, card TEXT,
+  content_sha256 TEXT NOT NULL, captured_at TEXT NOT NULL,
+  UNIQUE(repo, commit_id, source, content_sha256),
+  CHECK({_sha_check('content_sha256', nullable=False)}))""",
+        f"""CREATE TABLE upstream_checks(
+  id INTEGER PRIMARY KEY, repo TEXT NOT NULL, commit_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK({_one_of("state", UPSTREAM_STATES)}),
+  latest_commit TEXT, renamed_to TEXT, detail TEXT, checked_at TEXT NOT NULL)""",
+        "CREATE INDEX upstream_checks_repo ON upstream_checks(repo, commit_id, id)",
+        f"""CREATE TABLE part_problems(
+  archive_id TEXT NOT NULL REFERENCES archive_snapshots(archive_id) ON DELETE CASCADE,
+  path TEXT NOT NULL, idx INTEGER NOT NULL,
+  problem TEXT NOT NULL CHECK({_one_of("problem", PART_PROBLEMS)}),
+  found_at TEXT NOT NULL, fixed_at TEXT,
+  PRIMARY KEY(archive_id, path, idx, found_at))""",
+        # When every part was last looked up in the channel without downloading it.
+        f"""CREATE TABLE part_scans(
+  id INTEGER PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archive_snapshots(archive_id) ON DELETE CASCADE,
+  parts INTEGER NOT NULL, problems INTEGER NOT NULL, scanned_at TEXT NOT NULL)""",
+        "CREATE INDEX part_scans_archive ON part_scans(archive_id, id)",
+        f"""CREATE TABLE jobs(
+  id INTEGER PRIMARY KEY, action TEXT NOT NULL, title TEXT NOT NULL, model_id INTEGER, repo TEXT,
+  argv TEXT NOT NULL, same_as TEXT NOT NULL, origin TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued' CHECK({_one_of("state", JOB_STATES)}),
+  after_job INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+  retry_of INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+  cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0, 1)),
+  progress TEXT, message TEXT NOT NULL DEFAULT '', log TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT)""",
+        "CREATE INDEX jobs_state ON jobs(state, id)",
+        # Two of the same can't wait or run at once, even if two pages ask in the same moment.
+        "CREATE UNIQUE INDEX jobs_one_of_each ON jobs(same_as) WHERE state IN ('queued', 'running')",
+    ]
+
+
+def metadata_sha256(facts: dict, card: str | None) -> str:
+    return canonical_sha256({"facts": facts, "card": card})
+
+
+def _migrate_2(db: sqlite3.Connection, _baseline_schema: str) -> None:
+    for statement in _version_2_ddl():
+        db.execute(statement)
+    # Unreleased versions kept model details in a table of their own.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='details'").fetchone():
+        for row in db.execute("SELECT repo, commit_id, facts, at FROM details").fetchall():
+            facts = json.loads(row["facts"])
+            db.execute("INSERT INTO metadata_snapshots(repo, commit_id, source, facts, content_sha256, captured_at) "
+                       "VALUES(?,?,'huggingface',?,?,?)",
+                       (row["repo"], row["commit_id"], json.dumps(facts), metadata_sha256(facts, None), row["at"]))
+        db.execute("DROP TABLE details")
+    # Keep what earlier checks found. They only knew these four answers.
+    known = {"live": "available", "changed": "changed", "gone": "missing_or_private", "unknown": "unknown"}
+    for row in db.execute("SELECT m.repo, m.commit_id, e.kind, e.detail, e.at FROM events e "
+                          "JOIN models m ON m.id = e.model_id "
+                          "WHERE e.kind IN ('live', 'changed', 'gone', 'unknown') ORDER BY e.id").fetchall():
+        db.execute("INSERT INTO upstream_checks(repo, commit_id, state, detail, checked_at) VALUES(?,?,?,?,?)",
+                   (row["repo"], row["commit_id"], known[row["kind"]], row["detail"], row["at"]))
+
+
+MIGRATIONS = [(1, "catalogue_foundation", _migrate_1), (2, "details_checks_and_transfers", _migrate_2)]
 
 
 # ---------------------------------------------------------------- migration runner
@@ -282,6 +359,9 @@ def _apply_migration(db: sqlite3.Connection, version: int, name: str, func,
     try:
         db.execute("BEGIN IMMEDIATE")
         try:
+            if db.execute("PRAGMA user_version").fetchone()[0] >= version:
+                db.execute("ROLLBACK")      # another ModelVault window upgraded it a moment ago
+                return
             func(db, baseline_schema)
             db.execute(f"PRAGMA user_version = {int(version)}")
             db.execute("INSERT INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
@@ -345,7 +425,7 @@ def ensure_schema(db_file, baseline_schema: str | None = None) -> sqlite3.Connec
 # ---------------------------------------------------------------- manifest validation
 
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
-TOOL_VERSION = "modelvault 1.3.0"      # the same as VERSION in installer/build.py
+TOOL_VERSION = "modelvault 1.4.0"      # the same as VERSION in installer/build.py
 EMPTY_FILE_SHA256 = hashlib.sha256(b"").hexdigest()
 VERIFICATION_FAILURE_SUMMARIES = frozenset({
     "part missing",
@@ -1098,7 +1178,7 @@ def import_v1_manifest(db, info: dict) -> int:
     created = info["created_at"]
     if db.execute("SELECT 1 FROM models WHERE repo=? AND commit_id=? AND channel=?",
                   (repo, revision, channel)).fetchone():
-        raise _vault_error("That model is already in the catalogue.")
+        raise _vault_error("That model is already in the catalogue.", "AlreadyThere")
     model_id = model_row(db, info)
     messages = {(f["path"], p["idx"]): p["message_id"]
                 for f in info["files"] for p in f["parts"]}
@@ -1124,7 +1204,7 @@ def import_v2_manifest(db, info: dict, model_id: int | None = None) -> int:
         if existing_hash is None and latest is not None:
             existing_hash = latest["manifest_sha256"]
         if existing_hash == manifest_sha and existing["inventory_sha256"] == inventory:
-            raise _vault_error("That model is already in the catalogue.")
+            raise _vault_error("That model is already in the catalogue.", "AlreadyThere")
         raise _vault_error("That manifest conflicts with an archive already in the catalogue.")
     repo, revision = info["repo"], info["revision"]
     license_, channel = info["license"], info["channel"]
@@ -1318,6 +1398,16 @@ def local_device_id(db) -> str:
     return _require_uuid(row["value"], "The local device id")
 
 
+def remember(db, key: str, value: str) -> None:
+    """Keep one small fact about this computer, like when it last read the channel."""
+    db.execute("INSERT OR REPLACE INTO local_identity(key, value, created_at) VALUES(?,?,?)", (key, value, _now()))
+
+
+def recall(db, key: str) -> str | None:
+    row = db.execute("SELECT value FROM local_identity WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
 def mark_model_damaged(db, model_id: int) -> str | None:
     """Mark a model/snapshot damaged and clear both verification caches."""
     snap = snapshot_for_model(db, model_id)
@@ -1328,6 +1418,18 @@ def mark_model_damaged(db, model_id: int) -> str | None:
     db.execute("UPDATE archive_snapshots SET state='damaged', last_verified_at=NULL "
                "WHERE archive_id=?", (archive_id,))
     return archive_id
+
+
+def note_part_problem(db, archive_id: str, path: str, idx: int, problem: str) -> None:
+    """Remember a bad part until it is repaired. Finding it again isn't a second problem."""
+    if not db.execute("SELECT 1 FROM part_problems WHERE archive_id=? AND path=? AND idx=? AND fixed_at IS NULL",
+                      (archive_id, path, idx)).fetchone():
+        db.execute("INSERT OR IGNORE INTO part_problems(archive_id, path, idx, problem, found_at) VALUES(?,?,?,?,?)",
+                   (archive_id, path, idx, problem, _now()))
+
+
+def fix_part_problems(db, archive_id: str) -> None:
+    db.execute("UPDATE part_problems SET fixed_at=? WHERE archive_id=? AND fixed_at IS NULL", (_now(), archive_id))
 
 
 def _check_verification_record_payload(payload) -> dict:

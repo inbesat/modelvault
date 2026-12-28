@@ -1,5 +1,10 @@
 # ModelVault — Unified Integration Status & Collaboration Guide
 
+> **After merging into `main` (1.4.0, 28 December 2026).** `main` uses `web/` as the default interface for both the
+> website and the local page (`python modelvault.py web`), and also keeps `local-web/` under
+> `python modelvault.py web --desktop`, served by the isolated `LocalDesktopHandler`. Both layouts start work through
+> the shared `mv_jobs.Queue` transfer queue. Everything below describes the pull request branch as it was before that merge.
+
 **Integration branch:** `integration/modelvault-unified`  
 **Isolated integration checkout:** `C:\Users\Laptop\Projects\ModelVault-Unified`  
 **Original OpenCode working tree:** Preserved untouched at `C:\Users\Laptop\Projects\ModelVault-App`  
@@ -21,6 +26,7 @@
 - OpenCode's 10 uncommitted E0 documentation files did not overlap any file modified in `5cbc340..07e142c` and were preserved verbatim in commit `d06224e`.
 - **Three-Tier Frontend & Publishing Separation Preserved vs `origin/main` (`07e142c`):**
   1. **`public-site/`** (introduced in `b53377e` / `v1.3.0`, live at `https://open-model-downloads.vercel.app/`), `mv_publish.py`, and `mv_setup_github.py` — strictly unmodified.
+  1. **`public-site/`** (introduced in `b53377e` / `v1.3.0`), `mv_publish.py`, and `mv_setup_github.py` — strictly unmodified.
   2. **`web/`** (`web/vercel.json`, `web/app.js`, `web/search.js`, `web/index.html`, `web/app.css` for Connect-to-PC and legacy fallback `mv_web.Handler`), `mv_connect.py`, and `setup-page/` — strictly unmodified (`mv_web.FILES` and `mv_web.GETS` untouched).
   3. **`local-web/`** (private desktop/admin UI) — isolated under standalone `mv_web.LocalDesktopHandler`.
 
@@ -31,6 +37,7 @@
 - **`mv_web.py` (`620b664`, `41be28a`, `0a9ee62`)**
   - Kept `mv_web.FILES`, `mv_web.GETS`, and `mv_web.Handler` unchanged (`Handler.act` reads an independent `_LEGACY_POSTS = dict(LOCAL_POSTS)` copy) so `mv_connect.SiteHandler` (`mv_connect.py`) and `mv_setup.SetupHandler` (`mv_setup.py`) inherit zero new private routes or files.
   - Added an independent `LocalDesktopHandler(_LoopbackHandler)` (not a subclass of `mv_web.Handler`, with no `act()` method) and `make_local_server(port)` used by `cmd_web` and `tests/local_web_demo_server.py`, while leaving `make_server(port)` defaulting to `Handler`.
+  - Added an independent `LocalDesktopHandler(_LoopbackHandler)` (not a subclass of `mv_web.Handler`, with no `act()` method) and `make_local_server(port)` used by `web --desktop` and `tests/local_web_demo_server.py`. Plain `web` still opens the page in `web/`, while leaving `make_server(port)` defaulting to `Handler`.
   - Scoped `LOCAL_FILES` (`local-web/` + `/search.js` alias to `web/search.js`), explicit `LOCAL_GETS` (`/api/local/vault`, `/api/local/model`, `/api/local/outbox`, `/api/inspect`, `/api/evidence`, `/api/card`, `/api/publishing`, `/api/job`), and separate `LOCAL_POSTS` (`/api/jobs`, `/api/job/stop`, `/api/mark`, `/api/setup`, `/api/github`) exclusively to `LocalDesktopHandler`, enforced with `127.0.0.1` loopback, `X-ModelVault-Token`, `Host`/`Origin`/`Sec-Fetch-Site` checks, and `is_relative_to()` static-file root confinement.
 - **`local-web/` (new private desktop UI)**
   - `index.html`, `icon.svg`, `styles/tokens.css`, `styles/app.css`
@@ -50,7 +57,7 @@
 
 ### Option A — Real CLI Web UI (your own local setup/vault)
 ```powershell
-python modelvault.py web
+python modelvault.py web --desktop
 ```
 Opens `http://127.0.0.1:8377/#token=...` automatically.
 

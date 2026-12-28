@@ -1,12 +1,12 @@
 import asyncio
 import json
-import os
 import random
 import socket
-import tempfile
 from types import SimpleNamespace
 
-os.environ["MODELVAULT_HOME"] = tempfile.mkdtemp(prefix="modelvault-tests-")
+import isolated
+
+isolated.new_home("tests")      # before modelvault is loaded
 
 import pytest
 
@@ -37,6 +37,7 @@ def vault(tmp_path, monkeypatch):
     """A connected vault with small parts, a fake channel and a fake hub."""
     home, tg, hub, github = tmp_path / "home", FakeTelegram(), FakeHub(), FakeGitHub()
     home.mkdir()
+    isolated.check(home)
     monkeypatch.setattr(mv, "HOME", home)
     monkeypatch.setattr(mv, "CONFIG", home / "config.json")
     monkeypatch.setattr(mv, "DB_FILE", home / "vault.db")

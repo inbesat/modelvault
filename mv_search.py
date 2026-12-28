@@ -68,10 +68,10 @@ def label_model(repo: str, tags: list[str], card: str | None) -> tuple[str, list
     return "unclear", ["no model card to read" if card is None else "nothing about abliteration was found"]
 
 
-async def read_card(http, repo: str) -> str | None:
+async def read_card(http, repo: str, revision: str | None = None) -> str | None:
     """The start of a model card, or None if there isn't a readable one."""
     try:
-        async with http.stream("GET", mv.hf_hub_url(repo, "README.md"),
+        async with http.stream("GET", mv.hf_hub_url(repo, "README.md", revision=revision),
                                headers={"Range": f"bytes=0-{CARD_LIMIT - 1}"}) as r:
             if r.status_code not in (200, 206):
                 return None
