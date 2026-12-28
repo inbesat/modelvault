@@ -1,10 +1,9 @@
 # ModelVault — Unified Integration Status & Collaboration Guide
 
-> **After merging into `feature/platform-upgrade` (28 December 2026).** `main` had meanwhile given `web/` a new layout
-> that serves both the website and the local page. So that ModelVault has one interface to maintain, `local-web/`, its
-> demo server and `LOCAL_FILES` were left out of the merge. Their ideas live on in `web/`: verification history, the
-> outbox with this PC's id, exact manifest hashes, and the sync dashboard. The commits stay in the history under their
-> author's name, so the original can be read with `git show 620b664`. Everything below describes the branch as it was.
+> **After merging into `main` (1.4.0, 28 December 2026).** `main` uses `web/` as the default interface for both the
+> website and the local page (`python modelvault.py web`), and also keeps `local-web/` under
+> `python modelvault.py web --desktop`, served by the isolated `LocalDesktopHandler`. Both layouts start work through
+> the shared `mv_jobs.Queue` transfer queue. Everything below describes the pull request branch as it was before that merge.
 
 **Integration branch:** `integration/modelvault-unified`  
 **Isolated integration checkout:** `C:\Users\Laptop\Projects\ModelVault-Unified`  

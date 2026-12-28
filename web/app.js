@@ -156,6 +156,8 @@ function tellBusy(note) {
       ? "so anything you start now waits its turn." : "so wait for this to finish or stop it at the bottom of the page."}`;
 }
 
+let jobRetry = null;     // { key: "id:state", label: "Resume" | "Try again" | null }
+
 function showJob() {
   const box = byId("job");
   const listed = can("queue") && location.hash.startsWith("#/transfers");      // that page shows it already
@@ -163,10 +165,15 @@ function showJob() {
   box.hidden = !job || dismissed || listed;
   if (box.hidden) return;
   const running = job.state === "running";
+  const key = `${job.id}:${job.state}`;
+  const retryLabel = !running && jobRetry && jobRetry.key === key ? jobRetry.label : null;
   const p = job.progress;
   const percent = job.state === "done" ? 100 : p ? Math.min(100, (100 * p.done) / p.total) : 0;
   byId("job-title").textContent = job.title;
   byId("job-stop").hidden = !running;
+  const retry = byId("job-retry");
+  retry.hidden = !retryLabel;
+  if (retryLabel) retry.textContent = retryLabel;
   byId("job-close").hidden = running;
   byId("job-bar").hidden = !p || !(running || job.state === "done");
   byId("job-bar").setAttribute("aria-valuenow", percent.toFixed(0));
@@ -181,6 +188,27 @@ function showJob() {
   byId("job-log").textContent = job.log.join("\n");
 }
 
+async function checkJobRetry() {
+  if (!can("queue") || !job || !["stopped", "failed"].includes(job.state)) {
+    jobRetry = null;
+    return;
+  }
+  const key = `${job.id}:${job.state}`;
+  if (jobRetry && jobRetry.key === key) return;
+  jobRetry = { key, label: null };
+  try {
+    const row = await api(`/api/queue/job?id=${job.id}`);
+    if (!job || `${job.id}:${job.state}` !== key) return;
+    jobRetry = {
+      key,
+      label: mayRetry(row) ? (["cancelled", "interrupted"].includes(row.state) ? "Resume" : "Try again") : null,
+    };
+  } catch {
+    if (job && `${job.id}:${job.state}` === key) jobRetry = { key, label: null };
+  }
+  showJob();
+}
+
 // Drawing the page again would throw away what someone is choosing or typing.
 const filling = () => /^#\/(add|pc)/.test(location.hash)
   || (view.contains(document.activeElement) && document.activeElement.matches("input, select"));
@@ -192,6 +220,7 @@ async function followJob() {
   try {
     job = (await api("/api/job")).job;
     showJob();
+    checkJobRetry();
   } catch (e) {
     if (e instanceof NotConnected) lost();
     if (before === "running") {
@@ -247,6 +276,26 @@ byId("job-stop").addEventListener("click", async (e) => {
   }
   e.target.disabled = false;
   followJob();
+});
+
+byId("job-retry").addEventListener("click", async (e) => {
+  if (!job) return;
+  const button = e.target;
+  const state = byId("job-state");
+  button.disabled = true;
+  state.className = "";
+  state.textContent = SITE ? "If this needs your yes, ModelVault is asking on this PC." : "Starting...";
+  try {
+    await api("/api/queue/retry", { id: job.id });
+    dismissed = false;
+    jobRetry = null;
+    await followJob();
+  } catch (problem) {
+    state.className = "bad";
+    state.textContent = problem.message;
+  } finally {
+    button.disabled = false;
+  }
 });
 
 byId("job-close").addEventListener("click", () => {

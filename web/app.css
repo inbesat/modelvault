@@ -180,6 +180,7 @@ h1 + .panel { margin: 1.25rem 0; }
 .job-head { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }
 .job-head p { margin: 0.1rem 0 0; max-width: none; }
 .job-head > div { min-width: 0; }
+.job-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; flex: none; justify-content: end; }
 .bar { height: 0.75rem; border: 1px solid var(--edge); margin: 0.6rem 0 0; }
 .bar div { height: 100%; width: 0; background: var(--accent); }
 @media (prefers-reduced-motion: no-preference) { .bar div { transition: width 0.8s linear; } }
