@@ -35,7 +35,7 @@ def check(browser):
         url = urlsplit(req.url)
         if url.hostname == "vault.example":
             name = url.path.lstrip("/") or "index.html"
-            assert name in ("index.html", "app.js", "pages.js", "search.js", "icon.svg", "app.css")
+            assert name in ("index.html", "app.js", "pages.js", "search.js", "icon.svg", "app.css", "theme.js")
             if name == "app.js":
                 script = (WEB / name).read_text("utf-8").replace("modelvault://", "about:blank#")
                 return route.fulfill(body=script, content_type="application/javascript")

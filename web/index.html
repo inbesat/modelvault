@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>ModelVault</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/app.css">
   <script src="/search.js" defer></script>
   <script src="/pages.js" defer></script>
@@ -13,8 +14,11 @@
 </head>
 <body class="app">
   <a class="skip" href="#view" id="skip">Skip to content</a>
-  <header>
-    <a class="name" href="#/"><img src="/icon.svg" width="22" height="22" alt=""><span>ModelVault</span></a>
+  <header id="app-nav">
+    <div class="rail-head">
+      <a class="name" href="#/"><img src="/icon.svg" width="22" height="22" alt=""><span>ModelVault</span></a>
+      <button type="button" class="icon mobile-only" id="nav-close" aria-label="Close navigation menu"><span aria-hidden="true">&times;</span></button>
+    </div>
     <nav aria-label="Main">
       <span class="nav-group" aria-hidden="true">This computer</span>
       <a href="#/" data-page="vault">Vault</a>
@@ -27,7 +31,7 @@
     <nav id="shelves" aria-label="Show in your vault" hidden></nav>
     <div class="sidebar-foot">
       <div class="theme-row">
-        <label for="theme-select">Theme</label>
+        <label for="theme-select">Appearance</label>
         <select id="theme-select" aria-label="Color theme">
           <option value="system">System</option>
           <option value="light">Light</option>
@@ -38,33 +42,40 @@
         <button type="button" id="disconnect">Disconnect</button></p>
     </div>
   </header>
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
   <div class="page">
-  <main id="view" tabindex="-1">
-    <noscript><p>This page needs JavaScript. Everything here also works in the terminal: python modelvault.py --help</p></noscript>
-  </main>
-  <footer>
-    <p id="about">Runs on this computer only. Transfers continue if you close the browser, but not if you close the ModelVault terminal window.</p>
-  </footer>
-  <section id="job" aria-label="Running command" hidden>
-    <div class="job-head">
-      <div><h2 id="job-title"></h2>
-        <p id="job-numbers"></p>
-        <p id="job-state" role="status"></p></div>
-      <div class="job-actions">
-        <a class="button plain" id="job-queue" href="#/transfers" hidden>Transfers</a>
-        <button type="button" id="job-stop">Stop</button>
-        <button type="button" id="job-retry" class="main" hidden>Resume Upload</button>
-        <button type="button" id="job-close" hidden>Close</button>
+    <div class="mobile-bar mobile-only">
+      <button type="button" class="icon" id="nav-open" aria-label="Open navigation menu" aria-expanded="false" aria-controls="app-nav">
+        <span class="hamburger" aria-hidden="true"></span>
+      </button>
+      <a class="name" href="#/"><img src="/icon.svg" width="20" height="20" alt=""><span>ModelVault</span></a>
+    </div>
+    <main id="view" tabindex="-1">
+      <noscript><p>This page needs JavaScript. Everything here also works in the terminal: python modelvault.py --help</p></noscript>
+    </main>
+    <footer>
+      <p id="about">Runs on this computer only. Transfers continue if you close the browser, but not if you close the ModelVault terminal window.</p>
+    </footer>
+    <section id="job" aria-label="Running command" hidden>
+      <div class="job-head">
+        <div><h2 id="job-title"></h2>
+          <p id="job-numbers"></p>
+          <p id="job-state" role="status"></p></div>
+        <div class="job-actions">
+          <a class="button plain" id="job-queue" href="#/transfers" hidden>Transfers</a>
+          <button type="button" id="job-stop">Stop</button>
+          <button type="button" id="job-retry" class="main" hidden>Resume Upload</button>
+          <button type="button" id="job-close" hidden>Close</button>
+        </div>
       </div>
-    </div>
-    <div class="bar" id="job-bar" role="progressbar" aria-labelledby="job-title" aria-valuemin="0" aria-valuemax="100">
-      <div id="job-fill"></div>
-    </div>
-    <details id="job-details">
-      <summary>What the command printed</summary>
-      <pre id="job-log" tabindex="0"></pre>
-    </details>
-  </section>
+      <div class="bar" id="job-bar" role="progressbar" aria-labelledby="job-title" aria-valuemin="0" aria-valuemax="100">
+        <div id="job-fill"></div>
+      </div>
+      <details id="job-details">
+        <summary>What the command printed</summary>
+        <pre id="job-log" tabindex="0"></pre>
+      </details>
+    </section>
   </div>
 </body>
 </html>
