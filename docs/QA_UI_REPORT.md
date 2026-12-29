@@ -43,6 +43,7 @@ python -m venv .venv
 | Unresolved console / page errors | **0** |
 | Expected demo-service noise | 5 × `400` from `/api/evidence` for mocked search repos (fake hub has no evidence rows) |
 | Horizontal overflow (`scrollWidth > innerWidth`) | **0 screens** |
+| Extra viewport sweep (1366×768, 1280×800, 768×1024 tablet, 320×640; 68 page × viewport combos across all three surfaces) | **0 overflows** |
 | WCAG text-contrast checks | **3,648 elements checked, 0 failures** (4.5:1 normal / 3:1 large; gradients skipped) |
 
 ### Screenshot coverage vs. brief
@@ -67,7 +68,7 @@ python -m venv .venv
 - **Dialogs:** native `<dialog>` via `openConfirmDialog`, with shell `inert` while open and focus return on close.
 - **Theme:** external same-origin `theme.js` in `<head>` before CSS sets `data-theme` from storage before first paint (no flash); system/light/dark selectable; strict CSP has no `unsafe-inline`.
 - **Reduced motion:** transitions/animations disabled under `prefers-reduced-motion: reduce`.
-- **Responsive:** verified 1440×900 and 390×844 in this run (and 1366×768 / 1280×800 / tablet via CSS breakpoints); dense tables scroll inside `.table-wrap`; zero horizontal overflow at all audited sizes.
+- **Responsive:** screenshots at 1440×900 and 390×844; overflow sweep verified 1366×768, 1280×800, 768×1024 tablet and 320×640 small phone across vault, categories/triage, find, model details, transfers, health, setup/settings, sync, web and public routes; dense tables scroll inside `.table-wrap`; zero horizontal overflow at every audited size.
 - **Bugs found & fixed during QA:** inline `style` attribute in `pc.js` (blocked by strict CSP → moved to `.rule-divider`); `add.js` paren imbalance; missing `.grid` rule; sidebar context/header pill/footer empty after hard-reloading a non-vault route (chrome hydration added in `app.js`).
 
 ## 5. Known limitations (unchanged by design)
