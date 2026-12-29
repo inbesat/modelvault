@@ -37,12 +37,30 @@ export function svgIcon(pathD, size = 16) {
 export const ICONS = {
   vault: "M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6zm4 4h8M8 14h5",
   find: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zm10 2-4.35-4.35",
+  transfers: "M7 16V4m0 0L3 8m4-4 4 4M17 8v12m0 0 4-4m-4 4-4-4",
+  health: "M12 3l7 3v6c0 5-3.2 8.2-7 9-3.8-.8-7-4-7-9V6l7-3zm-2.5 9.5 1.8 1.8 3.7-4.1",
+  pc: "M4 5h16v11H4zM8 20h8M12 16v4",
   shared: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18",
   sync: "M21 12a9 9 0 0 1-15.3 6.4L3 16M3 12a9 9 0 0 1 15.3-6.4L21 8",
   onboarding: "M12 15v2m-6 4h12a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2zm10-10V7a4 4 0 0 0-8 0v4",
   sheets: "M9 9h11v11H9z M5 15H4V4h11v1",
   tick: "M5 13l5 5L20 7",
 };
+
+export const CATEGORIES = [
+  ["chat", "Chat"],
+  ["coding", "Coding"],
+  ["vision", "Vision"],
+  ["image", "Image and video"],
+  ["audio", "Audio"],
+  ["embeddings", "Embeddings"],
+  ["other", "Other"],
+];
+export const CATEGORY_KINDS = [...CATEGORIES, ["uncensored", "Uncensored"], ["none", "Not sorted yet"]];
+
+export function categoryLabel(key) {
+  return CATEGORY_KINDS.find(([k]) => k === key)?.[1] || "";
+}
 
 export function humanBytes(n) {
   if (n === null || n === undefined) return "Unknown";
@@ -63,6 +81,15 @@ export function shortDate(iso) {
   }
 }
 
+export function dayDate(iso) {
+  if (!iso) return "Unknown";
+  try {
+    return new Date(iso).toLocaleDateString(undefined, { dateStyle: "medium" });
+  } catch {
+    return String(iso);
+  }
+}
+
 export function shortHash(value, n = 10) {
   if (!value) return "Unknown";
   return `${String(value).slice(0, n)}…`;
@@ -74,6 +101,18 @@ export function countLabel(n, one, many) {
 
 export function badge(text, tone = "neutral") {
   return h("span", { class: `badge ${tone}` }, text);
+}
+
+export function splitRepoTitle(repo) {
+  const idx = String(repo).indexOf("/");
+  if (idx === -1) return [repo];
+  return [h("span", { class: "model-owner" }, `${repo.slice(0, idx + 1)}`), repo.slice(idx + 1)];
+}
+
+export function withInviteLinks(text) {
+  return String(text || "").split(/(https:\/\/t\.me\/\+[\w-]+)/).map((part, i) => (
+    i % 2 ? h("a", { href: part, target: "_blank", rel: "noopener noreferrer" }, part) : part
+  ));
 }
 
 export function archiveStateBadge(status) {
@@ -138,7 +177,11 @@ export function openConfirmDialog({ title, description, confirmLabel = "Confirm"
   const dialog = document.getElementById("confirm-dialog");
   if (!dialog) return;
   const trigger = document.activeElement;
+  const regions = ["app-shell", "toast-region"].map((id) => document.getElementById(id)).filter(Boolean);
+  const prior = regions.map((el) => Boolean(el.inert));
+
   const close = () => {
+    regions.forEach((el, idx) => { el.inert = prior[idx]; });
     if (dialog.open) dialog.close();
     if (trigger && typeof trigger.focus === "function") trigger.focus();
   };
@@ -165,19 +208,54 @@ export function openConfirmDialog({ title, description, confirmLabel = "Confirm"
   dialog.onclick = (e) => {
     if (e.target === dialog) close();
   };
+  regions.forEach((el) => { el.inert = true; });
   dialog.showModal();
 }
 
 export function formatProgressNumbers(p) {
   if (!p) return "";
-  const pct = Math.min(100, (100 * p.done) / p.total).toFixed(1);
+  const pct = p.total > 0 ? Math.max(0, Math.min(100, (100 * p.done) / p.total)).toFixed(1) : "0.0";
+  if (p.unit === "items") {
+    const stage = [p.label, p.stage].filter(Boolean).join(" · ");
+    return `${stage ? `${stage} · ` : ""}${pct}% · ${p.done} of ${p.total} items`;
+  }
   let leftText = "";
-  if (p.speed >= 20_000) {
+  if (p.speed >= 20_000 && p.done < p.total) {
     const minutes = Math.ceil(p.left / 60);
     const left = minutes < 90 ? `${minutes} min` : `${(minutes / 60).toFixed(1)} hours`;
     leftText = ` at ${humanBytes(p.speed)}/s, about ${left} left`;
   }
-  return `${pct}%, ${humanBytes(p.done)} of ${humanBytes(p.total)}${leftText}`;
+  const stage = [p.label, p.stage].filter(Boolean).join(" · ");
+  return `${stage ? `${stage} · ` : ""}${pct}%, ${humanBytes(p.done)} of ${humanBytes(p.total)}${leftText}`;
+}
+
+export function retryButtonLabel(action, state) {
+  if (["archive", "continue"].includes(action)) return "Resume Upload";
+  return ["cancelled", "interrupted"].includes(state) ? "Resume" : "Try again";
+}
+
+export function categoryPicker(id, now, onChange) {
+  const options = [...(now?.category ? [] : [["", "Choose category"]]), ...CATEGORIES];
+  const sel = h("select", { id, name: id, onchange: handleChange },
+    options.map(([v, text]) => h("option", { value: v, selected: v === (now?.category || "") }, text)));
+  const field = h("div", { class: "field" }, h("label", { for: id }, "Telegram category"), sel);
+  const free = h("input", { type: "checkbox", id: `${id}-uncensored`, checked: Boolean(now?.uncensored), onchange: handleChange });
+  const tick = h("label", { class: "checkbox-inline tick-pill", for: `${id}-uncensored` }, free, "Uncensored topic");
+  function handleChange() {
+    field.dataset.unsaved = "1";
+    onChange();
+  }
+  return {
+    nodes: [field, tick],
+    clearDirty: () => { delete field.dataset.unsaved; },
+    value: () => ({ category: sel.value || null, uncensored: free.checked }),
+  };
+}
+
+export function selectField(id, label, options, value, onChange) {
+  const sel = h("select", { id, name: id, onchange: (e) => onChange(e.target.value) },
+    options.map(([v, text]) => h("option", { value: v, selected: v === value }, text)));
+  return h("div", { class: "field" }, h("label", { for: id }, label), sel);
 }
 
 export function kv(k, v) {

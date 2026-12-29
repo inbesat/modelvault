@@ -1,0 +1,489 @@
+{
+  "generated": "2026-12-29T09:53:10.807486+00:00",
+  "screens": [
+    {
+      "name": "local-dashboard-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 106,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-categories-telegram-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 47,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-find-results-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 95,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-find-compare-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 135,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-model-details-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 134,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-model-resumable-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 102,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-archive-health-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 74,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-setup-settings-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 78,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-sync-outbox-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 75,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-transfers-hold-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 46,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-transfers-running-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 43,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-transfers-stopped-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 48,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-dashboard-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 111,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-categories-telegram-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 52,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-find-results-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 100,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-model-details-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 139,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-archive-health-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 79,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-setup-settings-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 83,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-sync-outbox-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 80,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "local-transfers-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 47,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-dashboard-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 111,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-nav-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 111,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-find-results-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 100,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-transfers-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 47,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-archive-health-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 74,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-setup-settings-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 78,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-model-details-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 134,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-dashboard-light",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 111,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-local-model-details-light",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 139,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-dashboard-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 56,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-find-results-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 71,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-model-details-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 91,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-archive-health-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 39,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-setup-settings-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 44,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-dashboard-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 56,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-find-results-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 71,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-model-details-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 91,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-archive-health-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 39,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "web-setup-settings-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 44,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-web-dashboard-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 57,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-web-nav-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 57,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "public-home-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 29,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "public-models-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 48,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "public-model-details-dark",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 61,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "public-home-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 29,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "public-models-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 48,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "public-model-details-light",
+      "overflow": false,
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "contrastChecked": 61,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-public-home-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 29,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    },
+    {
+      "name": "mobile-public-models-dark",
+      "overflow": false,
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "contrastChecked": 48,
+      "contrastFailures": 0,
+      "contrastExamples": []
+    }
+  ],
+  "consoleErrors": [],
+  "expectedDemoServiceConsoleErrors": [
+    {
+      "screen": "local",
+      "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)",
+      "url": "http://127.0.0.1:57111/api/evidence?repo=studio%2FNova-7B-abliterated-GGUF",
+      "expectedDemoService": true
+    },
+    {
+      "screen": "local",
+      "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)",
+      "url": "http://127.0.0.1:57111/api/evidence?repo=studio%2FNova-7B-abliterated-GGUF",
+      "expectedDemoService": true
+    },
+    {
+      "screen": "local",
+      "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)",
+      "url": "http://127.0.0.1:57111/api/evidence?repo=studio%2FNova-7B-abliterated-GGUF",
+      "expectedDemoService": true
+    },
+    {
+      "screen": "web",
+      "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)",
+      "url": "http://127.0.0.1:8461/api/evidence?repo=studio%2FNova-7B-abliterated-GGUF",
+      "expectedDemoService": true
+    },
+    {
+      "screen": "web",
+      "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)",
+      "url": "http://127.0.0.1:8461/api/evidence?repo=studio%2FNova-7B-abliterated-GGUF",
+      "expectedDemoService": true
+    }
+  ],
+  "failures": [],
+  "summary": {
+    "screenshots": 49,
+    "consoleErrors": 0,
+    "expectedDemoServiceConsoleErrors": 5,
+    "overflowScreens": [],
+    "contrastFailures": 0,
+    "contrastChecked": 3648,
+    "contrastScreensWithFailures": []
+  }
+}

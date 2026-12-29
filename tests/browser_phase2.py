@@ -31,7 +31,7 @@ def check(browser):
         url = urlsplit(request.url)
         if url.hostname == "vault.example":
             name = url.path.lstrip("/") or "index.html"
-            assert name in ("index.html", "search.js", "pages.js", "app.js", "app.css", "icon.svg")
+            assert name in ("index.html", "search.js", "pages.js", "app.js", "app.css", "icon.svg", "theme.js")
             if name == "app.js":
                 script = (WEB / name).read_text("utf-8")
                 launch = 'location.href = `modelvault://connect?code=${token}`;'
