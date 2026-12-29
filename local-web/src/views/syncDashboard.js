@@ -11,13 +11,13 @@ export async function renderSyncDashboardView(ctx) {
       h("div", {},
         h("h1", {}, "Synchronization & Local Outbox"),
         h("p", { class: "page-subtitle" },
-          "Live telemetry from vault.db (local_identity and sync_outbox) alongside current sync boundaries.")),
-      badge("Cloud Sync: Pending E1–E6", "warn")),
+          "Multi-PC synchronization currently runs via your private Telegram channel & storage group. Supabase cloud sync remains on hold.")),
+      badge("Cloud Sync: On Hold (E1–E6)", "warn")),
 
     noticeBox({
       tone: "info",
-      title: "Cloud Synchronization is Disabled Pending Milestones E1–E6",
-      body: "No remote Supabase session or cloud push/pull worker is active. Local v2 archive and verification events are recorded safely into vault.db's sanitized sync_outbox without blocking local vault operations.",
+      title: "Supabase Cloud Sync Is On Hold Pending Milestones E1–E6",
+      body: "No remote Supabase session or background cloud worker is active. Local archive and verification facts continue writing cleanly into vault.db's sanitized sync_outbox foundation without affecting local or Telegram operations.",
       actions: [
         data.telegram_connected && ctx.starterButton("Sync Telegram channel now", { action: "sync" }, syncErrors, true),
         h("a", { class: "btn sm", href: "#/vault" }, "Open Local Vault"),
@@ -27,28 +27,28 @@ export async function renderSyncDashboardView(ctx) {
     syncErrors,
 
     h("div", { class: "stat-grid" },
-      stat("Outbox pending", c.pending || 0, "Sanitized local rows awaiting future E3 worker"),
-      stat("Outbox done", c.done || 0, "Published rows"),
-      stat("Outbox dead", c.dead || 0, "Conflict/rejected rows"),
-      stat("Local snapshots", c.v2_archives || 0, `${c.legacy_v1_archives || 0} legacy v1 (local-only in E)`)),
+      stat("Telegram Channel Sync", data.telegram_connected ? "Ready" : "Not setup", "Active multi-PC sync path"),
+      stat("Outbox Queued", c.pending || 0, "Sanitized local events held offline"),
+      stat("Outbox Published", c.done || 0, "Synced to cloud"),
+      stat("Manifest v2 Snapshots", c.v2_archives || 0, `${c.legacy_v1_archives || 0} legacy v1 archives`)),
 
     h("div", { class: "panel mb-3" },
       h("div", { class: "section-head" },
-        h("h2", {}, "Local Identity & Sync Boundary"),
-        badge("Read-only inspection", "neutral")),
+        h("h2", {}, "Sync Boundary & Device Identity"),
+        badge("Read-only local inspection", "neutral")),
       h("div", { class: "kv-grid" },
-        kv("local_identity.device_id", data.local_device_id),
-        kv("Telegram channel connection", data.telegram_connected ? "Configured" : "Not configured"),
-        kv("Cloud Sync status", data.cloud_sync.status_label),
-        kv("Channel-based multi-PC sync", "Available (`Sync Telegram channel` / `modelvault sync`)"))),
+        kv("local_identity.device_id", shortHash(data.local_device_id, 18)),
+        kv("Telegram channel sync", data.telegram_connected ? "Configured" : "Not configured"),
+        kv("Cloud Sync contract", data.cloud_sync.status_label),
+        kv("Outbox conflicts (dead)", String(c.dead || 0)))),
 
     h("section", { class: "section" },
       h("div", { class: "section-head" },
-        h("h2", {}, `Local Outbox Queue (${(data.rows || []).length})`)),
+        h("h2", {}, `Local Outbox Log (${(data.rows || []).length})`)),
       (data.rows || []).length === 0
         ? h("div", { class: "panel" },
           h("h3", {}, "No rows in sync_outbox yet"),
-          h("p", { class: "page-subtitle" }, "Archive, import, verify, or repair a Manifest v2 model in Local Vault to inspect its sanitized outbox entry here."))
+          h("p", { class: "page-subtitle" }, "Archive, import, verify, or repair a Manifest v2 model in Local Vault to inspect its sanitized outbox record."))
         : h("div", { class: "table-wrap" },
           h("table", {},
             h("thead", {},
@@ -68,7 +68,7 @@ export async function renderSyncDashboardView(ctx) {
                       ? h("a", { href: `#/model?id=${r.local_model_id}` }, `${r.repo} @ ${r.commit_short}`)
                       : h("span", { class: "mono" }, shortHash(r.entity_id, 12))),
                   h("td", {}, badge(r.state, r.state === "done" ? "ok" : r.state === "dead" ? "bad" : "info")),
-                  h("td", { class: "mono" }, r.idempotency_key),
+                  h("td", { class: "mono" }, shortHash(r.idempotency_key, 18)),
                   h("td", { class: "td-num" }, String(r.attempts)),
                   h("td", {}, shortDate(r.created_at)))))))),
   ];
