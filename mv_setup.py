@@ -26,7 +26,8 @@ IDLE_SECONDS = 30 * 60           # finding the api_hash takes some people a whil
 FINISHED_SECONDS = 60
 PAGE = "../setup-page"           # not in web/, so login boxes can't end up on the public website
 FILES = {"/": (f"{PAGE}/setup.html", "text/html"), "/setup.js": (f"{PAGE}/setup.js", "text/javascript"),
-         "/app.css": mv_web.FILES["/app.css"], "/icon.svg": mv_web.FILES["/icon.svg"]}
+         "/app.css": mv_web.FILES["/app.css"], "/icon.svg": mv_web.FILES["/icon.svg"],
+         "/theme.js": mv_web.FILES["/theme.js"]}
 REFUSED = {
     errors.ApiIdInvalidError: "Telegram doesn't know that api_id and api_hash. Copy both again.",
     errors.PhoneNumberInvalidError: "Telegram doesn't know that phone number. Start with the country code, like +91.",

@@ -520,3 +520,55 @@ def test_local_endpoints_keep_second_copy_paths_and_tolerate_rows_without_snapsh
 def test_local_endpoints_also_require_session_token(desktop_page, path):
     assert desktop_page.raw("GET", path, token=False)[0] == 401
     assert desktop_page.raw("GET", path, headers={"Host": "evil.example"})[0] == 403
+
+
+def test_local_desktop_handler_supports_queue_health_versions_status_and_categories(desktop_stored):
+    # Queue + job detail
+    assert desktop_stored.get("/api/queue")[0] == 200
+    assert desktop_stored.get("/api/queue/job?id=1")[0] == 200
+    assert desktop_stored.get("/api/queue/unknown")[0] == 404
+    assert desktop_stored.post("/api/queue/pause", {})[0] == 200
+    assert desktop_stored.get("/api/queue")[1]["hold"]
+    assert desktop_stored.post("/api/queue/resume", {})[0] == 200
+    assert desktop_stored.get("/api/queue")[1]["hold"] is None
+
+    # Health, status, details, versions, and categories
+    assert desktop_stored.get("/api/status")[1]["telegram"]["state"] == "no_login"
+    mv.SESSION.with_name(mv.SESSION.name + ".session").touch()
+    assert desktop_stored.get("/api/status")[1]["telegram"]["state"] == "ready"
+    assert desktop_stored.get("/api/health")[1]["counts"]["all"] == 1
+    assert desktop_stored.get("/api/details?id=1")[0] == 200
+    assert len(desktop_stored.get("/api/versions?id=1")[1]["versions"]) == 1
+    assert desktop_stored.post("/api/category", {"id": 1, "category": "coding", "uncensored": True})[0] == 200
+    [m] = desktop_stored.get("/api/local/vault")[1]["models"]
+    assert (m["category"], m["uncensored"]) == ("coding", True)
+
+
+def test_theme_bootstrap_is_external_and_runs_before_stylesheets():
+    import mv_setup
+    root = ROOT.parent
+    assert mv_web.FILES["/theme.js"] == ("theme.js", "text/javascript")
+    assert mv_web.LOCAL_FILES["/theme.js"] == ("local-web", "theme.js", "text/javascript")
+    assert mv_setup.FILES["/theme.js"] is mv_web.FILES["/theme.js"]
+    cases = [
+        (root / "web" / "index.html", "theme", "/app.css"),
+        (root / "local-web" / "index.html", "mv.theme", "/styles/tokens.css"),
+        (root / "setup-page" / "setup.html", "theme", "/app.css"),
+        (root / "setup-page" / "github.html", "theme", "/app.css"),
+        (root / "public-site" / "index.html", "site.theme", "/site.css"),
+    ]
+    scripts = {"theme": root / "web" / "theme.js",
+               "mv.theme": root / "local-web" / "theme.js",
+               "site.theme": root / "public-site" / "theme.js"}
+    for page_path, key, css_href in cases:
+        html = page_path.read_text("utf-8")
+        head = html.split("</head>")[0].lower()
+        script_at = head.index('<script src="/theme.js"></script>')
+        css_at = head.index(f'<link rel="stylesheet" href="{css_href}">')
+        assert script_at < css_at, page_path
+        assert "<style" not in head and " style=" not in html.lower(), page_path
+        assert "unsafe-inline" not in html, page_path
+    for key, key_file in scripts.items():
+        text = key_file.read_text("utf-8")
+        assert f'localStorage.getItem("{key}")' in text, key_file
+        assert "data-theme" in text and "innerHTML" not in text and "eval(" not in text, key_file
