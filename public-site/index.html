@@ -10,6 +10,7 @@
   <meta property="og:description" content="Unchanged copies of openly licensed AI models. No account needed, and a checksum for every file.">
   <title>AI model downloads</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/site.css">
   <script src="/catalogue.js" defer></script>
   <script src="/home.js" defer></script>
@@ -17,8 +18,22 @@
 </head>
 <body>
   <a class="skip" href="#view" id="skip">Skip to content</a>
-  <header><div class="wide"><a class="name" id="name" href="#/">AI model downloads</a>
-    <nav aria-label="Main"><a href="#/models" id="to-models">Models</a></nav></div></header>
+  <header>
+    <div class="wide">
+      <a class="name" href="#/"><img src="/icon.svg" width="22" height="22" alt=""><span id="name">AI model downloads</span></a>
+      <div class="header-tools">
+        <nav aria-label="Main"><a href="#/models" id="to-models">Models</a></nav>
+        <div class="theme-control">
+          <label for="theme-select">Theme</label>
+          <select id="theme-select" aria-label="Color theme">
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </header>
   <main id="view" tabindex="-1">
     <noscript><p>This page needs JavaScript to show the list of models.</p></noscript>
   </main>

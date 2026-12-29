@@ -20,6 +20,25 @@ const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const day = (iso) => new Date(iso).toLocaleDateString(undefined, { dateStyle: "medium" });
 const onWindows = /win/i.test(navigator.userAgentData ? navigator.userAgentData.platform : navigator.platform);
 
+const themeSelect = byId("theme-select");
+function applySiteTheme(choice) {
+  const val = ["light", "dark"].includes(choice) ? choice : "system";
+  if (document.documentElement) {
+    if (val === "system") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", val);
+  }
+  if (themeSelect) themeSelect.value = val;
+  if (typeof onThemeChange === "function") onThemeChange();
+}
+if (themeSelect) {
+  try { applySiteTheme(localStorage.getItem("site.theme") || "system"); } catch { applySiteTheme("system"); }
+  themeSelect.addEventListener("change", (e) => {
+    const val = e.target.value;
+    applySiteTheme(val);
+    try { localStorage.setItem("site.theme", val); } catch {}
+  });
+}
+
 let config = null;
 let models = null;
 
