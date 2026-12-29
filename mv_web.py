@@ -37,13 +37,14 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "modelvault.py"
 FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript"), "/search.js": ("search.js", "text/javascript"),
-         "/pages.js": ("pages.js", "text/javascript"),
+         "/pages.js": ("pages.js", "text/javascript"), "/theme.js": ("theme.js", "text/javascript"),
          "/icon.svg": ("icon.svg", "image/svg+xml")}
 # Private desktop UI assets served exclusively on `modelvault.py web` (never exposed via mv_connect.py).
 LOCAL_FILES = {
     "/": ("local-web", "index.html", "text/html"),
     "/icon.svg": ("local-web", "icon.svg", "image/svg+xml"),
     "/search.js": ("web", "search.js", "text/javascript"),
+    "/theme.js": ("local-web", "theme.js", "text/javascript"),
     "/styles/tokens.css": ("local-web", "styles/tokens.css", "text/css"),
     "/styles/app.css": ("local-web", "styles/app.css", "text/css"),
     "/src/app.js": ("local-web", "src/app.js", "text/javascript"),
@@ -53,8 +54,9 @@ LOCAL_FILES = {
     "/src/views/find.js": ("local-web", "src/views/find.js", "text/javascript"),
     "/src/views/add.js": ("local-web", "src/views/add.js", "text/javascript"),
     "/src/views/localModel.js": ("local-web", "src/views/localModel.js", "text/javascript"),
-    "/src/views/sharedCatalogue.js": ("local-web", "src/views/sharedCatalogue.js", "text/javascript"),
-    "/src/views/syncDashboard.js": ("local-web", "src/views/syncDashboard.js", "text/javascript"),
+    "/src/views/transfers.js": ("local-web", "src/views/transfers.js", "text/javascript"),
+    "/src/views/health.js": ("local-web", "src/views/health.js", "text/javascript"),
+    "/src/views/pc.js": ("local-web", "src/views/pc.js", "text/javascript"),
     "/src/views/onboarding.js": ("local-web", "src/views/onboarding.js", "text/javascript"),
 }
 BODY_LIMIT = 100_000
@@ -479,8 +481,54 @@ LOCAL_GETS = {
     "/api/inspect": get_inspect,
     "/api/evidence": get_evidence,
     "/api/card": get_card,
+    "/api/details": get_details,
     "/api/publishing": get_publishing,
+    "/api/health": get_health,
+    "/api/versions": get_versions,
+    "/api/compare": get_compare,
+    "/api/status": get_status,
 }
+
+
+def _queue_more(handler, path: str, query: dict):
+    """Serve live queue state and per-job logs for both web handlers."""
+    if path == "/api/queue":
+        found = handler.server.jobs.view()
+        return {**found, "jobs": [handler.job_view(j) for j in found["jobs"]]}
+    if path == "/api/queue/job":
+        need(query.get("id", "").isdigit(), "Which transfer?")
+        return handler.job_view(handler.server.jobs.shown(handler.server.jobs.row(int(query["id"])), log=True))
+    return None
+
+
+def _run_queue_action(handler, what: str, body: dict) -> dict:
+    """Apply a queue control command, delegating retry hooks through handler.retry."""
+    jobs = handler.server.jobs
+    if what in ("next", "pause-upload"):
+        need(type(body.get("id")) is int, "Which transfer?")
+        (jobs.promote if what == "next" else jobs.pause_upload)(body["id"])
+        return {}
+    if what in ("cancel", "retry"):
+        need(type(body.get("id")) is int, "Which transfer?")
+        return {"id": handler.retry(body["id"])} if what == "retry" else jobs.cancel(body["id"]) or {}
+    if what == "pause":
+        jobs.hold("You paused the queue. The transfer that was running finishes first.")
+    elif what == "resume":
+        jobs.go_on()
+    else:
+        raise Refused(404, "Nothing here.")
+    return {}
+
+
+def _run_category_action(handler, body: dict) -> dict:
+    """Save a category and queue sending it to the places that show it."""
+    if post_category(body):
+        try:
+            handler.server.jobs.add(action="share", title="Sending the changed category",
+                                    argv=["category", "--share"], origin=handler.origin)
+        except Refused:
+            pass             # one is waiting already, and it sends every change
+    return {}
 
 
 def _post_jobs(handler, body: dict) -> dict:
@@ -494,6 +542,34 @@ def _post_job_stop(handler, _body: dict) -> dict:
 
 def _post_mark(_handler, body: dict) -> dict:
     return post_mark(body)
+
+
+def _post_category(handler, body: dict) -> dict:
+    return _run_category_action(handler, body)
+
+
+def _post_queue_next(handler, body: dict) -> dict:
+    return _run_queue_action(handler, "next", body)
+
+
+def _post_queue_pause_upload(handler, body: dict) -> dict:
+    return _run_queue_action(handler, "pause-upload", body)
+
+
+def _post_queue_cancel(handler, body: dict) -> dict:
+    return _run_queue_action(handler, "cancel", body)
+
+
+def _post_queue_retry(handler, body: dict) -> dict:
+    return _run_queue_action(handler, "retry", body)
+
+
+def _post_queue_pause(handler, body: dict) -> dict:
+    return _run_queue_action(handler, "pause", body)
+
+
+def _post_queue_resume(handler, body: dict) -> dict:
+    return _run_queue_action(handler, "resume", body)
 
 
 def _post_setup(_handler, _body: dict) -> dict:
@@ -510,6 +586,13 @@ LOCAL_POSTS = {
     "/api/jobs": _post_jobs,
     "/api/job/stop": _post_job_stop,
     "/api/mark": _post_mark,
+    "/api/category": _post_category,
+    "/api/queue/next": _post_queue_next,
+    "/api/queue/pause-upload": _post_queue_pause_upload,
+    "/api/queue/cancel": _post_queue_cancel,
+    "/api/queue/retry": _post_queue_retry,
+    "/api/queue/pause": _post_queue_pause,
+    "/api/queue/resume": _post_queue_resume,
     "/api/setup": _post_setup,
     "/api/github": _post_github,
 }
@@ -702,42 +785,17 @@ class Handler(_LoopbackHandler):
         self.answer(work)
 
     def more(self, path: str, query: dict):
-        if path == "/api/queue":
-            found = self.server.jobs.view()
-            return {**found, "jobs": [self.job_view(j) for j in found["jobs"]]}
-        if path == "/api/queue/job":
-            need(query.get("id", "").isdigit(), "Which transfer?")
-            return self.job_view(self.server.jobs.shown(self.server.jobs.row(int(query["id"])), log=True))
-        return super().more(path, query)
+        result = _queue_more(self, path, query)
+        return result if result is not None else super().more(path, query)
 
     def queue(self, body: dict) -> dict:
-        jobs, what = self.server.jobs, self.path.rpartition("/")[2]
-        if what in ("next", "pause-upload"):
-            need(type(body.get("id")) is int, "Which transfer?")
-            (jobs.promote if what == "next" else jobs.pause_upload)(body["id"])
-            return {}
-        if what in ("cancel", "retry"):
-            need(type(body.get("id")) is int, "Which transfer?")
-            return {"id": self.retry(body["id"])} if what == "retry" else jobs.cancel(body["id"]) or {}
-        if what == "pause":
-            jobs.hold("You paused the queue. The transfer that was running finishes first.")
-        elif what == "resume":
-            jobs.go_on()
-        else:
-            raise Refused(404, "Nothing here.")
-        return {}
+        return _run_queue_action(self, self.path.rpartition("/")[2], body)
 
     def retry(self, number: int) -> int:
         return self.server.jobs.retry(number)
 
     def category(self, body: dict) -> dict:
-        if post_category(body):
-            try:
-                self.server.jobs.add(action="share", title="Sending the changed category",
-                                     argv=["category", "--share"], origin=self.origin)
-            except Refused:
-                pass             # one is waiting already, and it sends every change
-        return {}
+        return _run_category_action(self, body)
 
     def act(self, body: dict) -> dict:
         if self.path == "/api/jobs":
@@ -766,6 +824,13 @@ class LocalDesktopHandler(_LoopbackHandler):
     files = LOCAL_FILES
     gets = LOCAL_GETS
     posts = LOCAL_POSTS
+
+    def retry(self, number: int) -> int:
+        return self.server.jobs.retry(number)
+
+    def more(self, path: str, query: dict):
+        result = _queue_more(self, path, query)
+        return result if result is not None else super().more(path, query)
 
     def do_GET(self):
         self.answer(self._dispatch_get)

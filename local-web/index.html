@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' https://huggingface.co; form-action 'none'; base-uri 'none'">
-  <title>ModelVault — Local Desktop Vault</title>
+  <title>ModelVault — Local Preservation Deck</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/styles/tokens.css">
   <link rel="stylesheet" href="/styles/app.css">
   <script src="/search.js" defer></script>
@@ -19,9 +20,9 @@
     <aside class="sidebar" id="sidebar" aria-label="Primary navigation">
       <div class="sidebar-top">
         <a class="brand" href="#/vault">
-          <img src="/icon.svg" width="22" height="22" alt="">
-          <span>ModelVault</span>
-          <span class="brand-tag">Local</span>
+          <img src="/icon.svg" width="24" height="24" alt="">
+          <span class="brand-name">ModelVault</span>
+          <span class="brand-tag">Desktop</span>
         </a>
         <button type="button" class="icon-btn mobile-only" id="nav-close" aria-label="Close navigation menu">
           <span aria-hidden="true">&times;</span>
@@ -31,7 +32,7 @@
       <div class="context-card" id="sidebar-context"></div>
 
       <nav class="nav-list" aria-label="Sections">
-        <div class="nav-group-label">This Computer</div>
+        <div class="nav-group-label">Archive &amp; Discovery</div>
         <a class="nav-link" href="#/vault" data-route="vault">
           <span class="nav-icon" aria-hidden="true"></span>
           <span>Local Vault</span>
@@ -42,36 +43,41 @@
           <span>Find Models</span>
         </a>
 
-        <div class="nav-group-label">Workspace Catalogue</div>
-        <a class="nav-link" href="#/shared" data-route="shared">
+        <div class="nav-group-label">Operations</div>
+        <a class="nav-link" href="#/transfers" data-route="transfers">
           <span class="nav-icon" aria-hidden="true"></span>
-          <span>Shared Catalogue</span>
-          <span class="nav-count" id="nav-count-shared"></span>
+          <span>Transfers</span>
+          <span class="nav-badge" id="nav-badge-transfers" hidden></span>
+        </a>
+        <a class="nav-link" href="#/health" data-route="health">
+          <span class="nav-icon" aria-hidden="true"></span>
+          <span>Archive Health</span>
+          <span class="nav-badge" id="nav-badge-health" hidden></span>
         </a>
 
-        <div class="nav-group-label">Synchronization &amp; Setup</div>
-        <a class="nav-link" href="#/sync" data-route="sync">
+        <div class="nav-group-label" id="nav-cat-heading" hidden>Categories</div>
+        <div class="sidebar-categories" id="sidebar-categories" hidden></div>
+
+        <div class="nav-group-label">This computer</div>
+        <a class="nav-link" href="#/pc" data-route="pc">
           <span class="nav-icon" aria-hidden="true"></span>
-          <span>Sync &amp; Outbox</span>
-          <span class="nav-badge" id="nav-badge-sync"></span>
-        </a>
-        <a class="nav-link" href="#/onboarding" data-route="onboarding">
-          <span class="nav-icon" aria-hidden="true"></span>
-          <span>Setup &amp; Connections</span>
+          <span>This PC &amp; Setup</span>
         </a>
       </nav>
 
       <div class="sidebar-foot" id="sidebar-foot">
         <div class="theme-row">
-          <label class="context-k" for="theme-select">Theme</label>
+          <label class="context-k" for="theme-select">Appearance</label>
           <select id="theme-select" class="theme-select" aria-label="Color theme">
             <option value="system">System</option>
             <option value="light">Light</option>
             <option value="dark">Dark</option>
           </select>
         </div>
-        <span>Runs on 127.0.0.1 only</span>
-        <span class="mono" id="sidebar-version">CSP strict · same-origin</span>
+        <div class="foot-meta">
+          <span>Runs on this PC only</span>
+          <span class="mono" id="sidebar-version"></span>
+        </div>
       </div>
     </aside>
 
@@ -84,14 +90,20 @@
         </button>
         <div class="crumb-area" id="topbar-title"></div>
         <div class="topbar-right">
-          <a class="sync-pill" href="#/sync" id="header-sync-pill" role="status" aria-live="polite"></a>
+          <a class="sync-pill" href="#/pc" id="header-sync-pill" role="status" aria-live="polite"></a>
         </div>
       </header>
 
       <section class="job-banner" id="job-banner" aria-label="Running command" hidden>
         <div class="job-head">
-          <h2 id="job-title"></h2>
+          <div class="job-title-wrap">
+            <h2 id="job-title"></h2>
+            <p class="page-subtitle num" id="job-numbers"></p>
+            <p class="page-subtitle" id="job-state" role="status"></p>
+          </div>
           <div class="page-actions">
+            <a class="btn sm" id="job-queue" href="#/transfers" hidden>Transfers</a>
+            <button type="button" class="sm" id="job-pause" hidden>Pause upload</button>
             <button type="button" class="sm danger" id="job-stop">Stop</button>
             <button type="button" class="sm primary" id="job-retry" hidden>Resume Upload</button>
             <button type="button" class="sm" id="job-close" hidden>Close</button>
@@ -100,10 +112,8 @@
         <div class="progress-track" id="job-bar" role="progressbar" aria-labelledby="job-title" aria-valuemin="0" aria-valuemax="100">
           <div class="progress-fill" id="job-fill"></div>
         </div>
-        <p class="page-subtitle num" id="job-numbers"></p>
-        <p class="page-subtitle" id="job-state" role="status"></p>
         <details class="mt-2" id="job-details">
-          <summary class="text-sm text-strong">Terminal output</summary>
+          <summary class="text-sm text-strong">What the command printed</summary>
           <pre class="log-box mono" id="job-log" tabindex="0"></pre>
         </details>
       </section>
@@ -115,7 +125,7 @@
       </main>
 
       <footer class="footer">
-        <p>Local vault files remain on this PC (<code>vault.db</code> + Telegram channel). Transfers continue if you close this browser tab, until you close the ModelVault terminal window.</p>
+        <p>Runs on this computer only. Transfers continue if you close the browser, but not if you close the ModelVault terminal window.</p>
       </footer>
     </div>
   </div>

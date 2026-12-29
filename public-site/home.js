@@ -2,6 +2,7 @@
 
 // The home page: a story about one real file, told while scrolling, and then the newest models.
 let leaveHome = () => {};
+let onThemeChange = () => {};
 
 function pattern(sha, label) {
   const make = (tag, props) => {
@@ -62,13 +63,14 @@ async function tellStory(story, stage, canvas, chapters, file) {
   const tooShort = window.innerHeight < 540;       // a phone on its side has no room for both
   if (calm.matches || tooShort || navigator.connection?.saveData) return;
   let left = false;
-  leaveHome = () => { left = true; };
+  leaveHome = () => { left = true; onThemeChange = () => {}; };
   let scene;
   try {
     const { start } = await import("/scene.js");
     if (left || !story.isConnected) return;
     story.classList.remove("still");        // first, because the scene measures its canvas
     scene = start(canvas, file);
+    onThemeChange = scene.recolour;
   } catch {
     story.classList.add("still");           // no WebGL here
     return;
@@ -100,6 +102,7 @@ async function tellStory(story, stage, canvas, chapters, file) {
   sized.observe(stage);
   leaveHome = () => {
     leaveHome = () => {};
+    onThemeChange = () => {};
     window.removeEventListener("scroll", follow);
     window.removeEventListener("pointermove", point);
     theme.removeEventListener("change", scene.recolour);

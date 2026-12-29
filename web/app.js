@@ -563,8 +563,10 @@ function connectPage() {
       waiting || approval ? "" : h("p", {}, "If nothing opens, check the Windows installation below. If the app reports a startup problem, follow its instructions."));
   }
   draw(connectionProblem ? "failed" : "off");
-  return [h("h1", {}, "Connect this PC to your vault"), box, h("div", { class: "note" }, status,
-    h("div", { class: "actions" }, button, cancel, countdown)), firstTime()];
+  return [h("h1", {}, "Connect this PC to your vault"),
+    h("p", { class: "muted intro" }, "Your models travel straight from Hugging Face through your own Windows computer into Telegram. Nothing passes through this website."),
+    h("div", { class: "connect-panel" }, box, h("div", {}, status,
+      h("div", { class: "actions" }, button, cancel, countdown))), firstTime()];
 }
 
 byId("disconnect").addEventListener("click", async () => {
@@ -1448,6 +1450,7 @@ const PAGES = { "/": ["vault", vaultPage, "Your vault"], "/find": ["find", findP
 let latest = 0;
 
 async function render(moved) {
+  setNavDrawer(false);
   const mine = ++latest;
   const [path, query] = location.hash.replace(/^#/, "").split("?");
   const known = PAGES[path] && (!PAGES[path][3] || can(PAGES[path][3])) ? PAGES[path] : PAGES["/"];
@@ -1485,9 +1488,26 @@ byId("skip").addEventListener("click", (e) => {
   view.focus();
 });
 
+const navDrawer = byId("app-nav");
+const navBackdrop = byId("drawer-backdrop");
+const navOpen = byId("nav-open");
+const navClose = byId("nav-close");
+
+function setNavDrawer(open) {
+  if (!navDrawer || !navBackdrop || !navOpen) return;
+  navDrawer.classList.toggle("open", open);
+  navBackdrop.hidden = !open;
+  navOpen.setAttribute("aria-expanded", String(open));
+  if (open && navClose) navClose.focus();
+}
+if (navOpen) navOpen.addEventListener("click", () => setNavDrawer(true));
+if (navClose) navClose.addEventListener("click", () => { setNavDrawer(false); navOpen.focus(); });
+if (navBackdrop) navBackdrop.addEventListener("click", () => setNavDrawer(false));
+
 const onVault = (address) => /^(#\/?(\?.*)?)?$/.test(address);
 
 window.addEventListener("hashchange", (e) => {
+  setNavDrawer(false);
   if (!connected) ++attempt;
   if (!SITE && location.hash.startsWith("#token=")) {
     token = takeToken();

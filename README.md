@@ -45,6 +45,8 @@ Then open the website there and click **Connect to PC**. The first time, say yes
 
 **Health** lists the models that need attention and the button that helps. **Quick scan** asks Telegram whether every part is still there and downloads nothing. Only **Verify** checks what is inside the parts. **This PC** shows the version and the Telegram connection, and tests the connections.
 
+**Desktop layout.** `python modelvault.py web --desktop` opens a private page on 127.0.0.1 with the same commands in a dedicated layout: **Local Vault** (overview, collections, category links, search and sorting), **Find Models** (live Hub search with filters, bookmarks and side-by-side comparison of up to three repositories), **Transfers** (queue, hold/Carry on, Pause upload, Run next, Stop and Retry, per-job terminal output), **Archive Health** (needs-help and at-risk models with their remedy buttons, checks for all models) and **This PC & Setup** (runtime status, connection tests, storage group, Telegram and GitHub setup, recovery kit). Category links in the sidebar open the vault already filtered, and uncategorised models wait in **Not sorted yet** for confirmation. Every page offers system, light and dark themes; the choice is remembered in this browser. The design system is described in [`docs/design-system/README.md`](docs/design-system/README.md), with the feature support matrix in [`docs/UI_FEATURE_SUPPORT_MATRIX.md`](docs/UI_FEATURE_SUPPORT_MATRIX.md).
+
 - The website can store, continue, verify, sync, scan, list, search and change a model's category. It can't delete, replace or repair anything in your channel.
 - **Make it public** and **Take it down** on a model's page are described below. ModelVault asks on the PC each time.
 - **Sync** adds models that another PC stored to this PC's list. It only reads the channel. With a storage group it also takes over changed categories and updates the list in its General topic. Models that are still uploading appear after they finish.
@@ -96,7 +98,7 @@ The file ends up in `dist`. It isn't signed, so Windows may show "Windows protec
 
 | Command | What it does |
 |---|---|
-| `python modelvault.py web` | Opens a local page with most of the commands below. `--desktop` opens it in another layout |
+| `python modelvault.py web` | Opens a local page with most of the commands below. `--desktop` opens the private desktop layout (Transfers, Archive Health, This PC & Setup and the vault views) |
 | `python modelvault.py connect <website>` | Lets your website use ModelVault on this PC. `--remove` undoes it |
 | `python modelvault.py open` | Used by the Connect button. You don't need to run it |
 | `python modelvault.py archive <link>` | Archives a model. Shows the versions and sizes, then asks |
