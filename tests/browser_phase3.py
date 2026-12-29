@@ -129,6 +129,7 @@ def check(browser):
     page.locator("#then-verify").check()
     expect(page.locator(".side")).to_contain_text("6.0 GB")
     inspect("choose")
+    page.locator("#nav-open").click()
     page.locator('[data-page="vault"]').click()
     expect(page.locator(".metric")).to_have_count(4)
     inspect("smallvault")

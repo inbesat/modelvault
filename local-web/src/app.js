@@ -1,4 +1,4 @@
-import { ApiProblem, fetchHealth, fetchJob, fetchQueue, fetchQueueJob, queueAction, startJob, takeTokenFromHash } from "./api.js";
+import { ApiProblem, fetchHealth, fetchJob, fetchLocalVault, fetchQueue, fetchQueueJob, queueAction, startJob, takeTokenFromHash } from "./api.js";
 import { badge, CATEGORY_KINDS, formatProgressNumbers, h, ICONS, noticeBox, retryButtonLabel, svgIcon, withInviteLinks } from "./components/ui.js";
 import { renderAddView } from "./views/add.js";
 import { renderFindView } from "./views/find.js";
@@ -277,7 +277,10 @@ function updateSidebarCategories(models, activeCategory = "") {
   );
 }
 
+let chromeHydrated = false;
+
 function updateChromeFromVault(vault, activeCategory = "") {
+  chromeHydrated = true;
   document.getElementById("nav-count-vault").textContent = String((vault.models || []).length);
   document.getElementById("nav-count-shared").textContent = "E1–E6";
 
@@ -453,6 +456,13 @@ async function renderRoute(moved = true) {
     main.replaceChildren(...nodes.filter(Boolean));
     syncJobButtons();
     refreshGlobalBadges();
+    if (!chromeHydrated) {
+      // Views other than Vault/Find don't fetch the vault summary; a reload straight onto
+      // them still needs the sidebar context, header pill and category counts.
+      fetchLocalVault()
+        .then((vault) => { if (!chromeHydrated) updateChromeFromVault(vault); })
+        .catch(() => {});
+    }
   } catch (e) {
     if (mine !== latestRender) return;
     if (!(e instanceof ApiProblem)) throw e;
