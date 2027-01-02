@@ -348,3 +348,110 @@ def test_the_storage_group_through_real_telethon(vault):
         assert (await third.get_input_entity(GROUP)).channel_id == GROUP_ID
         db.close()
     asyncio.run(main())
+
+
+# ---------------------------------------------------------------- parallel streaming & sender pool
+
+def test_parallel_download_reorders_out_of_order_blocks_and_retries(monkeypatch):
+    data = blob(8 * mv.BLOCK + 123, seed=7)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _s: real_sleep(0))
+
+    async def job(client, server):
+        [part] = await upload(client, data, len(data))
+        message = (await mv.get_part_messages(client, PEER, [part]))[part["message_id"]]
+        in_flight = max_in_flight = 0
+        dropped_once = False
+        real_call = server.call
+
+        async def jumbled_call(sender, request, ordered=False, flood_sleep_threshold=None):
+            nonlocal in_flight, max_in_flight, dropped_once
+            if isinstance(request, functions.upload.GetFileRequest):
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    if request.offset == 2 * mv.BLOCK and not dropped_once:
+                        dropped_once = True
+                        raise ConnectionError("transient block drop")
+                    # Delay earlier blocks more so responses arrive out of order.
+                    delay_steps = max(0, 4 - request.offset // mv.BLOCK)
+                    for _ in range(delay_steps):
+                        await real_sleep(0)
+                    return await real_call(sender, request, ordered, flood_sleep_threshold)
+                finally:
+                    in_flight -= 1
+            return await real_call(sender, request, ordered, flood_sleep_threshold)
+
+        client._call = jumbled_call
+        progress, back = mv.Progress(len(data), "x"), bytearray()
+        async for piece in mv.read_part(client, message, part, progress):
+            back += piece
+        assert bytes(back) == data
+        assert dropped_once
+        assert 1 < max_in_flight <= mv.IN_FLIGHT
+        assert server.past_end == 0
+
+    run(job)
+
+
+def test_sender_pool_round_robin_backoff_and_cleanup(monkeypatch):
+    async def job():
+        session = MemorySession()
+        session.set_dc(2, "127.0.0.1", 443)
+        session.auth_key = b"k" * 256
+        client = TelegramClient(session, 1, "fake")
+
+        class FakeSender:
+            def __init__(self, name):
+                self.name = name
+                self.disconnected = False
+
+            async def disconnect(self):
+                self.disconnected = True
+
+        primary = FakeSender("primary")
+        extras = [FakeSender("extra-1"), FakeSender("extra-2")]
+        opened = list(extras)
+        seen = []
+
+        client._sender = primary
+        monkeypatch.setattr(client, "is_connected", lambda: True)
+
+        async def fake_call(sender, request):
+            seen.append((sender.name, request))
+            return True
+
+        client._call = fake_call
+        pool = mv.SenderPool(client, count=3)
+
+        async def fake_open(_dc_id):
+            return opened.pop(0)
+
+        monkeypatch.setattr(pool, "_open_same_dc", fake_open)
+
+        async with pool:
+            for i in range(6):
+                await pool.call(f"r{i}")
+            pool.back_off()
+            for i in range(3):
+                await pool.call(f"after{i}")
+
+        assert [s for s, _ in seen[:6]] == ["primary", "extra-1", "extra-2", "primary", "extra-1", "extra-2"]
+        assert [s for s, _ in seen[6:]] == ["primary", "primary", "primary"]
+        assert not primary.disconnected
+        assert all(s.disconnected for s in extras)
+
+    asyncio.run(job())
+
+
+def test_upload_part_propagates_reader_error_cleanly():
+    async def job(client, _server):
+        async def broken_read(_offset, _length):
+            yield b"x" * mv.BLOCK
+            raise mv.SourceError("hub dropped")
+
+        with pytest.raises(mv.SourceError, match="hub dropped"):
+            await mv.upload_part(client, PEER, broken_read, 0, 2 * mv.BLOCK,
+                                 "w.gguf", "cap", mv.Progress(2 * mv.BLOCK, "x"), mv.FileHash(2 * mv.BLOCK))
+
+    run(job)

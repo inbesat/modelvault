@@ -53,6 +53,14 @@ def test_brief_connection_loss_is_retried(model):
     assert model.run("verify", 1) == 0
 
 
+def test_single_block_drop_retries_block_without_redownloading_part(model):
+    model.tg.drop_blocks = {5}
+    assert model.run("owner/tiny", "--yes") == 0
+    gguf_ranges = [r.headers["range"] for r in model.hub.requests if r.url.path.endswith(".gguf")]
+    assert len(gguf_ranges) == 4, "per-block retry should not re-download the part from Hugging Face"
+    assert model.run("verify", 1) == 0
+
+
 def test_stopped_upload_resumes_from_the_last_finished_part(model):
     model.tg.offline_from = 9     # 2 small files, then part 1 of the weights and some of part 2
     assert model.run("owner/tiny", "--yes") == 1
