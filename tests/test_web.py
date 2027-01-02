@@ -295,6 +295,31 @@ def test_only_one_job_runs_at_a_time(page, monkeypatch):
     assert page.wait()["state"] == "stopped"
 
 
+def test_archive_can_chain_publish_and_verify_after_it(page):
+    page.post("/api/queue/pause", {})
+    status, body = page.post("/api/jobs", {**ARCHIVE, "then_verify": True, "then_publish": True})
+    assert status == 200
+    jobs = page.get("/api/queue")[1]["jobs"]
+    archive = next(j for j in jobs if j["action"] == "archive")
+    verify = next(j for j in jobs if j["action"] == "verify")
+    publish = next(j for j in jobs if j["action"] == "publish")
+    assert verify["after_job"] == archive["id"]
+    assert publish["after_job"] == verify["id"]
+    assert publish["action"] == "publish"
+    assert "public" in publish["title"].lower()
+
+
+def test_archive_can_chain_publish_after_it(page):
+    page.post("/api/queue/pause", {})
+    status, _ = page.post("/api/jobs", {**ARCHIVE, "then_publish": True})
+    assert status == 200
+    jobs = page.get("/api/queue")[1]["jobs"]
+    archive = next(j for j in jobs if j["action"] == "archive")
+    publish = next(j for j in jobs if j["action"] == "publish")
+    assert publish["after_job"] == archive["id"]
+    assert publish["action"] == "publish"
+
+
 def test_a_stopped_archive_can_be_continued(page, monkeypatch):
     monkeypatch.setenv("FAKE_PAUSE", "0.1")
     page.post("/api/jobs", ARCHIVE)
