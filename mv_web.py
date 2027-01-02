@@ -757,16 +757,21 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
         return job
 
     def start(self, body: dict) -> dict:
-        """Put a command in the queue, and a check after it if the page asked for one."""
+        """Put a command in the queue, and any follow-up checks the page asked for."""
         db = mv.open_db()
         try:
             job = job_command(db, body)
         finally:
             db.close()
         number = self.server.jobs.add(**job, origin=self.origin)
+        after_publish = number
         if job["action"] in ("archive", "continue") and body.get("then_verify") is True:
-            self.server.jobs.add(action="verify", title=f"Verifying {job['repo']}", argv=["verify", "@stored"], repo=job["repo"],
-                                 origin=self.origin, after=number)
+            after_publish = self.server.jobs.add(action="verify", title=f"Verifying {job['repo']}", argv=["verify", "@stored"], repo=job["repo"],
+                                                 origin=self.origin, after=number)
+        if job["action"] in ("archive", "continue") and body.get("then_publish") is True:
+            self.server.jobs.add(action="publish", title=f"Making {job['repo']} public",
+                                 argv=["publish", "@stored", "--yes"], repo=job["repo"],
+                                 origin=self.origin, after=after_publish)
         return {"id": number}
 
 

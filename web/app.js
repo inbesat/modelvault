@@ -908,16 +908,31 @@ async function vaultPage(query) {
 }
 
 async function addPage(query) {
+  let publishState = { ready: false, repo: "" };
   if (SITE && can("status")) {
     const status = await api("/api/status", undefined, 10000);
     if (status.telegram.state !== "ready") return [h("h1", {}, "Finish Telegram setup"), telegramNote(status.telegram.state)];
+    publishState = { ready: Boolean(status.publishing), repo: "" };
+  } else if (can("status")) {
+    try {
+      const status = await api("/api/status", undefined, 10000);
+      publishState = { ready: Boolean(status.publishing), repo: "" };
+    } catch { /* optional */ }
+  }
+  if (publishState.ready && can("publish")) {
+    try {
+      const pub = await api("/api/publishing", undefined, 10000);
+      publishState = { ready: Boolean(pub.repo), repo: pub.repo || "" };
+    } catch { /* optional */ }
   }
   const info = await api(`/api/inspect?link=${encodeURIComponent(query.get("link") || "")}`);
   const errors = h("div", { role: "alert" });
   const boxes = info.choices.map((c, i) => h("input", { type: "checkbox", id: `pick-${i}`, checked: c.suggested, onchange: update }));
   const total = h("p");
   const check = h("input", { type: "checkbox", id: "then-verify" });
+  const publishCheck = h("input", { type: "checkbox", id: "then-publish", disabled: !publishState.ready });
   const button = starter("", () => ({ action: "archive", repo: info.repo, commit: info.commit, then_verify: check.checked,
+    then_publish: publishCheck.checked && !publishCheck.disabled,
     picks: info.choices.filter((_, i) => boxes[i].checked).map((c) => c.name), ...(picker && picker.value()) }), errors, true);
   const picker = info.category && categoryPicker("category", info.category, update);
 
@@ -929,10 +944,14 @@ async function addPage(query) {
     button.dataset.off = none || unsure ? "1" : "";
     button.disabled = none || unsure || mustWait();
     button.textContent = `Store ${human(size)} in Telegram`;
+    const parts = [`${human(size)} to archive · about ${human((check.checked ? 3 : 2) * size)} of internet data for upload${check.checked ? " and verification" : ""}.`];
+    if (publishCheck.checked && !publishCheck.disabled) parts.push(publishState.repo ? `After that it will also be made public on GitHub (${publishState.repo}).` : "After that it will also be made public on GitHub.");
+    parts.push("Model weights stream through memory.");
     total.textContent = none ? "Choose at least one version." : unsure ? "Choose a category. Hugging Face doesn't say what kind of model this is."
-      : `${human(size)} to archive · about ${human((check.checked ? 3 : 2) * size)} of internet data for upload${check.checked ? " and verification" : ""}. Model weights stream through memory.`;
+      : parts.join(" ");
   }
   check.addEventListener("change", update);
+  publishCheck.addEventListener("change", update);
   update();
   const meta = info.facts || {};
   return [
@@ -951,7 +970,11 @@ async function addPage(query) {
             h("span", { class: "size" }, human(c.size)))))),
         h("p", { class: "muted" }, `Always included: ${count(info.small.count, "small file", "small files")}, ${human(info.small.size)}.`))),
       h("div", { class: "side" }, h("section", { class: "panel" }, h("h2", {}, "Store in Telegram"), picker && picker.nodes, total,
-        can("queue") && h("label", { class: "tick", for: "then-verify" }, check, "Then check it in full, which downloads it once more"), button, errors, busyNote(`Storing ${info.repo}`))),
+        can("queue") && h("label", { class: "tick", for: "then-verify" }, check, "Then check it in full, which downloads it once more"),
+        can("publish") && h("label", { class: "tick", for: "then-publish" }, publishCheck,
+          publishState.ready ? `Then make it public on GitHub${publishState.repo ? ` (${publishState.repo})` : ""}` : "Then make it public on GitHub (set up public downloads first)"),
+        !publishState.ready && can("publish") && h("p", { class: "muted small" }, "Stays in Telegram only until public downloads are set up on this PC."),
+        button, errors, busyNote(`Storing ${info.repo}`))),
       h("div", { class: "rest" }, cardSection("Model card on Hugging Face", `repo=${encodeURIComponent(info.repo)}`))),
   ];
 }

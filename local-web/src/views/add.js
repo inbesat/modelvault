@@ -1,4 +1,4 @@
-import { fetchCard, fetchInspect } from "../api.js";
+import { fetchCard, fetchInspect, fetchPublishing } from "../api.js";
 import { badge, categoryPicker, countLabel, h, humanBytes, noticeBox } from "../components/ui.js";
 
 const brief = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
@@ -19,7 +19,11 @@ export async function renderAddView(ctx, query) {
     ];
   }
 
-  const info = await fetchInspect(rawLink);
+  const [info, pub] = await Promise.all([
+    fetchInspect(rawLink),
+    fetchPublishing().catch(() => ({ repo: "", public: [], blocked: {} })),
+  ]);
+  const publishReady = Boolean(pub.repo);
   const errors = h("div", { role: "alert" });
   const boxes = info.choices.map((c, idx) =>
     h("input", {
@@ -30,6 +34,7 @@ export async function renderAddView(ctx, query) {
     })
   );
   const thenVerifyBox = h("input", { type: "checkbox", id: "add-then-verify", onchange: updateEstimate });
+  const thenPublishBox = h("input", { type: "checkbox", id: "add-then-publish", onchange: updateEstimate, disabled: !publishReady });
   const estimateEl = h("p", { class: "page-subtitle" });
 
   let catPicker = null;
@@ -40,6 +45,7 @@ export async function renderAddView(ctx, query) {
       repo: info.repo,
       commit: info.commit,
       then_verify: thenVerifyBox.checked,
+      then_publish: thenPublishBox.checked && !thenPublishBox.disabled,
       picks: info.choices.filter((_, idx) => boxes[idx].checked).map((c) => c.name),
       ...(catPicker ? catPicker.value() : {}),
     }),
@@ -59,11 +65,14 @@ export async function renderAddView(ctx, query) {
       : missingCat
         ? "Choose category first"
         : `Store ${humanBytes(total)} in Telegram`;
+    const pubNote = thenPublishBox.checked && !thenPublishBox.disabled
+      ? (pub.repo ? ` Then it will be made public on GitHub (${pub.repo}).` : " Then it will be made public on GitHub.")
+      : "";
     estimateEl.textContent = none
       ? "Choose at least one version to see how much will be uploaded."
       : missingCat
         ? "Choose a category on the right. Hugging Face doesn't say what kind of model this is."
-        : `${humanBytes(total)} to archive · about ${humanBytes(total * (thenVerifyBox.checked ? 3 : 2))} total transfer (${thenVerifyBox.checked ? "upload + full verification" : "Hugging Face -> PC -> Telegram"}). Streams cleanly without writing weights to disk.`;
+        : `${humanBytes(total)} to archive · about ${humanBytes(total * (thenVerifyBox.checked ? 3 : 2))} total transfer (${thenVerifyBox.checked ? "upload + full verification" : "Hugging Face -> PC -> Telegram"}).${pubNote} Streams cleanly without writing weights to disk.`;
   }
 
   catPicker = info.category ? categoryPicker("add-category", info.category, updateEstimate) : null;
@@ -142,6 +151,10 @@ export async function renderAddView(ctx, query) {
           h("label", { class: "checkbox-inline mb-2", for: "add-then-verify" },
             thenVerifyBox,
             "Verify every part right after archiving"),
+          h("label", { class: "checkbox-inline mb-2", for: "add-then-publish" },
+            thenPublishBox,
+            publishReady ? `Also make this model public on GitHub${pub.repo ? ` (${pub.repo})` : ""}` : "Also make this model public on GitHub (set up public downloads first)"),
+          !publishReady && h("p", { class: "page-subtitle mb-2" }, "Public publishing isn't set up on this PC yet. The archive will still go to Telegram."),
           estimateEl,
           h("div", { class: "page-actions mt-3" }, startBtn),
           ctx.busyNote(`Storing ${info.repo}`),
