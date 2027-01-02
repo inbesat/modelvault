@@ -84,6 +84,9 @@ PART_SIZE = 3600 * BLOCK         # 1.89 GB, safely under the 2 GB free limit
 IN_FLIGHT = 6                    # blocks uploading at once (about 3 MB of memory)
 SMALL_LIMIT = 10 * 1024 * 1024   # Telegram uses a different call below this
 TRIES = 5
+BLOCK_TRIES = 3                  # retries for one 512 KB block before restarting a part
+PREFETCH = 8                     # bounded block queue between reader and uploader (~4 MB)
+SENDERS = 3                      # parallel MTProto connections per transfer (backs off to 1 on FloodWait)
 PROGRESS_ENV, PROGRESS_MARK = "MODELVAULT_PROGRESS", "\x1e"     # how the web page follows a command
 
 
@@ -539,40 +542,142 @@ async def blocks(stream, size: int):
         yield bytes(buf)
 
 
+class SenderPool:
+    """Spreads block transfers across a small pool of MTProto senders, backing off to 1 on FloodWait."""
+
+    def __init__(self, client, dc_id: int | None = None, count: int = SENDERS):
+        self.client = client
+        self.dc_id = dc_id
+        self.count = max(1, count)
+        self._senders: list = [None]
+        self._extra: list = []
+        self._active = 1
+        self._next = 0
+
+    async def _open_same_dc(self, dc_id: int):
+        from telethon.network import MTProtoSender
+        from telethon.tl.alltlobjects import LAYER
+        dc = await self.client._get_dc(dc_id)
+        sender = MTProtoSender(self.client.session.auth_key, loggers=self.client._log)
+        await sender.connect(self.client._connection(
+            dc.ip_address, dc.port, dc.id,
+            loggers=self.client._log, proxy=self.client._proxy, local_addr=self.client._local_addr,
+        ))
+        init = types.InitConnectionRequest(
+            api_id=self.client._init_request.api_id,
+            device_model=self.client._init_request.device_model,
+            system_version=self.client._init_request.system_version,
+            app_version=self.client._init_request.app_version,
+            system_lang_code=self.client._init_request.system_lang_code,
+            lang_pack=self.client._init_request.lang_pack,
+            lang_code=self.client._init_request.lang_code,
+            query=functions.help.GetConfigRequest(),
+        )
+        await sender.send(functions.InvokeWithLayerRequest(LAYER, init))
+        return sender
+
+    async def __aenter__(self):
+        c = self.client
+        if (self.count <= 1 or not isinstance(c, TelegramClient)
+                or not getattr(c, "_sender", None) or not c.is_connected()
+                or not getattr(c.session, "auth_key", None)):
+            return self
+        home_dc = c.session.dc_id
+        target_dc = self.dc_id or home_dc
+        senders = [c._sender] if target_dc == home_dc else []
+        need = self.count - len(senders)
+        for _ in range(need):
+            try:
+                s = (await self._open_same_dc(target_dc) if target_dc == home_dc
+                     else await c._create_exported_sender(target_dc))
+                senders.append(s)
+                self._extra.append(s)
+            except Exception:
+                break
+        if senders:
+            self._senders = senders
+            self._active = len(senders)
+        return self
+
+    async def __aexit__(self, *_exc):
+        if self._extra:
+            await asyncio.gather(*(s.disconnect() for s in self._extra), return_exceptions=True)
+            self._extra.clear()
+
+    def back_off(self):
+        self._active = 1
+
+    async def call(self, request):
+        idx = self._next
+        self._next += 1
+        sender = self._senders[idx % self._active]
+        if sender is None:
+            return await self.client(request)
+        return await self.client._call(sender, request)
+
+
 async def upload_part(client, channel, read, offset, size, name, caption, progress, whole, topic=None):
     """Stream one part to the channel, or to a topic of the storage group. Returns (message id, sha256)."""
     big, total = size > SMALL_LIMIT, math.ceil(size / BLOCK)
     file_id = random.SystemRandom().getrandbits(63)
     sha, md5, sent, tasks = hashlib.sha256(), hashlib.md5(), 0, set()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, PREFETCH))
+    done_mark = object()
 
-    async def send(i, data):
-        if big:
-            ok = await client(functions.upload.SaveBigFilePartRequest(file_id, i, total, data))
-        else:
-            ok = await client(functions.upload.SaveFilePartRequest(file_id, i, data))
-        if not ok:
-            raise ConnectionError("Telegram rejected a block")
-        progress.add(len(data))
+    async def produce():
+        try:
+            async for data in blocks(read(offset, size), BLOCK):
+                await queue.put((True, data))
+            await queue.put((False, done_mark))
+        except BaseException as exc:
+            await queue.put((False, exc))
 
-    try:
-        i = 0
-        async for data in blocks(read(offset, size), BLOCK):
-            sha.update(data)
-            md5.update(data)
-            whole.update(data)
-            sent += len(data)
-            while len(tasks) >= IN_FLIGHT:
-                done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for t in done:
-                    t.result()
-            tasks.add(asyncio.create_task(send(i, data)))
-            i += 1
-        if tasks:
-            await asyncio.gather(*tasks)
-    finally:
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    async with SenderPool(client, count=SENDERS if total > 2 else 1) as pool:
+        async def send(i, data):
+            req = (functions.upload.SaveBigFilePartRequest(file_id, i, total, data) if big
+                   else functions.upload.SaveFilePartRequest(file_id, i, data))
+            for attempt in range(1, BLOCK_TRIES + 1):
+                try:
+                    ok = await pool.call(req)
+                    if not ok:
+                        raise ConnectionError("Telegram rejected a block")
+                    progress.add(len(data))
+                    return
+                except errors.FloodWaitError:
+                    pool.back_off()
+                    raise
+                except (OSError, asyncio.TimeoutError, errors.ServerError, errors.TimedOutError):
+                    if attempt == BLOCK_TRIES:
+                        raise
+                    await asyncio.sleep(min(2 ** attempt, 10))
+
+        producer = asyncio.create_task(produce())
+        try:
+            i = 0
+            while True:
+                has_data, item = await queue.get()
+                if not has_data:
+                    if item is not done_mark:
+                        raise item
+                    break
+                data = item
+                sha.update(data)
+                md5.update(data)
+                whole.update(data)
+                sent += len(data)
+                while len(tasks) >= IN_FLIGHT:
+                    done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for t in done:
+                        t.result()
+                tasks.add(asyncio.create_task(send(i, data)))
+                i += 1
+            if tasks:
+                await asyncio.gather(*tasks)
+        finally:
+            producer.cancel()
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(producer, *tasks, return_exceptions=True)
     if sent != size:
         raise ConnectionError(f"expected {size} bytes but got {sent}")
 
@@ -667,6 +772,79 @@ async def checked(stream, part, progress, sha, where: str):
         raise DamagedError(f"{where} doesn't match its checksum.")
 
 
+def _can_parallel_download(client, message, limit: int) -> bool:
+    return (limit > 1 and SENDERS > 1 and isinstance(client, TelegramClient)
+            and isinstance(getattr(message, "document", None), types.Document))
+
+
+async def _parallel_download(client, message, part, start: int):
+    """Fetch blocks concurrently across a SenderPool while yielding them strictly in order."""
+    doc = message.document
+    loc = types.InputDocumentFileLocation(doc.id, doc.access_hash, doc.file_reference, "")
+    offsets = list(range(start, part["size"], BLOCK))
+    total = len(offsets)
+    window = max(1, IN_FLIGHT)
+    ready: dict[int, bytes] = {}
+    tasks: set[asyncio.Task] = set()
+    next_schedule = 0
+    next_yield = 0
+
+    async with SenderPool(client, dc_id=doc.dc_id, count=min(SENDERS, total)) as pool:
+        async def fetch(idx: int, off: int):
+            want = min(BLOCK, part["size"] - off)
+            req = functions.upload.GetFileRequest(loc, off, BLOCK)
+            for attempt in range(1, BLOCK_TRIES + 1):
+                try:
+                    res = await pool.call(req)
+                    if isinstance(res, types.upload.FileCdnRedirect):
+                        return idx, None
+                    chunk = bytes(res.bytes)[:want]
+                    if len(chunk) != want:
+                        raise ConnectionError(f"expected {want} bytes at offset {off} but got {len(chunk)}")
+                    return idx, chunk
+                except errors.FloodWaitError:
+                    pool.back_off()
+                    raise
+                except errors.FileReferenceExpiredError:
+                    return idx, None
+                except (OSError, asyncio.TimeoutError, errors.ServerError, errors.TimedOutError):
+                    if attempt == BLOCK_TRIES:
+                        raise
+                    await asyncio.sleep(min(2 ** attempt, 10))
+
+        try:
+            while next_yield < total:
+                while next_schedule < total and len(tasks) + len(ready) < window:
+                    tasks.add(asyncio.create_task(fetch(next_schedule, offsets[next_schedule])))
+                    next_schedule += 1
+                done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                fallback = False
+                for t in done:
+                    idx, chunk = t.result()
+                    if chunk is None:
+                        fallback = True
+                    else:
+                        ready[idx] = chunk
+                if fallback:
+                    for t in tasks:
+                        t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    tasks.clear()
+                    ready.clear()
+                    resume_at = offsets[next_yield]
+                    rem = math.ceil((part["size"] - resume_at) / BLOCK)
+                    async for piece in client.iter_download(message, offset=resume_at, limit=rem, request_size=BLOCK):
+                        yield piece
+                    return
+                while next_yield in ready:
+                    yield ready.pop(next_yield)
+                    next_yield += 1
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def read_part(client, message, part, progress, start=0, sha=None):
     """Stream one part back from Telegram and check it.
 
@@ -674,7 +852,9 @@ async def read_part(client, message, part, progress, start=0, sha=None):
     """
     # Telethon ignores `offset` when it works out where to stop, so it needs an exact limit.
     limit = math.ceil((part["size"] - start) / BLOCK)
-    stream = client.iter_download(message, offset=start, limit=limit, request_size=BLOCK)
+    stream = (_parallel_download(client, message, part, start)
+              if _can_parallel_download(client, message, limit)
+              else client.iter_download(message, offset=start, limit=limit, request_size=BLOCK))
     async for data in checked(stream, part, progress, sha, f"Telegram message {part['message_id']}"):
         yield data
 
